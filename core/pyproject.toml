@@ -1,0 +1,102 @@
+[project]
+name = "allice-core"
+version = "0.1.0"
+description = "Allice Python sidecar — HTTP surface for chat, voice and memory wiring"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    # faster-whisper's WhisperModel; ctranslate2 does the inference (CUDA 12 on Windows/Linux).
+    "faster-whisper>=1.2",
+    "kokoro-onnx>=0.6.1",
+    "misaki>=0.9.4",
+    "numpy>=2.4.6",
+    # ctranslate2 links against cuBLAS 12 and cuDNN 9 at run time instead of bundling them, and
+    # Windows does not search site-packages for DLLs. These two wheels are the CUDA libraries the
+    # GPU path needs; ``voice/stt.py`` registers their ``bin`` directories before the first import.
+    "nvidia-cublas-cu12>=12.4; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9.1; sys_platform == 'win32'",
+    # The GPU build of ONNX Runtime (Kokoro's graph). 1.26.x is the last PyPI build linked
+    # against CUDA 12 — 1.27+ on PyPI wants CUDA 13 — and it reuses the cuBLAS/cuDNN wheels
+    # already pulled for ctranslate2. ``[cuda,cudnn]`` adds the cudart/cufft/curand wheels the
+    # CUDA execution provider loads; ``voice/stt.py`` registers their ``bin`` dirs.
+    "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27",
+    "pydantic>=2.10",
+    "pydantic-ai-slim[openai,anthropic]==2.61.0",
+    "sounddevice>=0.5.6",
+    "uvicorn>=0.34",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "mypy>=1.15",
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "ruff>=0.11",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["allice_core"]
+
+# kokoro-onnx hard-requires ``onnxruntime``, and two ONNX Runtime distributions in one venv leave
+# the CPU build's files in site-packages (the GPU package installs *inside* the ``onnxruntime``
+# namespace). Excluding the transitive requirement keeps the GPU build as the only one uv installs;
+# ``onnxruntime-gpu`` provides the ``onnxruntime`` import path.
+[tool.uv]
+exclude-dependencies = ["onnxruntime"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["allice_core", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["allice_core"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+warn_unused_ignores = true
+files = ["allice_core", "tests"]
+plugins = ["pydantic.mypy"]
+
+# These ship compiled inference/hardware bindings without type information. They are imported
+# lazily inside the voice modules and every call site is typed by hand, so ignoring the missing
+# stubs is narrower than spelling out wrapper types for the whole runtime.
+[[tool.mypy.overrides]]
+module = [
+    "onnxruntime",
+    "onnxruntime.*",
+    "sounddevice",
+    "sounddevice.*",
+    "faster_whisper",
+    "faster_whisper.*",
+    "ctranslate2",
+    "ctranslate2.*",
+    "misaki",
+    "misaki.*",
+    "phonemizer",
+    "phonemizer.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# `-m "not gpu"` is the default CI-less path: the suite needs neither a CUDA device nor the
+# downloaded weights. `uv run pytest -q -m gpu` overrides it (the last `-m` wins) and runs the
+# real-model tests. --strict-markers keeps a typo from silently deselecting a whole module.
+addopts = "-ra -m \"not gpu\" --strict-markers"
+markers = [
+    "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
+]

@@ -1,0 +1,36 @@
+# --- Node / pnpm ---
+node_modules/
+dist/
+*.tsbuildinfo
+.pnpm-store/
+npm-debug.log*
+pnpm-debug.log*
+
+# --- Tauri / Rust ---
+src-tauri/target/
+src-tauri/gen/
+.tauri/
+
+# --- Python (core/ sidecar) ---
+core/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Editors / OS ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# --- Local secrets / env ---
+.env
+.env.*
+!.env.example

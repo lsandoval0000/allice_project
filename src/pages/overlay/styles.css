@@ -1,0 +1,89 @@
+/* Avatar overlay — transparent by contract.
+ *
+ * Nothing in this document may paint an opaque background: the window is a transparent,
+ * click-through WebView2 surface, and node 3.3 measured that the interior composites bit-exactly
+ * with the desktop behind it. The only painted element is the fallback panel, and only when the
+ * model could not be loaded.
+ */
+
+html,
+body,
+#overlay-root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  cursor: default;
+}
+
+body {
+  color: #e7e9ee;
+  font:
+    13px / 1.5 "Segoe UI Variable Text",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+/* The stage is the whole window; the canvas keeps the size Pixi gives it (autoDensity sets the
+ * inline style in CSS pixels, so forcing 100 % here would fight it). */
+#overlay-root {
+  position: fixed;
+  inset: 0;
+}
+
+#overlay-root > canvas {
+  display: block;
+}
+
+/* --- "the model could not load" hint ------------------------------------- */
+
+/* A solid card, inset from every edge: it has to be unmistakably *something* on a window that is
+ * otherwise transparent, and it has to stay readable over a light or a dark desktop. */
+.overlay-fallback {
+  position: fixed;
+  inset: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  justify-content: center;
+  padding: 18px;
+  border: 1px solid #2b313b;
+  border-radius: 12px;
+  background: rgba(20, 22, 26, 0.94);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 35%);
+}
+
+.overlay-fallback__title {
+  margin: 0;
+  color: #e7e9ee;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.overlay-fallback__detail {
+  margin: 0;
+  color: #98a1b1;
+  overflow-wrap: anywhere;
+}
+
+.overlay-fallback__path {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #1b1e24;
+  color: #e7e9ee;
+  font:
+    12px / 1.4 "Cascadia Mono",
+    Consolas,
+    monospace;
+  overflow-wrap: anywhere;
+}
+
+.overlay-fallback__hint {
+  margin: 0;
+  color: #e0af68;
+}

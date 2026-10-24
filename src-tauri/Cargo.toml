@@ -1,0 +1,45 @@
+[package]
+name = "allice"
+version = "0.1.0"
+description = "Allice — Windows desktop AI companion"
+authors = ["Allice"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+# Read (never written) here: the shell needs `voice.hotkey` at boot, before the WebView exists,
+# and the hotkey command echoes the effective binding back to the Voice tab.
+serde_json = "1"
+# Pinned to the 2.x line: crates.io already publishes 3.0.0-alpha, which must not be
+# resolved by a bare `cargo update`.
+tauri = { version = "2", features = ["tray-icon"] }
+# Global push-to-talk hotkey (R-003). Registration stays Rust-side, so no npm package and no
+# capability entry are needed: only the JS `register` command is gated by permissions.
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-http = "2"
+# Same 2.x pinning rule. Used so a second `Allice.exe` launch focuses the running
+# instance instead of registering a second tray icon.
+tauri-plugin-single-instance = "2.5.4"
+tauri-plugin-store = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Job objects are how the sidecar's whole process tree (uv -> python.exe) is guaranteed to die
+# with Allice. 0.61 is the version Tauri 2 already links, so this adds no new crate to the tree.
+# WindowsAndMessaging is the overlay's window-style pass (strip the caption frame that
+# `decorations(false)` leaves behind on this tao version) — user32 calls only, no new crate.
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_JobObjects",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# Nothing test-only today: `serde_json` is a real dependency (settings + command payloads).
+
+[features]
+# Do not enable Tauri's custom-protocol feature manually: `tauri build` sets it.
+default = []

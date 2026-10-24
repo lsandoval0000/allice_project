@@ -1,0 +1,292 @@
+/* Chat window — same dark desktop palette as Settings; each window ships its own document. */
+
+:root {
+  --bg: #14161a;
+  --surface: #1b1e24;
+  --surface-raised: #22262e;
+  --border: #2b313b;
+  --text: #e7e9ee;
+  --text-muted: #98a1b1;
+  --accent: #7aa2f7;
+  --accent-strong: #5b86e5;
+  --warning: #e0af68;
+  --radius: 10px;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app,
+.chat {
+  height: 100%;
+}
+
+html,
+body {
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font:
+    14px / 1.5 "Segoe UI Variable Text",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Three rows: header, the only scrollable region, composer. */
+.chat {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+/* --- header ------------------------------------------------------------- */
+
+.chat__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.chat__brand {
+  display: flex;
+  flex-direction: column;
+}
+
+.chat__name {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.chat__tagline {
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.chip {
+  margin: 0;
+  padding: 4px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.chip--ok {
+  border-color: color-mix(in srgb, #9ece6a 45%, transparent);
+  background: color-mix(in srgb, #9ece6a 12%, transparent);
+  color: #9ece6a;
+}
+
+.chip--error {
+  border-color: color-mix(in srgb, #f7768e 50%, transparent);
+  background: color-mix(in srgb, #f7768e 12%, transparent);
+  color: #f7768e;
+}
+
+/* Header right side: the transport chip plus the application-level warning (if any). */
+.chat__status {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 46ch;
+}
+
+.chat__notice {
+  margin: 0;
+  padding: 5px 10px;
+  border: 1px solid color-mix(in srgb, #f7768e 40%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, #f7768e 10%, transparent);
+  color: #ffc0c8;
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: right;
+}
+
+.chat__notice[hidden] {
+  display: none;
+}
+
+/* --- message list ------------------------------------------------------- */
+
+.chat__messages {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 20px 22px;
+  overflow-y: auto;
+  /* Keeps the scrollbar from shifting the bubbles between the empty and full states. */
+  scrollbar-gutter: stable;
+}
+
+.chat__messages:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.chat__empty {
+  margin: auto;
+  max-width: 44ch;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.message {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: min(78%, 68ch);
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.message--user {
+  align-self: flex-end;
+  border-color: transparent;
+  background: color-mix(in srgb, var(--accent) 20%, var(--surface));
+}
+
+.message__author {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* pre-wrap keeps composer newlines; anywhere stops a long token from widening the column. */
+.message__text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Footer: the bare model id that answered this turn. */
+.message__model {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  opacity: 0.75;
+}
+
+/* Mood reported after the reply: present, but never louder than the text. */
+.message__mood {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+}
+
+.message--error {
+  border-color: color-mix(in srgb, #f7768e 45%, transparent);
+  background: color-mix(in srgb, #f7768e 9%, var(--surface));
+}
+
+.message--error .message__text {
+  color: #ffc0c8;
+}
+
+/* A turn that failed after some text arrived: keep the text readable, mark it. */
+.message[data-state="error"] .message__text {
+  opacity: 0.7;
+}
+
+/* --- composer ----------------------------------------------------------- */
+
+.composer {
+  display: grid;
+  grid-template-areas:
+    "input send"
+    "hint hint";
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px 10px;
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.composer__input {
+  grid-area: input;
+  width: 100%;
+  min-height: 44px;
+  max-height: 168px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font: inherit;
+  resize: none;
+  /* WebView2 (Chromium 123+) grows the box with its content; older engines keep 44px. */
+  field-sizing: content;
+}
+
+.composer__input::placeholder {
+  color: var(--text-muted);
+}
+
+.composer__hint {
+  grid-area: hint;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.button {
+  grid-area: send;
+  align-self: end;
+  padding: 10px 16px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--accent-strong);
+  color: #0d1117;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.button:hover {
+  background: var(--accent);
+}
+
+.composer__input:focus-visible,
+.button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Baseline capability set for the Allice shell windows.",
+  "windows": ["chat", "settings"],
+  "permissions": [
+    "core:default",
+    "store:allow-load",
+    "store:allow-set",
+    "store:allow-save",
+    {
+      "identifier": "http:default",
+      "allow": [{ "url": "https://opencode.ai/inference/go/*" }]
+    }
+  ]
+}

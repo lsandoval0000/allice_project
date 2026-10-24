@@ -1,0 +1,64 @@
+{
+	"Version": 3,
+	"FileReferences": {
+		"Moc": "allice.moc3",
+		"Textures": [
+			"textures/texture_00.png",
+			"textures/texture_01.png"
+		],
+		"Physics": "allice.physics3.json",
+		"DisplayInfo": "allice.cdi3.json",
+		"Expressions": [
+			{
+				"Name": "捂脸",
+				"File": "exp/1.exp3.json"
+			},
+			{
+				"Name": "比耶",
+				"File": "exp/2.exp3.json"
+			},
+			{
+				"Name": "照相",
+				"File": "exp/3.exp3.json"
+			},
+			{
+				"Name": "脸红",
+				"File": "exp/4.exp3.json"
+			},
+			{
+				"Name": "黑脸",
+				"File": "exp/5.exp3.json"
+			},
+			{
+				"Name": "哭",
+				"File": "exp/6.exp3.json"
+			},
+			{
+				"Name": "流汗",
+				"File": "exp/7.exp3.json"
+			},
+			{
+				"Name": "星星",
+				"File": "exp/8.exp3.json"
+			}
+		]
+	},
+	"Groups": [
+		{
+			"Target": "Parameter",
+			"Name": "EyeBlink",
+			"Ids": [
+				"ParamEyeLOpen",
+				"ParamEyeROpen"
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Name": "LipSync",
+			"Ids": [
+				"ParamMouthOpenY"
+			]
+		}
+	],
+	"HitAreas": []
+}

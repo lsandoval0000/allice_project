@@ -1,0 +1,610 @@
+/**
+ * Transport proof for the sidecar client.
+ *
+ * Every dependency that touches the outside world (port discovery, fetch, timers, entropy,
+ * the supervisor event) is injected, so these tests never open a socket and never wait on a
+ * real clock — the reconnect loop is driven by releasing one queued sleep at a time.
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  BACKOFF_BASE_MS,
+  BACKOFF_CAP_MS,
+  type BackendClient,
+  backoffDelay,
+  type ChatEventPayloads,
+  createBackendClient,
+  createSseParser,
+  type SseFrame,
+  type SupervisorStatus,
+} from "./api";
+
+const flush = (): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+/** Waits (without real delay) until `predicate` holds; fails instead of hanging. */
+async function until(predicate: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (predicate()) {
+      return;
+    }
+    await flush();
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+/** A sleep whose completions the test controls, so no retry loop can spin on its own. */
+function sleepQueue(): {
+  sleep: (delayMs: number) => Promise<void>;
+  delays: number[];
+  pending: number;
+  release: () => number;
+} {
+  const queue: Array<{ delay: number; resolve: () => void }> = [];
+  const delays: number[] = [];
+  return {
+    sleep(delayMs: number): Promise<void> {
+      delays.push(delayMs);
+      return new Promise<void>((resolve) => {
+        queue.push({ delay: delayMs, resolve });
+      });
+    },
+    delays,
+    get pending(): number {
+      return queue.length;
+    },
+    release(): number {
+      const entry = queue.shift();
+      entry?.resolve();
+      return entry?.delay ?? 0;
+    },
+  };
+}
+
+/** A byte stream the test feeds frame by frame. */
+function sseStream(): {
+  body: ReadableStream<Uint8Array>;
+  push: (chunk: string) => void;
+  close: () => void;
+} {
+  const encoder = new TextEncoder();
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  const body = new ReadableStream<Uint8Array>({
+    start(streamController) {
+      controller = streamController;
+    },
+  });
+  return {
+    body,
+    push(chunk: string): void {
+      controller?.enqueue(encoder.encode(chunk));
+    },
+    close(): void {
+      controller?.close();
+    },
+  };
+}
+
+function eventFrame(name: string, payload: unknown): string {
+  return `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+interface Harness {
+  readonly client: BackendClient;
+  readonly calls: string[];
+  readonly sleeps: ReturnType<typeof sleepQueue>;
+  readonly statuses: string[];
+  port: number | null;
+  supervisor: ((status: SupervisorStatus) => void) | null;
+}
+
+interface HarnessOptions {
+  /** Responses per call, in order; the last one repeats. */
+  readonly respond: (url: string, call: number) => Response | Promise<Response>;
+}
+
+function harness(options: HarnessOptions): Harness {
+  const state: {
+    port: number | null;
+    supervisor: ((status: SupervisorStatus) => void) | null;
+  } = { port: 7, supervisor: null };
+  const calls: string[] = [];
+  const sleeps = sleepQueue();
+  const statuses: string[] = [];
+
+  const client = createBackendClient({
+    discoverPort: async () => state.port,
+    fetch: async (url) => {
+      calls.push(url);
+      return await options.respond(url, calls.length - 1);
+    },
+    sleep: sleeps.sleep,
+    random: () => 0.5,
+    watchSupervisor: async (handler) => {
+      state.supervisor = handler;
+      return () => {
+        state.supervisor = null;
+      };
+    },
+  });
+
+  client.onStatus((status) => {
+    statuses.push(status.state);
+  });
+
+  return {
+    client,
+    calls,
+    sleeps,
+    statuses,
+    get port() {
+      return state.port;
+    },
+    set port(value: number | null) {
+      state.port = value;
+    },
+    get supervisor() {
+      return state.supervisor;
+    },
+  };
+}
+
+describe("backoffDelay", () => {
+  it("starts at the base ceiling and uses the upper half of it", () => {
+    expect(backoffDelay(0, () => 0)).toBe(Math.round(BACKOFF_BASE_MS / 2));
+    expect(backoffDelay(0, () => 1)).toBe(BACKOFF_BASE_MS);
+  });
+
+  it("doubles the ceiling per attempt", () => {
+    expect(backoffDelay(1, () => 1)).toBe(BACKOFF_BASE_MS * 2);
+    expect(backoffDelay(2, () => 1)).toBe(BACKOFF_BASE_MS * 4);
+    expect(backoffDelay(3, () => 1)).toBe(BACKOFF_BASE_MS * 8);
+  });
+
+  it("never exceeds the cap, however many attempts fail", () => {
+    for (const attempt of [8, 16, 64, 1_000_000]) {
+      const delay = backoffDelay(attempt, () => 1);
+      expect(delay).toBeLessThanOrEqual(BACKOFF_CAP_MS);
+      expect(delay).toBeGreaterThanOrEqual(BACKOFF_CAP_MS / 2);
+    }
+  });
+
+  it("tolerates a negative or non-finite attempt and a broken random source", () => {
+    expect(backoffDelay(-3, () => 1)).toBe(BACKOFF_BASE_MS);
+    expect(backoffDelay(Number.NaN, () => 0)).toBe(Math.round(BACKOFF_BASE_MS / 2));
+    expect(backoffDelay(2, () => 5)).toBe(BACKOFF_BASE_MS * 4);
+    expect(backoffDelay(2, () => Number.NaN)).toBe(Math.round((BACKOFF_BASE_MS * 4) / 2));
+  });
+});
+
+describe("createSseParser", () => {
+  function framesOf(chunks: string[]): SseFrame[] {
+    const frames: SseFrame[] = [];
+    const feed = createSseParser((frame) => frames.push(frame));
+    for (const chunk of chunks) {
+      feed(chunk);
+    }
+    return frames;
+  }
+
+  it("extracts the event name and JSON payload", () => {
+    const frames = framesOf(['event: reply.delta\ndata: {"turnId":"t1","text":"hi"}\n\n']);
+    expect(frames).toEqual([{ event: "reply.delta", data: '{"turnId":"t1","text":"hi"}' }]);
+  });
+
+  it("reassembles frames split across arbitrary chunks", () => {
+    const payload = 'event: reply.delta\ndata: {"turnId":"t1","text":"hola"}\n\n';
+    for (let split = 1; split < payload.length; split += 1) {
+      const frames = framesOf([payload.slice(0, split), payload.slice(split)]);
+      expect(frames).toHaveLength(1);
+      expect(frames[0]?.event).toBe("reply.delta");
+    }
+  });
+
+  it("copes with CRLF split between two chunks", () => {
+    const frames = framesOf(["event: reply.done\r", '\ndata: {"turnId":"t1"}\r', "\n\r", "\n"]);
+    expect(frames).toEqual([{ event: "reply.done", data: '{"turnId":"t1"}' }]);
+  });
+
+  it("ignores keep-alive comments and frames without data", () => {
+    expect(framesOf([": keep-alive\n\n", "event: reply.done\n\n"])).toEqual([]);
+  });
+
+  it("joins multi-line data and ignores unknown fields", () => {
+    const frames = framesOf(["id: 7\nretry: 10\nevent: x\ndata: one\ndata: two\n\n"]);
+    expect(frames).toEqual([{ event: "x", data: "one\ntwo" }]);
+  });
+
+  it("emits every frame of a batched chunk in order", () => {
+    const frames = framesOf([
+      `${eventFrame("reply.start", { turnId: "a" })}${eventFrame("reply.done", { turnId: "a" })}`,
+    ]);
+    expect(frames.map((frame) => frame.event)).toEqual(["reply.start", "reply.done"]);
+  });
+});
+
+describe("BackendClient", () => {
+  it("runs the port -> health -> events handshake and reports connected", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) => {
+        if (url.endsWith("/health")) {
+          return json({ ok: true, version: "0.1.0", models: {} });
+        }
+        return new Response(stream.body, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    await test.client.connect();
+    expect(test.client.status()).toEqual({ state: "connected", port: 7, detail: null });
+    expect(test.calls).toEqual(["http://127.0.0.1:7/health", "http://127.0.0.1:7/events"]);
+    expect(test.statuses).toEqual(["connecting", "connected"]);
+    test.client.disconnect();
+  });
+
+  it("delivers every documented event to its handler and ignores junk", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const deltas: ChatEventPayloads["reply.delta"][] = [];
+    const moods: ChatEventPayloads["reply.mood"][] = [];
+    test.client.on("reply.delta", (payload) => deltas.push(payload));
+    test.client.on("reply.mood", (payload) => moods.push(payload));
+
+    await test.client.connect();
+    stream.push(eventFrame("reply.delta", { turnId: "t1", text: "Hel" }));
+    stream.push(eventFrame("reply.delta", { turnId: "t1", text: "lo" }));
+    // Malformed / unknown frames must be swallowed, not thrown at the UI.
+    stream.push(eventFrame("reply.delta", { text: "missing turn id" }));
+    stream.push(eventFrame("transcript.partial", { text: "reserved" }));
+    stream.push("data: not json\n\n");
+    stream.push(eventFrame("reply.mood", { turnId: "t1", mood: "happy", intensity: 0.7 }));
+
+    await until(() => moods.length === 1, "moods");
+    expect(deltas).toEqual([
+      { turnId: "t1", text: "Hel" },
+      { turnId: "t1", text: "lo" },
+    ]);
+    expect(moods).toEqual([{ turnId: "t1", mood: "happy", intensity: 0.7 }]);
+    test.client.disconnect();
+  });
+
+  it("delivers the voice loop's rms frames and drops the ones a mouth cannot use", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const frames: ChatEventPayloads["tts.rms"][] = [];
+    test.client.on("tts.rms", (payload) => frames.push(payload));
+
+    await test.client.connect();
+    stream.push(eventFrame("tts.rms", { turnId: "t1", value: 0.21, t: 0.4 }));
+    // An amplitude that is not a finite number cannot drive a mouth; `t` is the audio clock.
+    stream.push(eventFrame("tts.rms", { turnId: "t1", value: "loud", t: 0.45 }));
+    stream.push(eventFrame("tts.rms", { turnId: "t1", value: 0.3 }));
+
+    await until(() => frames.length >= 1, "rms frames");
+    await flush();
+    expect(frames).toEqual([{ turnId: "t1", value: 0.21, t: 0.4 }]);
+    test.client.disconnect();
+  });
+
+  it("closes the mouth on tts.end with or without a detail", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const ends: ChatEventPayloads["tts.end"][] = [];
+    test.client.on("tts.end", (payload) => ends.push(payload));
+
+    await test.client.connect();
+    stream.push(eventFrame("tts.end", { turnId: "t1" }));
+    stream.push(eventFrame("tts.end", { turnId: "t1", detail: "barge-in" }));
+
+    await until(() => ends.length === 2, "tts.end frames");
+    // `detail` is deliberately not carried: the overlay closes on the event name alone.
+    expect(ends).toEqual([{ turnId: "t1" }, { turnId: "t1" }]);
+    test.client.disconnect();
+  });
+
+  it("accepts the voice pipeline's loading status without dropping it", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const states: string[] = [];
+    test.client.on("backend.status", (payload) => states.push(payload.state));
+
+    await test.client.connect();
+    stream.push(
+      eventFrame("backend.status", {
+        state: "loading",
+        detail: "voice: loading the speech-detection model",
+      }),
+    );
+    stream.push(
+      eventFrame("backend.status", { state: "ready", detail: "chat model glm-5.3-flash" }),
+    );
+
+    await until(() => states.length === 2, "status events");
+    expect(states).toEqual(["loading", "ready"]);
+    test.client.disconnect();
+  });
+
+  it("stops delivering events after the handler is unsubscribed", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const seen: string[] = [];
+    const off = test.client.on("reply.delta", (payload) => seen.push(payload.text));
+
+    await test.client.connect();
+    stream.push(eventFrame("reply.delta", { turnId: "t1", text: "a" }));
+    await until(() => seen.length === 1, "first delta");
+    off();
+    stream.push(eventFrame("reply.delta", { turnId: "t1", text: "b" }));
+    await flush();
+    expect(seen).toEqual(["a"]);
+    test.client.disconnect();
+  });
+
+  it("retries the whole handshake with growing backoff when health fails", async () => {
+    const stream = sseStream();
+    let healthCalls = 0;
+    const test = harness({
+      respond: (url) => {
+        if (url.endsWith("/health")) {
+          healthCalls += 1;
+          return healthCalls === 1 ? json({ ok: false }, 503) : json({ ok: true });
+        }
+        return new Response(stream.body, { status: 200 });
+      },
+    });
+
+    await test.client.connect();
+    // The first attempt settles as a failure; the caller is never left waiting.
+    expect(test.client.status().state).toBe("connecting");
+    expect(test.client.status().detail).toContain("503");
+
+    await until(() => test.sleeps.pending === 1, "backoff sleep");
+    expect(test.sleeps.delays[0]).toBeGreaterThanOrEqual(BACKOFF_BASE_MS / 2);
+
+    test.sleeps.release();
+    await until(() => test.client.status().state === "connected", "reconnected");
+    expect(test.client.status().port).toBe(7);
+    expect(healthCalls).toBe(2);
+    test.client.disconnect();
+  });
+
+  it("re-discovers the port after the stream drops, because a restart changes it", async () => {
+    const first = sseStream();
+    const second = sseStream();
+    let events = 0;
+    const test = harness({
+      respond: (url) => {
+        if (url.endsWith("/health")) {
+          return json({ ok: true });
+        }
+        events += 1;
+        return new Response(events === 1 ? first.body : second.body, { status: 200 });
+      },
+    });
+
+    await test.client.connect();
+    expect(test.client.status().port).toBe(7);
+
+    test.port = 9;
+    first.close();
+    await until(() => test.client.status().state === "reconnecting", "drop detected");
+    await until(() => test.sleeps.pending === 1, "backoff sleep");
+
+    test.sleeps.release();
+    await until(() => test.client.status().state === "connected", "second connection");
+    expect(test.client.status().port).toBe(9);
+    expect(test.calls).toContain("http://127.0.0.1:9/health");
+    expect(test.calls).toContain("http://127.0.0.1:9/events");
+    test.client.disconnect();
+  });
+
+  it("keeps retrying while the supervisor has no port to offer", async () => {
+    const stream = sseStream();
+    const sleeps = sleepQueue();
+    let discovered = 0;
+    const client = createBackendClient({
+      discoverPort: async () => {
+        discovered += 1;
+        return discovered === 1 ? null : 7;
+      },
+      fetch: async (url) => {
+        if (url.endsWith("/health")) {
+          return json({ ok: true });
+        }
+        return new Response(stream.body, { status: 200 });
+      },
+      sleep: sleeps.sleep,
+      random: () => 0.5,
+      watchSupervisor: async () => () => undefined,
+    });
+
+    await client.connect();
+    expect(client.status().state).toBe("connecting");
+    expect(client.status().detail).toContain("port");
+    await until(() => sleeps.pending === 1, "retry sleep");
+    sleeps.release();
+    await until(() => client.status().state === "connected", "connected after port appears");
+    expect(discovered).toBe(2);
+    client.disconnect();
+  });
+
+  it("turns a supervisor give-up into the error state and stops retrying", async () => {
+    const test = harness({
+      respond: () => json({ ok: false }, 503),
+    });
+    await test.client.connect();
+    await until(() => test.sleeps.pending === 1, "backoff sleep");
+
+    const supervisor = test.supervisor;
+    if (supervisor === null) {
+      throw new Error("the supervisor watcher was never registered");
+    }
+    supervisor({
+      state: "error",
+      port: null,
+      restarts: 3,
+      detail: "allice-core kept stopping",
+    });
+    expect(test.client.status().state).toBe("error");
+    expect(test.client.status().detail).toBe("allice-core kept stopping");
+
+    test.sleeps.release();
+    await flush();
+    expect(test.client.status().state).toBe("error");
+    test.client.disconnect();
+  });
+
+  it("sends the message with its history and returns the turn id", async () => {
+    const stream = sseStream();
+    const sleeps = sleepQueue();
+    const calls: string[] = [];
+    const posted: Array<{ url: string; init?: RequestInit }> = [];
+
+    const client = createBackendClient({
+      discoverPort: async () => 7,
+      fetch: async (url, init) => {
+        calls.push(url);
+        if (url.endsWith("/health")) {
+          return json({ ok: true });
+        }
+        if (url.endsWith("/chat")) {
+          posted.push({ url, init });
+          return json({ turnId: "turn-42" });
+        }
+        return new Response(stream.body, { status: 200 });
+      },
+      sleep: sleeps.sleep,
+    });
+
+    await client.connect();
+    const accepted = await client.postChat("hola", [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+    ]);
+
+    expect(accepted).toEqual({ turnId: "turn-42" });
+    expect(calls).toContain("http://127.0.0.1:7/chat");
+    expect(posted).toHaveLength(1);
+    expect(posted[0]?.url).toBe("http://127.0.0.1:7/chat");
+    expect(posted[0]?.init?.method).toBe("POST");
+    expect(JSON.parse(String(posted[0]?.init?.body))).toEqual({
+      message: "hola",
+      history: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+      ],
+    });
+    expect(new Headers(posted[0]?.init?.headers).get("content-type")).toBe("application/json");
+    client.disconnect();
+  });
+
+  it("refuses to send before the handshake completed", async () => {
+    const client = createBackendClient({
+      discoverPort: async () => null,
+      fetch: async () => json({ ok: true }),
+      sleep: async () => undefined,
+    });
+    await expect(client.postChat("hola", [])).rejects.toThrow(/not connected/);
+  });
+
+  it("surfaces a rejected turn instead of inventing an id", async () => {
+    const stream = sseStream();
+    const client = createBackendClient({
+      discoverPort: async () => 7,
+      fetch: async (url) => {
+        if (url.endsWith("/health")) {
+          return json({ ok: true });
+        }
+        if (url.endsWith("/chat")) {
+          return json({ detail: "nope" }, 500);
+        }
+        return new Response(stream.body, { status: 200 });
+      },
+      sleep: async () => undefined,
+    });
+    await client.connect();
+    await expect(client.postChat("hola", [])).rejects.toThrow(/500/);
+    client.disconnect();
+  });
+
+  it("stops retrying once disconnected", async () => {
+    const test = harness({ respond: () => json({ ok: false }, 500) });
+    await test.client.connect();
+    await until(() => test.sleeps.pending === 1, "backoff sleep");
+
+    const callsBefore = test.calls.length;
+    test.client.disconnect();
+    test.sleeps.release();
+    await flush();
+    await flush();
+
+    expect(test.calls).toHaveLength(callsBefore);
+    expect(test.client.status().state).toBe("idle");
+  });
+
+  it("retries immediately when the supervisor reports the sidecar is up", async () => {
+    const stream = sseStream();
+    const sleeps = sleepQueue();
+    const supervisors: Array<(status: SupervisorStatus) => void> = [];
+    let healthCalls = 0;
+    const client = createBackendClient({
+      discoverPort: async () => 7,
+      fetch: async (url) => {
+        if (url.endsWith("/health")) {
+          healthCalls += 1;
+          return healthCalls === 1 ? json({ ok: false }, 503) : json({ ok: true });
+        }
+        return new Response(stream.body, { status: 200 });
+      },
+      sleep: sleeps.sleep,
+      random: () => 0.5,
+      watchSupervisor: async (handler) => {
+        supervisors.push(handler);
+        return () => undefined;
+      },
+    });
+
+    await client.connect();
+    expect(client.status().state).toBe("connecting");
+    await until(() => sleeps.pending === 1, "backoff sleep");
+
+    const handler = supervisors[0];
+    if (handler === undefined) {
+      throw new Error("the supervisor watcher was never registered");
+    }
+    handler({ state: "connected", port: 7, restarts: 0, detail: "ready" });
+
+    await until(() => client.status().state === "connected", "woken retry");
+    // The queued sleep was never released: the supervisor event cut the wait short.
+    expect(sleeps.pending).toBe(1);
+    client.disconnect();
+  });
+});

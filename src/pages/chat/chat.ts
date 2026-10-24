@@ -1,0 +1,507 @@
+/**
+ * Chat window: message list, composer and the streaming seam.
+ *
+ * No framework, no state store — the DOM *is* the state. A message element carries its own
+ * identity (`id` === `turnId`), so an SSE delta targets it directly without a side table:
+ * `reply.delta` calls {@link renderDelta} with the id the backend sent.
+ *
+ * Wiring lives in {@link attachBackend}: `reply.start` (model footer), `reply.delta`
+ * (streamed text), `reply.done` (final text), `reply.mood` (chip), `reply.error` (bubble) and
+ * the two status sources (sidecar transport + `backend.status`). The shell itself is mounted
+ * without a backend by the DOM tests, which keeps them network-free.
+ *
+ * Text is only ever inserted through `textContent` / text nodes: user input and model output
+ * both reach the list as text, never as markup.
+ */
+
+import type {
+  BackendClient,
+  BackendState,
+  BackendStatus,
+  BackendStatusEvent,
+  ChatHistoryEntry,
+} from "../../shared/api";
+import { backendClient } from "../../shared/api";
+
+export const APP_NAME = "Allice";
+
+/** Chip text before the first connection attempt settles. */
+export const STATUS_TEXT = "backend: connecting";
+
+/** Chip text per transport state; `connected` is what the milestone acceptance looks for. */
+export const STATUS_LABELS: Record<BackendState, string> = {
+  idle: STATUS_TEXT,
+  connecting: STATUS_TEXT,
+  connected: "backend: connected",
+  reconnecting: "backend: reconnecting",
+  error: "backend: error",
+};
+
+/** Ids later sub-plans (and the runtime evidence scripts) address. */
+export const ROOT_ID = "app";
+export const STATUS_ID = "backend-status";
+export const NOTICE_ID = "backend-notice";
+export const MESSAGE_LIST_ID = "chat-messages";
+export const COMPOSER_ID = "chat-composer";
+
+/** Marks the element a delta appends its text into. */
+const MESSAGE_TEXT_ATTR = "data-message-text";
+
+/** Marks the empty-state line, which the first message removes. */
+const EMPTY_ATTR = "data-chat-empty";
+
+/** How close to the bottom the list must be before a new chunk keeps following the stream. */
+const PIN_THRESHOLD_PX = 32;
+
+/** Residual `[mood:<name>:<intensity>]` left at the end of a reply, stripped on done. */
+const MOOD_TAG = /\[mood:[a-z]+:\d+(?:\.\d+)?\]\s*$/iu;
+
+export type MessageRole = "user" | "assistant";
+
+export interface MessageInit {
+  /** Stable element id; a later delta for the same id appends to this message. */
+  readonly id: string;
+  readonly role: MessageRole;
+  /** Initial body text. Always rendered as text, never parsed as markup. */
+  readonly text?: string;
+}
+
+/**
+ * The part of the transport the window needs. Kept structural so tests can pass a fake and
+ * the real client is not constructed just by importing this module.
+ */
+export type ChatBackend = Pick<
+  BackendClient,
+  "connect" | "on" | "onStatus" | "postChat" | "status"
+>;
+
+export interface ChatOptions {
+  /**
+   * Transport to send through. Without one the composer only echoes locally, which is what
+   * the shell-only DOM tests rely on.
+   */
+  readonly backend?: ChatBackend;
+}
+
+let localMessageCounter = 0;
+
+/**
+ * Id for a message this window composed itself. Server ids come from the backend, so a
+ * `local-` prefix can never collide with them.
+ */
+function nextLocalMessageId(): string {
+  localMessageCounter += 1;
+  return `local-${localMessageCounter}`;
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  node.className = className;
+  if (text !== undefined) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+/** The scroll container holding the conversation. */
+function messageListOrThrow(): HTMLElement {
+  const list = document.getElementById(MESSAGE_LIST_ID);
+  if (list === null) {
+    throw new Error(
+      `#${MESSAGE_LIST_ID} is not mounted: call mountChat() before rendering messages.`,
+    );
+  }
+  return list;
+}
+
+/** The body of a message element; created on demand for elements built outside this module. */
+function textBody(): HTMLElement {
+  const body = element("div", "message__text");
+  body.setAttribute(MESSAGE_TEXT_ATTR, "");
+  return body;
+}
+
+function bodyOf(message: HTMLElement): HTMLElement {
+  const existing = message.querySelector<HTMLElement>(`[${MESSAGE_TEXT_ATTR}]`);
+  if (existing !== null) {
+    return existing;
+  }
+  const body = textBody();
+  message.append(body);
+  return body;
+}
+
+function isPinnedToBottom(list: HTMLElement): boolean {
+  return list.scrollHeight - list.scrollTop - list.clientHeight <= PIN_THRESHOLD_PX;
+}
+
+function followStream(list: HTMLElement, wasPinned: boolean): void {
+  if (wasPinned) {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+/**
+ * Returns the message element for `msgId`, creating it when absent.
+ *
+ * Creation order is call order, which is why a stream that creates two messages in one tick
+ * still renders them in the order the backend produced them.
+ */
+function ensureMessage(list: HTMLElement, msgId: string, role: MessageRole): HTMLElement {
+  if (msgId.trim().length === 0) {
+    throw new Error("A message needs a non-empty id: the element id is the streaming target.");
+  }
+
+  const existing = document.getElementById(msgId);
+  if (existing !== null) {
+    if (existing.dataset.role === undefined) {
+      throw new Error(`Element id "${msgId}" already belongs to something that is not a message.`);
+    }
+    return existing;
+  }
+
+  const message = element("article", `message message--${role}`);
+  message.id = msgId;
+  // The marker doubles as the "is this one of ours?" check above.
+  message.dataset.role = role;
+  message.append(
+    element("span", "message__author", role === "user" ? "You" : APP_NAME),
+    textBody(),
+  );
+
+  list.querySelector(`[${EMPTY_ATTR}]`)?.remove();
+  list.append(message);
+  return message;
+}
+
+/**
+ * Renders a whole message (replace-style).
+ *
+ * Used for locally composed messages and for anything that arrives complete. Calling it twice
+ * with the same id replaces the text instead of duplicating the bubble.
+ */
+export function renderMessage(init: MessageInit): HTMLElement {
+  const list = messageListOrThrow();
+  const wasPinned = isPinnedToBottom(list);
+  const message = ensureMessage(list, init.id, init.role);
+  bodyOf(message).textContent = init.text ?? "";
+  followStream(list, wasPinned);
+  return message;
+}
+
+/**
+ * Appends `text` to the message `msgId`, creating the message on first use.
+ *
+ * This is the seam the core-chat sub-plan drives from SSE: it does not know or care whether
+ * the message already exists. Text arrives as a text node, so partial markup in a stream
+ * (`"<scr"`, `"ipt>"`) can never become an element.
+ *
+ * Returns the message element for callers that want to inspect or scroll to it.
+ */
+export function renderDelta(msgId: string, text: string): HTMLElement {
+  const list = messageListOrThrow();
+  const wasPinned = isPinnedToBottom(list);
+  const message = ensureMessage(list, msgId, "assistant");
+  if (text.length > 0) {
+    bodyOf(message).append(document.createTextNode(text));
+  }
+  followStream(list, wasPinned);
+  return message;
+}
+
+function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTMLFormElement {
+  const label = element("label", "visually-hidden", "Message");
+  label.setAttribute("for", COMPOSER_ID);
+
+  const composer = element("textarea", "composer__input");
+  composer.id = COMPOSER_ID;
+  composer.rows = 1;
+  composer.placeholder = "Message Allice…";
+  composer.spellcheck = true;
+  composer.setAttribute("aria-describedby", "composer-hint");
+
+  const send = element("button", "button", "Send");
+  send.type = "submit";
+
+  const hint = element(
+    "p",
+    "composer__hint",
+    "Enter sends · Shift+Enter adds a line. Replies stream from the local Allice core.",
+  );
+  hint.id = "composer-hint";
+
+  const form = element("form", "composer");
+  form.append(label, composer, send, hint);
+
+  const submit = (): void => {
+    const text = composer.value;
+    if (text.trim().length === 0) {
+      return;
+    }
+
+    const id = nextLocalMessageId();
+    // Snapshot before the new message joins the list: the backend wants the *prior* turns.
+    const history = backend === undefined ? [] : conversationHistory(list);
+    renderMessage({ id, role: "user", text });
+    composer.value = "";
+    composer.focus();
+
+    if (backend !== undefined) {
+      void sendTurn(backend, id, text, history);
+    }
+  };
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    submit();
+  });
+
+  // Enter sends, Shift+Enter inserts a newline, and IME composition never submits mid-word.
+  composer.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing) {
+      return;
+    }
+    event.preventDefault();
+    submit();
+  });
+
+  return form;
+}
+
+/**
+ * Sends one turn; failures become an error bubble instead of an exception in an event handler.
+ *
+ * `POST /chat` only acknowledges the turn: the reply (and any model failure) arrives on the
+ * event stream, keyed by the returned `turnId`.
+ */
+async function sendTurn(
+  backend: ChatBackend,
+  userMessageId: string,
+  text: string,
+  history: readonly ChatHistoryEntry[],
+): Promise<void> {
+  try {
+    await backend.postChat(text, history);
+  } catch (error) {
+    renderErrorBubble(`error-${userMessageId}`, messageOf(error));
+  }
+}
+
+/** The conversation so far, in DOM order — the same order the user sees it. */
+function conversationHistory(list: HTMLElement): ChatHistoryEntry[] {
+  const entries: ChatHistoryEntry[] = [];
+  for (const node of list.querySelectorAll<HTMLElement>(".message[data-role]")) {
+    if (node.classList.contains("message--error")) {
+      continue;
+    }
+    const role = node.dataset.role;
+    if (role !== "user" && role !== "assistant") {
+      continue;
+    }
+    const content = node.querySelector<HTMLElement>(`[${MESSAGE_TEXT_ATTR}]`)?.textContent ?? "";
+    if (content.trim().length === 0) {
+      continue;
+    }
+    entries.push({ role, content });
+  }
+  return entries;
+}
+
+/**
+ * Removes a trailing mood tag from finished text.
+ *
+ * The backend already strips it while streaming; this is the client-side guarantee the
+ * sub-plan asks for, so a model that disobeys the prompt can never leave `[mood:…]` on screen.
+ */
+export function stripMoodTag(text: string): string {
+  return MOOD_TAG.test(text) ? text.replace(MOOD_TAG, "").trimEnd() : text;
+}
+
+function renderErrorBubble(id: string, detail: string): void {
+  // Reuses the normal bubble, so an error is styled like a message but never mistaken for one.
+  const message = renderMessage({ id, role: "assistant", text: `Reply failed — ${detail}` });
+  message.classList.add("message--error");
+  message.setAttribute("role", "alert");
+}
+
+function showModel(turnId: string, model: string): void {
+  // Creating the bubble here (empty delta) means the footer exists even before any text.
+  const message = renderDelta(turnId, "");
+  message.querySelector(".message__model")?.remove();
+  const footer = element("span", "message__model", model);
+  footer.title = `Model: ${model}`;
+  message.append(footer);
+}
+
+function finishReply(turnId: string): void {
+  const message = document.getElementById(turnId);
+  if (message === null || message.dataset.role === undefined) {
+    return;
+  }
+  const body = message.querySelector<HTMLElement>(`[${MESSAGE_TEXT_ATTR}]`);
+  if (body !== null) {
+    const current = body.textContent ?? "";
+    const cleaned = stripMoodTag(current);
+    if (cleaned !== current) {
+      body.textContent = cleaned;
+    }
+  }
+  message.dataset.state = "done";
+}
+
+function showMood(turnId: string, mood: string, intensity: number): void {
+  const message = document.getElementById(turnId) ?? renderDelta(turnId, "");
+  message.querySelector(".message__mood")?.remove();
+  const chip = element("span", "message__mood", mood);
+  chip.title = `${mood} (${Math.round(intensity * 100)}%)`;
+  message.append(chip);
+}
+
+function showTurnError(turnId: string, detail: string): void {
+  renderErrorBubble(`error-${turnId}`, detail);
+  const message = document.getElementById(turnId);
+  if (message !== null) {
+    message.dataset.state = "error";
+  }
+}
+
+function renderStatus(root: ParentNode, status: BackendStatus): void {
+  const chip = root.querySelector<HTMLElement>(`#${STATUS_ID}`);
+  if (chip === null) {
+    return;
+  }
+  const label = STATUS_LABELS[status.state];
+  if (chip.textContent !== label) {
+    chip.textContent = label;
+  }
+  chip.dataset.state = status.state;
+  chip.classList.toggle("chip--ok", status.state === "connected");
+  chip.classList.toggle("chip--error", status.state === "error");
+  chip.title = status.detail ?? `backend ${status.state}`;
+}
+
+function showBackendNotice(root: ParentNode, status: BackendStatusEvent): void {
+  const chip = root.querySelector<HTMLElement>(`#${STATUS_ID}`);
+  if (chip !== null) {
+    // The chip stays transport-accurate; `backend.status` is the *application* state.
+    chip.dataset.backend = status.state;
+  }
+  const notice = root.querySelector<HTMLElement>(`#${NOTICE_ID}`);
+  if (notice === null) {
+    return;
+  }
+  const failed = status.state === "error";
+  notice.hidden = !failed;
+  notice.textContent = failed ? status.detail : "";
+}
+
+/**
+ * Binds the window to a backend: events into the message list, transport state into the chip.
+ *
+ * Returns a detach function, so the settings window or a later sub-plan can rebind without
+ * leaking handlers.
+ */
+export function attachBackend(root: ParentNode, backend: ChatBackend): () => void {
+  renderStatus(root, backend.status());
+  const offs: Array<() => void> = [
+    backend.on("reply.start", ({ turnId, model }) => {
+      showModel(turnId, model);
+    }),
+    backend.on("reply.delta", ({ turnId, text }) => {
+      renderDelta(turnId, text);
+    }),
+    backend.on("reply.done", ({ turnId }) => {
+      finishReply(turnId);
+    }),
+    backend.on("reply.mood", ({ turnId, mood, intensity }) => {
+      showMood(turnId, mood, intensity);
+    }),
+    backend.on("reply.error", ({ turnId, detail }) => {
+      showTurnError(turnId, detail);
+    }),
+    backend.on("backend.status", (status) => {
+      showBackendNotice(root, status);
+    }),
+    backend.onStatus((status) => {
+      renderStatus(root, status);
+    }),
+  ];
+
+  return () => {
+    for (const off of offs) {
+      off();
+    }
+  };
+}
+
+/** Mounts the window and connects it to the real sidecar. The app's entry point. */
+export function startChat(root: HTMLElement, backend: ChatBackend = backendClient): HTMLElement {
+  const list = mountChat(root, { backend });
+  attachBackend(root, backend);
+  void backend.connect().catch((error: unknown) => {
+    console.error("[allice] could not start the chat backend", error);
+  });
+  return list;
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Renders the chat shell into `root` and returns the message list.
+ *
+ * Idempotent from the caller's point of view: the window boots exactly once, and later
+ * sub-plans only stream into the list this returns. Passing a backend wires the composer;
+ * without one the window stays a local echo (the DOM tests' mode).
+ */
+export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLElement {
+  const status = element("p", "chip", STATUS_TEXT);
+  status.id = STATUS_ID;
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  status.title = "Connecting to the local Allice core…";
+
+  const notice = element("p", "chat__notice", "");
+  notice.id = NOTICE_ID;
+  notice.hidden = true;
+  notice.setAttribute("role", "status");
+  notice.setAttribute("aria-live", "polite");
+
+  const statusBlock = element("div", "chat__status");
+  statusBlock.append(status, notice);
+
+  const brand = element("div", "chat__brand");
+  brand.append(
+    element("span", "chat__name", APP_NAME),
+    element("span", "chat__tagline", "Desktop companion"),
+  );
+
+  const header = element("header", "chat__header");
+  header.append(brand, statusBlock);
+
+  const list = element("div", "chat__messages");
+  list.id = MESSAGE_LIST_ID;
+  list.tabIndex = 0;
+  list.setAttribute("role", "log");
+  list.setAttribute("aria-live", "polite");
+  list.setAttribute("aria-label", "Conversation");
+
+  const empty = element(
+    "p",
+    "chat__empty",
+    "No messages yet. Say hello — the reply streams in once the backend is connected.",
+  );
+  empty.setAttribute(EMPTY_ATTR, "");
+  list.append(empty);
+
+  const shell = element("div", "chat");
+  shell.append(header, list, buildComposer(list, options.backend));
+
+  root.replaceChildren(shell);
+  return list;
+}

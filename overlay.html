@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Allice Avatar</title>
+  </head>
+  <body>
+    <div id="overlay-root"></div>
+    <!-- Cubism Core is proprietary and not on npm, so it ships as a vendored classic script.
+         Classic scripts are evaluated before deferred module scripts, which makes
+         `Live2DCubismCore` a global by the time the entry module below runs. -->
+    <script src="/live2d/live2dcubismcore.min.js"></script>
+    <script type="module" src="/src/pages/overlay/main.ts"></script>
+  </body>
+</html>
