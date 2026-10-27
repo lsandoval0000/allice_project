@@ -132,6 +132,13 @@ export interface AvatarSettings {
 }
 
 export interface MemorySettings {
+  /**
+   * Whether the sidecar stores, extracts and recalls anything.
+   *
+   * `true` by default (GR-011): a fresh document opts *in* to continuity, and the Memory tab's
+   * switch is how a user opts out. It is read by the sidecar when it builds its memory
+   * collaborator, so a change applies the next time Allice starts.
+   */
   enabled: boolean;
 }
 
@@ -207,8 +214,9 @@ export function defaultSettings(): Settings {
       ttsVoiceEs: "",
     },
     avatar: { enabled: false, modelFile: null, scale: 1, opacity: 1, monitor: null },
-    // Opt-in: nothing is stored or extracted until the user enables it.
-    memory: { enabled: false },
+    // On by default (GR-011): continuity is the product promise, so storage is opt-out, not
+    // opt-in. A document that already carries an explicit `false` keeps it.
+    memory: { enabled: true },
     skills: { allowTrustedSilent: false },
     permissions: {
       computerControl: false,
@@ -375,7 +383,7 @@ export function normaliseSettings(value: unknown): Settings {
       opacity: numberOr(avatar.opacity, 1, 0, 1),
       monitor: monitorOr(avatar.monitor),
     },
-    memory: { enabled: booleanOr(memory.enabled, false) },
+    memory: { enabled: booleanOr(memory.enabled, true) },
     skills: { allowTrustedSilent: booleanOr(skills.allowTrustedSilent, false) },
     permissions: {
       computerControl: booleanOr(permissions.computerControl, false),

@@ -72,7 +72,12 @@ class ScriptedRunner:
         self.finished = asyncio.Event()
 
     async def run_turn(
-        self, turn_id: str, message: str, history: Sequence[ChatMessage] = ()
+        self,
+        turn_id: str,
+        message: str,
+        history: Sequence[ChatMessage] = (),
+        *,
+        modality: str = "chat",
     ) -> None:
         self.histories.append(tuple(history))
         self.started.set()

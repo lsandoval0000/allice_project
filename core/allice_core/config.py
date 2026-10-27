@@ -17,14 +17,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
+from allice_core import paths
 from allice_core.llm.catalog import ModelInfo
 
 __all__ = [
@@ -34,6 +33,7 @@ __all__ = [
     "VOICE_HOTKEY_MAX_LENGTH",
     "VOICE_TTS_DEFAULT",
     "CatalogCache",
+    "MemorySettings",
     "Modality",
     "ModelSelection",
     "OpenCodeSettings",
@@ -203,10 +203,24 @@ class VoiceSettings(BaseModel):
         return value.strip() if isinstance(value, str) else ""
 
 
+class MemorySettings(BaseModel):
+    """``memory`` — the Memory tab's section, matching ``MemorySettings`` in ``settings.ts``.
+
+    ``enabled`` is the single switch. With it **off** the sidecar builds no memory collaborator at
+    all: no turn is recorded, nothing is extracted and nothing is retrieved. It ships **on**
+    (GR-011) because continuity is the product promise — storage is opt-out, not opt-in — while a
+    document that already carries an explicit ``false`` keeps it.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+    enabled: bool = True
+
+
 class Settings(BaseModel):
     """The parts of the settings document this sidecar consumes.
 
-    ``extra="ignore"`` keeps the other tabs' sections (avatar, memory, …) out of the model
+    ``extra="ignore"`` keeps the other tabs' sections (avatar, skills, …) out of the model
     without pretending we own their schema.
     """
 
@@ -214,17 +228,13 @@ class Settings(BaseModel):
 
     models: ModelSelection = ModelSelection()
     voice: VoiceSettings = VoiceSettings()
+    memory: MemorySettings = MemorySettings()
     opencode: OpenCodeSettings = OpenCodeSettings()
 
 
 def settings_path() -> Path:
     """Location of the settings document shared with the Tauri shell."""
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "Allice" / SETTINGS_FILE_NAME
+    return paths.data_dir() / SETTINGS_FILE_NAME
 
 
 def load_settings(path: Path | None = None) -> Settings:

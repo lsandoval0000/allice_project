@@ -76,6 +76,16 @@ fn main() {
             if let Err(error) = triggers::install(app.handle()) {
                 eprintln!("allice: the push-to-talk hotkey is unavailable: {error}");
             }
+            // R-005: a document still carrying the `memory.enabled: false` default this app used
+            // to ship is flipped to the GR-011 default exactly once. It has to happen *here*: the
+            // line below spawns the Python core, and `create_app` decides at construction whether
+            // it builds a memory collaborator at all — a frontend migration would land after that
+            // decision and the first launch after the upgrade would still run memory-less. A
+            // failure is reported and swallowed: the app boots on its defaults, never refuses to
+            // start over a document it could not migrate.
+            if let Err(error) = settings::migrate_legacy_memory_default(app.handle()) {
+                eprintln!("allice: the legacy memory default could not be migrated: {error}");
+            }
             // The Python core is a managed child of this process: started here, supervised
             // for the whole run, and stopped in the `RunEvent::Exit` hook below.
             app.manage(sidecar::Sidecar::start(app.handle().clone()));

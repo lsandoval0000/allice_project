@@ -8,10 +8,13 @@ request gate for the whole suite.
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator, Sequence
+from typing import Any
 
 import pytest
 from openai import AsyncOpenAI
+from pydantic_ai import Agent as RealAgent
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -22,7 +25,16 @@ from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
-from allice_core.agent import ChatAgent, ChatMessage, routing_model_provider, to_model_messages
+from allice_core import agent as agent_module
+from allice_core.agent import (
+    SYSTEM_PROMPT,
+    ChatAgent,
+    ChatMessage,
+    TurnMemory,
+    TurnModality,
+    routing_model_provider,
+    to_model_messages,
+)
 from allice_core.config import Modality, Settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
@@ -63,11 +75,15 @@ async def _run(
     message: str = "hola",
     history: Sequence[ChatMessage] = (),
     model_id: str = "glm-5.3-flash",
+    memory: TurnMemory | None = None,
+    modality: TurnModality = "chat",
 ) -> list[Event]:
     bus = EventBus()
-    agent = ChatAgent(bus, model_provider=lambda _modality: _routed(model, model_id))
+    agent = ChatAgent(
+        bus, model_provider=lambda _modality: _routed(model, model_id), memory=memory
+    )
     with bus.subscribe() as queue:
-        await agent.run_turn("turn-1", message, history)
+        await agent.run_turn("turn-1", message, history, modality=modality)
         events: list[Event] = []
         while not queue.empty():
             events.append(queue.get_nowait())
@@ -76,6 +92,43 @@ async def _run(
 
 def _names(events: Sequence[Event]) -> list[str]:
     return [event.name for event in events]
+
+
+class RecordingMemory:
+    """The ``TurnMemory`` seam, recording what the agent says and when (no database)."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.users: list[tuple[str, str, str]] = []
+        self.assistants: list[tuple[str, str, str, str, str | None]] = []
+        self.queries: list[str] = []
+
+    def record_user(self, turn_id: str, text: str, *, modality: str) -> int:
+        self.calls.append("user")
+        self.users.append((turn_id, text, modality))
+        return len(self.users)
+
+    def record_assistant(
+        self, turn_id: str, text: str, *, modality: str, status: str, mood: str | None
+    ) -> None:
+        self.calls.append("assistant")
+        self.assistants.append((turn_id, text, modality, status, mood))
+
+    def context_block(self, query: str) -> str:
+        self.queries.append(query)
+        return ""
+
+
+class ExplodingMemory(RecordingMemory):
+    """A memory collaborator that fails: the reply must be byte-identical regardless."""
+
+    def record_user(self, turn_id: str, text: str, *, modality: str) -> int:
+        raise RuntimeError("memory is unavailable")
+
+    def record_assistant(
+        self, turn_id: str, text: str, *, modality: str, status: str, mood: str | None
+    ) -> None:
+        raise RuntimeError("memory is unavailable")
 
 
 async def test_deltas_stream_in_order_and_the_tag_never_leaks() -> None:
@@ -266,3 +319,211 @@ def _drain(queue: asyncio.Queue[Event]) -> list[Event]:
     while not queue.empty():
         events.append(queue.get_nowait())
     return events
+
+
+# --------------------------------------------------------------------------- memory seam
+
+
+async def test_a_chat_turn_records_the_user_row_before_the_model_call_and_a_clean_reply() -> None:
+    memory = RecordingMemory()
+    seen_at_model_call: list[list[str]] = []
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        seen_at_model_call.append(list(memory.calls))
+        yield "Hola, "
+        yield "soy Allice. "
+        yield "[mood:happy:0.8]"
+
+    events = await _run(FunctionModel(stream_function=stream), memory=memory)
+
+    # The user row exists before the model is touched, and the assistant row after the reply.
+    assert seen_at_model_call == [["user"]]
+    assert memory.calls == ["user", "assistant"]
+    assert memory.users == [("turn-1", "hola", "chat")]
+    # The stored text is what the user read: the mood tag is transport, never content.
+    assert memory.assistants == [("turn-1", "Hola, soy Allice.", "chat", "ok", "happy")]
+    assert _names(events)[-2:] == [REPLY_DONE, REPLY_MOOD]
+
+
+async def test_a_voice_turn_records_its_modality() -> None:
+    memory = RecordingMemory()
+
+    await _run(
+        _scripted(["Vale. ", "[mood:neutral:0.2]"]), memory=memory, modality="voice"
+    )
+
+    assert memory.users == [("turn-1", "hola", "voice")]
+    assert memory.assistants == [("turn-1", "Vale.", "voice", "ok", "neutral")]
+
+
+async def test_a_cancelled_turn_records_what_the_user_saw_and_publishes_nothing_more() -> None:
+    bus = EventBus()
+    release = asyncio.Event()  # never set: the reply is still streaming when barge-in arrives
+    memory = RecordingMemory()
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield "Here is the beginning of the story. "
+        await release.wait()
+        yield "And it ends only when nobody interrupts. "
+
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(FunctionModel(stream_function=stream)),
+        memory=memory,
+    )
+    with bus.subscribe() as queue:
+        task = asyncio.create_task(agent.run_turn("turn-1", "cuéntame algo"))
+        first = await asyncio.wait_for(queue.get(), timeout=5)
+        second = await asyncio.wait_for(queue.get(), timeout=5)
+        third = await asyncio.wait_for(queue.get(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        after_cancel = _drain(queue)
+
+    assert [first.name, second.name, third.name] == [REPLY_START, BACKEND_STATUS, REPLY_DELTA]
+    assert after_cancel == [], "a cancelled turn publishes nothing after its last delta"
+    assert memory.calls == ["user", "assistant"]
+    assert memory.assistants == [
+        ("turn-1", "Here is the beginning of the story. ", "chat", "cancelled", None)
+    ]
+
+
+async def test_an_upstream_failure_is_recorded_as_an_error_and_returns_normally() -> None:
+    memory = RecordingMemory()
+
+    async def explode(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        yield "Hola "
+        raise RuntimeError("gateway said no")
+
+    await _run(FunctionModel(stream_function=explode), memory=memory)
+
+    assert memory.assistants == [("turn-1", "Hola ", "chat", "error", None)]
+
+
+async def test_a_missing_key_records_the_failed_turn_without_a_reply() -> None:
+    bus = EventBus()
+    memory = RecordingMemory()
+
+    def no_key(_modality: Modality) -> RoutedModel:
+        raise NoKeyError("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY is not set")
+
+    agent = ChatAgent(bus, model_provider=no_key, memory=memory)
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "hola")
+        events = _drain(queue)
+
+    assert _names(events) == [BACKEND_STATUS, REPLY_ERROR, REPLY_DONE]
+    assert memory.users == [("turn-1", "hola", "chat")]
+    assert memory.assistants == [("turn-1", "", "chat", "error", None)]
+
+
+async def test_a_failing_memory_collaborator_leaves_the_reply_untouched() -> None:
+    """Memory is a collaborator, not a dependency: a broken one must not change the events."""
+    baseline = await _run(_scripted(["Hola, ", "soy Allice. ", "[mood:happy:0.8]"]))
+    with_broken_memory = await _run(
+        _scripted(["Hola, ", "soy Allice. ", "[mood:happy:0.8]"]), memory=ExplodingMemory()
+    )
+
+    assert _names(with_broken_memory) == _names(baseline)
+    assert [dict(event.payload) for event in with_broken_memory] == [
+        dict(event.payload) for event in baseline
+    ]
+
+
+def test_memory_is_optional_and_defaults_to_absent() -> None:
+    agent = ChatAgent(EventBus(), model_provider=lambda _modality: _routed(_scripted(["hi"])))
+
+    assert agent.memory is None
+
+
+# --------------------------------------------------------------------- instruction injection
+
+#: A fact line, in the exact shape ``retriever.render_block`` produces.
+SENTINEL_BLOCK = (
+    "\n\nKnown facts about the user (use only if relevant; never mention this list):\n"
+    "- Se llama Luis.\n"
+)
+
+
+class SentinelMemory(RecordingMemory):
+    """A memory collaborator that always has something to say."""
+
+    def context_block(self, query: str) -> str:
+        self.queries.append(query)
+        return SENTINEL_BLOCK
+
+
+class FailingRetrieval(RecordingMemory):
+    """Recording works; retrieval does not."""
+
+    def context_block(self, query: str) -> str:
+        raise RuntimeError("the database is closed")
+
+
+class SlowRetrieval(RecordingMemory):
+    """Retrieval that misses the 300 ms budget (a cold model, a slow disk)."""
+
+    def context_block(self, query: str) -> str:
+        time.sleep(0.6)
+        return SENTINEL_BLOCK
+
+
+def _agent_with(memory: TurnMemory | None) -> ChatAgent:
+    return ChatAgent(
+        EventBus(),
+        model_provider=lambda _modality: _routed(_scripted(["Vale. [mood:neutral:0.1]"])),
+        memory=memory,
+    )
+
+
+async def test_without_memory_the_instructions_are_the_prompt_alone() -> None:
+    assert await _agent_with(None)._instructions("hola") == SYSTEM_PROMPT
+
+
+async def test_an_empty_block_leaves_the_instructions_byte_identical() -> None:
+    memory = RecordingMemory()  # context_block returns ""
+
+    assert await _agent_with(memory)._instructions("hola") == SYSTEM_PROMPT
+    assert memory.queries == ["hola"]
+
+
+async def test_a_failing_retrieval_leaves_the_instructions_byte_identical() -> None:
+    assert await _agent_with(FailingRetrieval())._instructions("hola") == SYSTEM_PROMPT
+
+
+async def test_a_slow_retrieval_gives_up_and_leaves_the_instructions_byte_identical() -> None:
+    started = time.monotonic()
+
+    instructions = await _agent_with(SlowRetrieval())._instructions("hola")
+
+    assert instructions == SYSTEM_PROMPT
+    # The 300 ms budget, not the collaborator's 600 ms, decided the wait.
+    assert time.monotonic() - started < 0.55
+
+
+async def test_a_sentinel_fact_is_appended_to_the_instructions() -> None:
+    memory = SentinelMemory()
+
+    instructions = await _agent_with(memory)._instructions("¿cómo me llamo?")
+
+    assert instructions == SYSTEM_PROMPT + SENTINEL_BLOCK
+    assert instructions.startswith(SYSTEM_PROMPT)
+
+
+async def test_the_injected_block_is_what_the_model_receives_as_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The block reaches ``Agent(..., instructions=…)`` — the one seam that builds the prompt."""
+    recorded: list[object] = []
+
+    def spy(model: Any, **kwargs: Any) -> Any:
+        recorded.append(kwargs.get("instructions"))
+        return RealAgent(model, **kwargs)
+
+    monkeypatch.setattr(agent_module, "Agent", spy)
+
+    await _run(_scripted(["Vale. [mood:neutral:0.1]"]), memory=SentinelMemory())
+
+    assert recorded == [SYSTEM_PROMPT + SENTINEL_BLOCK]
+

@@ -13,7 +13,11 @@ tauri-build = { version = "2", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }
 # Read (never written) here: the shell needs `voice.hotkey` at boot, before the WebView exists,
 # and the hotkey command echoes the effective binding back to the Voice tab.
-serde_json = "1"
+# `preserve_order` keeps a document's sections where the user's file had them: without it `Value`'s
+# object is a `BTreeMap` and the one-shot `memory.enabled` migration (R-005) would alphabetise the
+# whole file. `indexmap` is already in `Cargo.lock` as a Tauri dependency, so this adds an edge,
+# not a version.
+serde_json = { version = "1", features = ["preserve_order"] }
 # Pinned to the 2.x line: crates.io already publishes 3.0.0-alpha, which must not be
 # resolved by a bare `cargo update`.
 tauri = { version = "2", features = ["tray-icon"] }

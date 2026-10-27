@@ -587,10 +587,13 @@ def test_a_missing_model_keeps_the_vad_loop_usable(assets: VoiceAssets) -> None:
 
 def test_the_prefetch_check_reports_presence_without_the_network(tmp_path: Path) -> None:
     target = tmp_path / "medium"
+    # ``--kind stt``: the check must report *this* directory, not whichever models the machine's
+    # real data home happens to hold (the suite redirects ALLICE_DATA_DIR at tmp_path).
+    check = ["--check", "--kind", "stt", "--dir", str(target)]
 
-    assert prefetch_main(["--check", "--dir", str(target)]) == 1
+    assert prefetch_main(check) == 1
     _weights(target)
-    assert prefetch_main(["--check", "--dir", str(target)]) == 0
+    assert prefetch_main(check) == 0
 
 
 def test_prefetch_is_idempotent_and_does_not_touch_the_hub(

@@ -11,10 +11,11 @@ tag never reaches ``reply.delta``; the resolved mood is published as ``reply.moo
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Callable, Sequence
-from typing import Literal, TypeAlias
+from typing import Final, Literal, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent
@@ -36,16 +37,21 @@ from allice_core.ipc.events import (
     ReplyMood,
     ReplyStart,
 )
-from allice_core.llm.mood import MoodStreamFilter, parse_mood
+from allice_core.llm.mood import Mood, MoodStreamFilter, parse_mood
 from allice_core.llm.opencode import KEY_ENV_VAR, NoKeyError, RoutedModel, build_model
 from allice_core.llm.resolver import ModelResolver
 
 __all__ = [
+    "MEMORY_CONTEXT_MAX_CHARS",
+    "RETRIEVAL_TIMEOUT_SECONDS",
     "SYSTEM_PROMPT",
     "ChatAgent",
     "ChatMessage",
     "ChatRole",
     "ModelProvider",
+    "TurnMemory",
+    "TurnModality",
+    "TurnStatus",
     "routing_model_provider",
     "to_model_messages",
 ]
@@ -54,6 +60,15 @@ logger = logging.getLogger(__name__)
 
 #: Max length of a detail string that goes into a user-visible error bubble.
 _MAX_DETAIL = 400
+
+#: How long a turn waits for memory before answering without it. A warm embedder answers in
+#: milliseconds; past this the reply goes out and the late result is discarded.
+RETRIEVAL_TIMEOUT_SECONDS: Final = 0.3
+
+#: Hard cap on the injected block. Mirrors ``memory.retriever.BLOCK_MAX_CHARS``; repeated here
+#: because the agent deliberately imports no part of the memory package (the collaborator is a
+#: protocol), and a prompt that grows past this is a latency bug in the voice loop.
+MEMORY_CONTEXT_MAX_CHARS: Final = 600
 
 SYSTEM_PROMPT = """\
 You are Allice, a warm, quick-witted desktop companion who lives on the user's computer.
@@ -84,6 +99,42 @@ class ChatMessage(BaseModel):
 #: ``modality -> routed model``. Tests inject a stub, so no HTTP client is ever built.
 ModelProvider: TypeAlias = Callable[[Modality], RoutedModel]
 
+#: How a turn was *delivered*: typed into the chat box, or spoken through the voice loop.
+#: Distinct from ``config.Modality`` (chat/vision/utility), which picks the model.
+TurnModality: TypeAlias = Literal["chat", "voice"]
+
+#: How a turn ended, as persisted on its assistant row.
+TurnStatus: TypeAlias = Literal["ok", "error", "cancelled"]
+
+
+class TurnMemory(Protocol):
+    """What the agent needs from memory; implemented by ``memory.service``.
+
+    Deliberately synchronous: the assistant row is written from the turn's ``finally``, where the
+    turn may already be cancelled and must not await anything. Implementations swallow their own
+    failures, and the agent guards every call regardless — memory can never break a reply.
+    """
+
+    def record_user(self, turn_id: str, text: str, *, modality: str) -> int:
+        """Persist the user's message before the model call; returns the ``messages.id``."""
+        ...
+
+    def record_assistant(
+        self,
+        turn_id: str,
+        text: str,
+        *,
+        modality: str,
+        status: str,
+        mood: str | None,
+    ) -> None:
+        """Persist the assistant row, whatever way the turn ended."""
+        ...
+
+    def context_block(self, query: str) -> str:
+        """Facts worth injecting into this turn's instructions (``""`` when there are none)."""
+        ...
+
 
 def to_model_messages(history: Sequence[ChatMessage]) -> list[ModelMessage]:
     """Translate the wire history into PydanticAI message objects."""
@@ -110,68 +161,182 @@ def _describe_failure(exc: BaseException) -> str:
 class ChatAgent:
     """Runs chat turns and publishes their progress as bus events."""
 
-    def __init__(self, bus: EventBus, *, model_provider: ModelProvider) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        model_provider: ModelProvider,
+        memory: TurnMemory | None = None,
+    ) -> None:
         self._bus = bus
         self._model_provider = model_provider
+        self._memory = memory
+
+    @property
+    def memory(self) -> TurnMemory | None:
+        """The memory collaborator (``None`` ⇒ every turn behaves exactly as before SP-5)."""
+        return self._memory
 
     async def run_turn(
         self,
         turn_id: str,
         message: str,
         history: Sequence[ChatMessage] = (),
+        *,
+        modality: TurnModality = "chat",
     ) -> None:
-        """Stream one reply for ``message``; never raises."""
+        """Stream one reply for ``message``; never raises, but lets cancellation through.
+
+        The user row is written *before* the model call and the assistant row from a ``finally``,
+        so a barge-in (``CancelledError``, which ``except Exception`` does not catch) and an
+        upstream failure are both persisted — with the text the user actually saw.
+        """
+        self._remember_user(turn_id, message, modality)
+        status: TurnStatus = "error"
+        mood: Mood | None = None
+        emitted: list[str] = []
+        text = ""
+
         try:
-            routed = self._model_provider("chat")
-        except NoKeyError as exc:
-            await self._fail(turn_id, _describe_failure(exc))
-            return
-        except Exception as exc:
-            logger.error("could not prepare the chat model: %s", _describe_failure(exc))
-            await self._fail(turn_id, f"could not prepare the chat model: {_describe_failure(exc)}")
-            return
+            try:
+                routed = self._model_provider("chat")
+            except NoKeyError as exc:
+                await self._fail(turn_id, _describe_failure(exc))
+                return
+            except Exception as exc:
+                logger.error("could not prepare the chat model: %s", _describe_failure(exc))
+                await self._fail(
+                    turn_id, f"could not prepare the chat model: {_describe_failure(exc)}"
+                )
+                return
 
-        await self._bus.publish(REPLY_START, ReplyStart(turnId=turn_id, model=routed.info.id))
-        await self._bus.publish(
-            BACKEND_STATUS, BackendStatus(state="ready", detail=f"chat model {routed.info.id}")
-        )
+            await self._bus.publish(REPLY_START, ReplyStart(turnId=turn_id, model=routed.info.id))
+            await self._bus.publish(
+                BACKEND_STATUS, BackendStatus(state="ready", detail=f"chat model {routed.info.id}")
+            )
 
-        agent: Agent[None, str] = Agent(routed.model, instructions=SYSTEM_PROMPT)
-        stream = MoodStreamFilter()
-        try:
-            async with agent.run_stream(
-                message, message_history=to_model_messages(history)
-            ) as result:
-                async for delta in result.stream_text(delta=True, debounce_by=None):
-                    visible = stream.feed(delta)
-                    if visible:
-                        await self._publish_delta(turn_id, visible)
-                text = await result.get_output()
-        except Exception as exc:
-            logger.error("chat turn %s failed: %s", turn_id, _describe_failure(exc))
-            await self._fail(turn_id, _describe_failure(exc))
-            return
+            agent: Agent[None, str] = Agent(
+                routed.model, instructions=await self._instructions(message)
+            )
+            stream = MoodStreamFilter()
+            try:
+                async with agent.run_stream(
+                    message, message_history=to_model_messages(history)
+                ) as result:
+                    async for delta in result.stream_text(delta=True, debounce_by=None):
+                        visible = stream.feed(delta)
+                        if visible:
+                            emitted.append(visible)
+                            await self._publish_delta(turn_id, visible)
+                    text = await result.get_output()
+            except Exception as exc:
+                logger.error("chat turn %s failed: %s", turn_id, _describe_failure(exc))
+                await self._fail(turn_id, _describe_failure(exc))
+                return
 
-        tail = stream.finalize()
-        if tail:
-            await self._publish_delta(turn_id, tail)
+            tail = stream.finalize()
+            if tail:
+                emitted.append(tail)
+                await self._publish_delta(turn_id, tail)
 
-        # Mood follows `done` (sub-plan acceptance: "mood event emitted after done"): the UI
-        # finishes the bubble first, then animates the chip/avatar.
-        mood = parse_mood(text)
-        await self._bus.publish(REPLY_DONE, ReplyDone(turnId=turn_id))
-        await self._bus.publish(
-            REPLY_MOOD,
-            ReplyMood(turnId=turn_id, mood=mood.mood, intensity=mood.intensity),
-        )
+            # Mood follows `done` (sub-plan acceptance: "mood event emitted after done"): the UI
+            # finishes the bubble first, then animates the chip/avatar.
+            mood = parse_mood(text)
+            await self._bus.publish(REPLY_DONE, ReplyDone(turnId=turn_id))
+            await self._bus.publish(
+                REPLY_MOOD,
+                ReplyMood(turnId=turn_id, mood=mood.mood, intensity=mood.intensity),
+            )
+            status = "ok"
+        except asyncio.CancelledError:
+            # Barge-in. Explicit, and before the generic handler: `except Exception` would let
+            # this through unlabelled. Never `except BaseException` — nothing here may swallow it.
+            status = "cancelled"
+            raise
+        finally:
+            self._remember_assistant(
+                turn_id,
+                text if status == "ok" else "".join(emitted),
+                modality=modality,
+                status=status,
+                mood=mood,
+            )
 
     async def _publish_delta(self, turn_id: str, text: str) -> None:
         await self._bus.publish(REPLY_DELTA, ReplyDelta(turnId=turn_id, text=text))
+
+    async def _instructions(self, message: str) -> str:
+        """The system prompt, plus this turn's memory block when there is one."""
+        return SYSTEM_PROMPT + await self._memory_block(message)
+
+    async def _memory_block(self, message: str) -> str:
+        """Retrieve the remembered context for ``message``; ``""`` whenever anything is off.
+
+        Retrieval is best-effort by contract: no collaborator, a cold embedder, an empty table,
+        a broken database, a thread that hangs past :data:`RETRIEVAL_TIMEOUT_SECONDS` — every one
+        of those must produce a reply that is byte-identical to one without memory. The thread
+        hop keeps a SQLite read off the event loop; the timeout bounds it, and a late result is
+        simply discarded.
+        """
+        memory = self._memory
+        if memory is None:
+            return ""
+        try:
+            block = await asyncio.wait_for(
+                asyncio.to_thread(memory.context_block, message),
+                RETRIEVAL_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            # Barge-in while waiting for memory: propagate, never swallow.
+            raise
+        except Exception as exc:
+            logger.debug("memory: no context for this turn (%s)", exc)
+            return ""
+        return block[:MEMORY_CONTEXT_MAX_CHARS]
 
     async def _fail(self, turn_id: str, detail: str) -> None:
         await self._bus.publish(BACKEND_STATUS, BackendStatus(state="error", detail=detail))
         await self._bus.publish(REPLY_ERROR, ReplyError(turnId=turn_id, detail=detail))
         await self._bus.publish(REPLY_DONE, ReplyDone(turnId=turn_id))
+
+    def _remember_user(self, turn_id: str, message: str, modality: TurnModality) -> None:
+        """Write the user row; a memory failure is logged and never touches the reply."""
+        memory = self._memory
+        if memory is None:
+            return
+        try:
+            memory.record_user(turn_id, message, modality=modality)
+        except Exception as exc:
+            logger.warning("memory: user row for turn %s not recorded: %s", turn_id, exc)
+
+    def _remember_assistant(
+        self,
+        turn_id: str,
+        text: str,
+        *,
+        modality: TurnModality,
+        status: TurnStatus,
+        mood: Mood | None,
+    ) -> None:
+        """Write the assistant row from the turn's ``finally``.
+
+        ``text`` for a completed turn loses its mood tag (the tag is transport, never content);
+        for a cancelled or failed turn it is exactly the deltas that were published.
+        """
+        memory = self._memory
+        if memory is None:
+            return
+        body = parse_mood(text).text if status == "ok" else text
+        try:
+            memory.record_assistant(
+                turn_id,
+                body,
+                modality=modality,
+                status=status,
+                mood=mood.mood if mood is not None else None,
+            )
+        except Exception as exc:
+            logger.warning("memory: assistant row for turn %s not recorded: %s", turn_id, exc)
 
 
 def routing_model_provider(

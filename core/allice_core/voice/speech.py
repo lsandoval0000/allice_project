@@ -38,7 +38,7 @@ from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from allice_core.agent import ChatMessage
+from allice_core.agent import ChatMessage, TurnModality
 from allice_core.config import Settings, SettingsProvider, load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
@@ -96,7 +96,12 @@ class TurnRunner(Protocol):
     """The chat agent, narrowed to what a spoken turn needs."""
 
     async def run_turn(
-        self, turn_id: str, message: str, history: Sequence[ChatMessage] = ()
+        self,
+        turn_id: str,
+        message: str,
+        history: Sequence[ChatMessage] = (),
+        *,
+        modality: TurnModality = "chat",
     ) -> None:
         """Stream one reply's events onto the bus (never raises)."""
         ...
@@ -394,7 +399,9 @@ class VoiceSpeechPipeline:
         would drop the flushed tail of the reply.
         """
         try:
-            await self._runner.run_turn(session.turn_id, session.user_text, tuple(self._history))
+            await self._runner.run_turn(
+                session.turn_id, session.user_text, tuple(self._history), modality="voice"
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - ChatAgent reports failures as events

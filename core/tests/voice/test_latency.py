@@ -521,7 +521,12 @@ class StreamingRunner:
         self._text = text
 
     async def run_turn(
-        self, turn_id: str, message: str, history: Sequence[ChatMessage] = ()
+        self,
+        turn_id: str,
+        message: str,
+        history: Sequence[ChatMessage] = (),
+        *,
+        modality: str = "chat",
     ) -> None:
         await asyncio.sleep(0.01)
         await self._bus.publish(REPLY_DELTA, ReplyDelta(turnId=turn_id, text=self._text))
@@ -538,7 +543,12 @@ class GatedRunner(StreamingRunner):
         self.cancelled = False
 
     async def run_turn(
-        self, turn_id: str, message: str, history: Sequence[ChatMessage] = ()
+        self,
+        turn_id: str,
+        message: str,
+        history: Sequence[ChatMessage] = (),
+        *,
+        modality: str = "chat",
     ) -> None:
         try:
             await self._bus.publish(

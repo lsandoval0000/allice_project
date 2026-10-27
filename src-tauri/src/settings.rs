@@ -124,6 +124,147 @@ pub fn settings_quarantine(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The legacy memory default
+// ---------------------------------------------------------------------------------------------
+
+/// The settings-document section this migration owns.
+const MEMORY_SECTION: &str = "memory";
+
+/// Its only key today; mirrors `MemorySettings` in `src/shared/settings.ts`.
+const MEMORY_ENABLED_KEY: &str = "enabled";
+
+/// Suffix of the sibling file an atomic replace writes before renaming it into place.
+const MIGRATION_TEMP_SUFFIX: &str = ".migrate.tmp";
+
+/// Whether a parsed `memory` value is *exactly* the default this app used to ship.
+///
+/// The whole value, not one field: `{"enabled": false}` and nothing else. `len() == 1` **is** the
+/// whole-value match, which is what makes flipping it defensible — `{"enabled": false,
+/// "retentionDays": 30}`, `{"enabled": 0}`, `{"enabled": "false"}`, `{}`, `false` and `null` are
+/// all someone's document, and a migration that "helpfully" rewrote them would be guessing.
+fn is_legacy_memory_default(section: &serde_json::Value) -> bool {
+    section.as_object().is_some_and(|object| {
+        object.len() == 1 && object.get(MEMORY_ENABLED_KEY) == Some(&serde_json::Value::Bool(false))
+    })
+}
+
+/// Flips the shipped `memory.enabled: false` default to `true`, once, at boot (R-005).
+///
+/// Thin wrapper: [`settings_file`] locates the document,
+/// [`migrate_legacy_memory_default_in`] decides and writes. `setup` calls this immediately before
+/// `sidecar::Sidecar::start`, because `create_app` decides at construction whether the memory
+/// collaborator exists at all: a migration that ran after that decision — in the frontend, say —
+/// would arrive one launch too late, and the first start after the upgrade would still be
+/// memory-less.
+pub fn migrate_legacy_memory_default(app: &AppHandle) -> Result<bool, String> {
+    migrate_legacy_memory_default_in(&settings_file(app)?)
+}
+
+/// [`migrate_legacy_memory_default`] against an explicit path; no Tauri types, so it is testable.
+///
+/// Case by case:
+///
+/// * no file (first run) ⇒ `Ok(false)`, and nothing is created: the frontend writes the document,
+///   with the new default, the first time Settings saves.
+/// * not valid UTF-8, or not JSON ⇒ one log line and `Ok(false)`, the document left byte for byte
+///   as it was and **no** `.corrupt` copy. Quarantining from `setup` would pre-empt the
+///   "preserved as …" message `loadSettings()` shows the next time the Settings window opens,
+///   and would leave a silent copy nothing points at. Recovery stays that existing path.
+/// * no `memory` key, or any `memory` value that is not exactly [`is_legacy_memory_default`] ⇒
+///   `Ok(false)`, silent. The absence already reads as `true` in both other mirrors
+///   (`MemorySettings.enabled = True`, `defaultSettings().memory.enabled`), so writing the key
+///   would be churn; anything a user customised is theirs.
+/// * the exact legacy value ⇒ flipped, written, `Ok(true)`. The write is atomic (sibling temp
+///   file, then a rename over the original), so an interrupted boot can never leave a truncated
+///   `settings.json` — and because `{"enabled": true}` cannot match again and there is no marker
+///   key, a second boot finds nothing to do.
+///
+/// `Err` is reserved for a real I/O failure; `setup` logs it and keeps booting, because an
+/// unmigrated document is a much smaller problem than a shell that refuses to start.
+pub fn migrate_legacy_memory_default_in(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+
+    let raw = std::fs::read(path)
+        .map_err(|error| format!("could not read {}: {error}", path.to_string_lossy()))?;
+    let Ok(text) = String::from_utf8(raw) else {
+        eprintln!(
+            "allice: {} is not valid UTF-8; the legacy memory default was not migrated",
+            path.to_string_lossy()
+        );
+        return Ok(false);
+    };
+    // `utf-8-sig` on the Python side tolerates a BOM; a hand-edited file may have one too.
+    let Ok(mut document) =
+        serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+    else {
+        eprintln!(
+            "allice: {} is not valid JSON; the legacy memory default was not migrated",
+            path.to_string_lossy()
+        );
+        return Ok(false);
+    };
+
+    if !document
+        .get(MEMORY_SECTION)
+        .is_some_and(is_legacy_memory_default)
+    {
+        return Ok(false);
+    }
+
+    let Some(memory) = document
+        .get_mut(MEMORY_SECTION)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        // Unreachable — the check above only accepts a one-key object — but returning "nothing to
+        // do" keeps this function total, in the one place a panic would cost a launch.
+        return Ok(false);
+    };
+    memory.insert(MEMORY_ENABLED_KEY.to_owned(), serde_json::Value::Bool(true));
+
+    // `to_vec_pretty` is the store plugin's own default serializer, so a document the frontend
+    // wrote differs only by the flipped value. `serde_json`'s `preserve_order` feature (see
+    // `Cargo.toml`) is what keeps every section in the place the user's file had it.
+    let bytes = serde_json::to_vec_pretty(&document)
+        .map_err(|error| format!("could not serialize {}: {error}", path.to_string_lossy()))?;
+    write_atomically(path, &bytes)?;
+    Ok(true)
+}
+
+/// Replaces `path` with `bytes` through a sibling temp file, mirroring [`corrupt_file_in`]'s
+/// naming rule.
+///
+/// `settings.json` becomes `settings.json.migrate.tmp` and is then renamed over the original (on
+/// Windows `std::fs::rename` is `MoveFileExW` with replace), so a crash leaves either the old
+/// document or the new one — never half of each, and never a truncated file the settings store
+/// would then happily overwrite.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| SETTINGS_FILE_NAME.to_owned());
+    let temp = path.with_file_name(format!("{name}{MIGRATION_TEMP_SUFFIX}"));
+
+    if let Err(error) = std::fs::write(&temp, bytes) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "could not write {}: {error}",
+            temp.to_string_lossy()
+        ));
+    }
+    if let Err(error) = std::fs::rename(&temp, path) {
+        // A leftover sibling would look like a document to the next scan of the data home.
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!(
+            "could not replace {} with the migrated document: {error}",
+            path.to_string_lossy()
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
 // The avatar projection
 // ---------------------------------------------------------------------------------------------
 
@@ -461,5 +602,352 @@ mod tests {
     #[test]
     fn avatar_config_is_registered_for_ipc() {
         assert!(include_str!("main.rs").contains("settings::avatar_config"));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The legacy memory default (R-005)
+    // -----------------------------------------------------------------------------------------
+
+    /// A unique, empty data home for one migration test, under `%TEMP%`.
+    ///
+    /// The `sidecar.rs` pattern: `std::env::temp_dir()` + the process id + the test's own name, so
+    /// parallel tests cannot share a document — and no `tempfile` dev-dependency (GR-010).
+    fn scratch_home(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "allice-settings-migrate-{name}-{}",
+            std::process::id()
+        ));
+        // A previous aborted run may have left the directory behind; start from empty.
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(data_dir_in(&root)).expect("create the scratch data home");
+        root
+    }
+
+    fn cleanup(root: &Path) {
+        std::fs::remove_dir_all(root).expect("remove the scratch data home");
+    }
+
+    /// The document this app actually shipped, section order included.
+    ///
+    /// Order is the point: `memory` sits second, between `models` and `avatar`, so a `BTreeMap`
+    /// rewrite would be visible as `avatar, memory, models, …`. `handAdded` stands for the keys a
+    /// hand-edited document carries that this app knows nothing about.
+    fn shipped_document(memory: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "models": {
+                "chat": "glm-5.3-flash",
+                "utility": "glm-5.3-flash",
+                "vision": "gemini-4-argon-contributor"
+            },
+            "memory": memory,
+            "avatar": { "enabled": false, "modelFile": null, "scale": 1 },
+            "voice": {
+                "enabled": false,
+                "inputDevice": null,
+                "pushToTalk": false,
+                "stt": "auto",
+                "tts": "auto",
+                "wakeSensitivity": 0.5
+            },
+            "skills": { "allowTrustedSilent": false },
+            "permissions": {
+                "computerControl": false,
+                "destructiveAlwaysConfirm": true,
+                "screenCapture": false,
+                "webcam": false
+            },
+            "opencode": {
+                "catalog": {
+                    "autoSync": false,
+                    "autoSyncIntervalHours": 24,
+                    "models": [],
+                    "syncedAt": null
+                }
+            },
+            "handAdded": { "kept": true }
+        })
+    }
+
+    /// Writes `document` the way the store plugin does, returning the bytes on disk.
+    fn write_document(path: &Path, document: &serde_json::Value) -> Vec<u8> {
+        let bytes = serde_json::to_vec_pretty(document).expect("serialize the document");
+        std::fs::write(path, &bytes).expect("write the document");
+        bytes
+    }
+
+    /// Every top-level key of a document, in stored order.
+    fn section_order(document: &serde_json::Value) -> Vec<String> {
+        document
+            .as_object()
+            .expect("a settings document is an object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// Every file name in a directory, sorted, so a stray temp or `.corrupt` copy shows up.
+    fn document_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("list the data home")
+            .map(|entry| {
+                entry
+                    .expect("directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Node 8(a): the shipped default flips to `true` and is persisted — and nothing else in the
+    /// document moves: not the section order, not an unknown key, not one other byte.
+    #[test]
+    fn the_shipped_memory_default_is_flipped_and_persisted() {
+        let root = scratch_home("flip");
+        let path = settings_file_in(&root);
+        let document = shipped_document(serde_json::json!({ "enabled": false }));
+        let before = write_document(&path, &document);
+        let order = section_order(&document);
+
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(true));
+
+        let after = std::fs::read(&path).expect("read the migrated document");
+        let migrated = serde_json::from_slice::<serde_json::Value>(&after).expect("valid JSON");
+        assert_eq!(
+            migrated
+                .get("memory")
+                .and_then(|section| section.get("enabled")),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        // `preserve_order`: `memory` stays where the user's document put it. The first assertion
+        // is what actually proves the feature is on — with a `BTreeMap` the order would be sorted
+        // and the fixture's `models, memory, avatar, …` could never survive a rewrite.
+        assert_eq!(order.first().map(String::as_str), Some("models"));
+        assert_eq!(order.get(1).map(String::as_str), Some("memory"));
+        assert_eq!(section_order(&migrated), order);
+
+        // Unknown keys are the user's, and the overlay's projection of this file is unchanged.
+        assert_eq!(
+            migrated
+                .get("handAdded")
+                .and_then(|value| value.get("kept")),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(avatar_config_from(&migrated), avatar_config_from(&document));
+
+        // One contiguous change with a byte-identical head *and* tail: `false` became `true`, and
+        // every section around it is exactly the text the store plugin wrote.
+        let offset = before
+            .iter()
+            .zip(&after)
+            .position(|(left, right)| left != right)
+            .expect("the document changed");
+        assert_eq!(&before[offset..offset + 5], b"false");
+        assert_eq!(&after[offset..offset + 4], b"true");
+        assert_eq!(before[..offset], after[..offset]);
+        assert_eq!(before[offset + 5..], after[offset + 4..]);
+
+        // Atomic replace leaves no sibling behind, and boot never quarantines.
+        assert_eq!(
+            document_names(&data_dir_in(&root)),
+            [SETTINGS_FILE_NAME.to_owned()]
+        );
+        cleanup(&root);
+    }
+
+    /// Node 8(b): an already-true document is not rewritten at all — same bytes, no reformat.
+    #[test]
+    fn an_enabled_memory_section_is_left_byte_identical() {
+        let root = scratch_home("already-enabled");
+        let path = settings_file_in(&root);
+        let before = write_document(
+            &path,
+            &shipped_document(serde_json::json!({ "enabled": true })),
+        );
+
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(false));
+        assert_eq!(std::fs::read(&path).expect("read the document"), before);
+        assert_eq!(
+            document_names(&data_dir_in(&root)),
+            [SETTINGS_FILE_NAME.to_owned()]
+        );
+        cleanup(&root);
+    }
+
+    /// Node 8(c): whole-value match. Everything except the exact legacy default is a document
+    /// someone owns, and must be left untouched.
+    #[test]
+    fn only_the_exact_legacy_memory_shape_is_migrated() {
+        assert!(is_legacy_memory_default(
+            &serde_json::json!({ "enabled": false })
+        ));
+
+        let shapes = [
+            serde_json::json!({ "enabled": false, "retentionDays": 30 }),
+            serde_json::json!({ "enabled": 0 }),
+            serde_json::json!({ "enabled": "false" }),
+            serde_json::json!({ "enabled": null }),
+            serde_json::json!({ "enabled": true, "retentionDays": 30 }),
+            serde_json::json!({}),
+            serde_json::json!(false),
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!("false"),
+        ];
+
+        for (index, shape) in shapes.iter().enumerate() {
+            assert!(
+                !is_legacy_memory_default(shape),
+                "{shape} is not the legacy default"
+            );
+            let root = scratch_home(&format!("shape-{index}"));
+            let path = settings_file_in(&root);
+            let before = write_document(&path, &shipped_document(shape.clone()));
+            assert_eq!(
+                migrate_legacy_memory_default_in(&path),
+                Ok(false),
+                "{shape} must be left alone"
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("read the document"),
+                before,
+                "{shape}"
+            );
+            cleanup(&root);
+        }
+    }
+
+    /// Node 8(d): no `memory` key already means "on" in both other mirrors, so the migration adds
+    /// nothing — writing the key would be churn, not migration.
+    #[test]
+    fn a_document_without_a_memory_section_gains_none() {
+        let root = scratch_home("no-memory-key");
+        let path = settings_file_in(&root);
+        let mut document = shipped_document(serde_json::Value::Null);
+        document
+            .as_object_mut()
+            .expect("a settings document is an object")
+            .remove("memory");
+        let before = write_document(&path, &document);
+
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(false));
+        let after = std::fs::read(&path).expect("read the document");
+        assert_eq!(after, before);
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&after)
+                .expect("valid JSON")
+                .get("memory")
+                .is_none(),
+            "the migration must not introduce a `memory` key"
+        );
+        cleanup(&root);
+    }
+
+    /// Node 8(e): idempotent by construction — `{"enabled": true}` cannot match again and there is
+    /// no marker key — so a second boot must not even touch the file.
+    #[test]
+    fn a_second_run_performs_no_write() {
+        let root = scratch_home("second-run");
+        let path = settings_file_in(&root);
+        write_document(
+            &path,
+            &shipped_document(serde_json::json!({ "enabled": false })),
+        );
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(true));
+
+        let first = std::fs::read(&path).expect("read the migrated document");
+        let stamp = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .expect("the document's modification time");
+
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(false));
+        assert_eq!(std::fs::read(&path).expect("read the document"), first);
+        // Bytes alone would not prove "no write" (a rewrite could reproduce them); the mtime does.
+        assert_eq!(
+            std::fs::metadata(&path)
+                .and_then(|meta| meta.modified())
+                .expect("the document's modification time"),
+            stamp,
+            "the second run must not have rewritten the document"
+        );
+        cleanup(&root);
+    }
+
+    /// A first run has no document at all: the migration must create nothing (the frontend writes
+    /// it, with the new default) and must not report an error.
+    #[test]
+    fn an_absent_document_is_not_created() {
+        let root = scratch_home("no-document");
+        let path = settings_file_in(&root);
+
+        assert_eq!(migrate_legacy_memory_default_in(&path), Ok(false));
+        assert!(!path.exists());
+        assert!(document_names(&data_dir_in(&root)).is_empty());
+        cleanup(&root);
+    }
+
+    /// Node 8(f): a document that is not a document must never cost a launch — no write, no
+    /// quarantine copy, no error. The log line is the only trace, and recovery stays with
+    /// `loadSettings()`, which is the code that knows how to tell the user about it.
+    #[test]
+    fn an_unreadable_document_is_left_alone() {
+        let root = scratch_home("broken-document");
+        let path = settings_file_in(&root);
+
+        let broken: [Vec<u8>; 4] = [
+            // The exact legacy value, but the document is truncated: still must not be "repaired".
+            b"{ \"memory\": { \"enabled\": false }".to_vec(),
+            b"not json at all".to_vec(),
+            Vec::new(),
+            vec![0xff, 0xfe, 0x00, b'{', b'}'],
+        ];
+
+        for bytes in broken {
+            std::fs::write(&path, &bytes).expect("write the broken document");
+            assert_eq!(
+                migrate_legacy_memory_default_in(&path),
+                Ok(false),
+                "{:?} must not be migrated",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert_eq!(std::fs::read(&path).expect("read the document"), bytes);
+            assert_eq!(
+                document_names(&data_dir_in(&root)),
+                [SETTINGS_FILE_NAME.to_owned()],
+                "boot must not leave a temp or `.corrupt` copy behind"
+            );
+        }
+        cleanup(&root);
+    }
+
+    /// Node 8(g): the flip has to land *before* the sidecar is spawned, and a failure must be
+    /// logged rather than propagated out of `setup` (R-005 explains why the ordering is the whole
+    /// point: `create_app` decides at construction whether memory exists).
+    #[test]
+    fn the_migration_runs_before_the_sidecar_spawns() {
+        let source = include_str!("main.rs");
+        let call = "settings::migrate_legacy_memory_default(app.handle())";
+        let migration = source
+            .find(call)
+            .expect("`setup` must migrate the legacy memory default");
+        let spawn = source
+            .find("sidecar::Sidecar::start")
+            .expect("`setup` must start the sidecar");
+        assert!(
+            migration < spawn,
+            "the migration must run before the sidecar is spawned"
+        );
+
+        let line = source
+            .lines()
+            .find(|line| line.contains(call))
+            .expect("the call is in `main.rs`");
+        assert!(
+            line.trim_start().starts_with("if let Err(error) ="),
+            "`setup` must log a failed migration instead of propagating it: {line}"
+        );
     }
 }

@@ -51,6 +51,15 @@ describe("settings defaults", () => {
     expect(defaultSettings().models.chat).toBe(MODEL_DEFAULTS.chat);
   });
 
+  it("starts with memory on (GR-011), so continuity needs no enable step", () => {
+    expect(defaultSettings().memory.enabled).toBe(true);
+    // A document with no `memory` key normalises to the same default; an explicit `false` is
+    // honoured, because that is a user's choice rather than a missing value.
+    expect(normaliseSettings({}).memory.enabled).toBe(true);
+    expect(normaliseSettings({ memory: {} }).memory.enabled).toBe(true);
+    expect(normaliseSettings({ memory: { enabled: false } }).memory.enabled).toBe(false);
+  });
+
   it("starts with voice off and the documented trigger defaults", () => {
     const { voice } = defaultSettings();
     expect(voice.enabled).toBe(false);

@@ -7,6 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
     # faster-whisper's WhisperModel; ctranslate2 does the inference (CUDA 12 on Windows/Linux).
+    "fastembed==0.9.1",
     "faster-whisper>=1.2",
     "kokoro-onnx>=0.6.1",
     "misaki>=0.9.4",
@@ -24,6 +25,7 @@ dependencies = [
     "pydantic>=2.10",
     "pydantic-ai-slim[openai,anthropic]==2.61.0",
     "sounddevice>=0.5.6",
+    "sqlite-vec==0.1.9",
     "uvicorn>=0.34",
 ]
 
@@ -86,6 +88,12 @@ module = [
     "misaki.*",
     "phonemizer",
     "phonemizer.*",
+    # sqlite-vec ships the loadable extension and a loader module with no stubs.
+    "sqlite_vec",
+    "sqlite_vec.*",
+    # fastembed is typed but drags onnxruntime's untyped session objects into the signatures.
+    "fastembed",
+    "fastembed.*",
 ]
 ignore_missing_imports = true
 
@@ -95,8 +103,10 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 # `-m "not gpu"` is the default CI-less path: the suite needs neither a CUDA device nor the
 # downloaded weights. `uv run pytest -q -m gpu` overrides it (the last `-m` wins) and runs the
-# real-model tests. --strict-markers keeps a typo from silently deselecting a whole module.
-addopts = "-ra -m \"not gpu\" --strict-markers"
+# real-model tests; `-m embedding` does the same for the one test that downloads fastembed's
+# bge-small ONNX model. --strict-markers keeps a typo from silently deselecting a whole module.
+addopts = "-ra -m \"not gpu and not embedding\" --strict-markers"
 markers = [
     "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
+    "embedding: needs the downloaded fastembed ONNX model (deselected by default)",
 ]

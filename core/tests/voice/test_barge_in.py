@@ -44,7 +44,7 @@ from allice_core.voice.loop import (
     VoiceEvent,
     VoiceLoop,
 )
-from allice_core.voice.speech import VoiceSpeechPipeline
+from allice_core.voice.speech import SilentPlayer, VoiceSpeechPipeline
 from allice_core.voice.stt import Transcription
 from allice_core.voice.tts import (
     KokoroTts,
@@ -76,10 +76,17 @@ class StreamingRunner:
         self.cancelled = False
         self.completed = False
         self.deltas = 0
+        self.modalities: list[str] = []
 
     async def run_turn(
-        self, turn_id: str, message: str, history: Sequence[ChatMessage] = ()
+        self,
+        turn_id: str,
+        message: str,
+        history: Sequence[ChatMessage] = (),
+        *,
+        modality: str = "chat",
     ) -> None:
+        self.modalities.append(modality)
         try:
             for index, text in enumerate(
                 (
@@ -353,6 +360,28 @@ async def test_cancel_from_the_shell_also_silences_playback() -> None:
 
 def test_the_barge_in_threshold_is_the_documented_one() -> None:
     assert ECHO_BARGE_IN_THRESHOLD == 0.8
+
+
+async def test_a_spoken_turn_asks_the_runner_for_the_voice_modality() -> None:
+    """The one keyword the loop passes at ``speech.py:397`` — proof a voice turn is recorded
+    as ``modality="voice"`` and a typed one is not."""
+    bus = EventBus()
+    runner = StreamingRunner(bus)
+    pipeline = VoiceSpeechPipeline(
+        bus=bus,
+        player=SilentPlayer(),
+        stt=StubStt(),
+        runner=runner,
+        settings_provider=Settings,
+    )
+    try:
+        await pipeline.respond("hola", "turn-voice")
+        await pipeline.speak("turn-voice")
+    finally:
+        await pipeline.stop()
+
+    assert runner.modalities == ["voice"]
+    assert runner.completed is True
 
 
 async def test_the_voice_choice_for_a_barge_in_turn_is_the_spanish_one() -> None:

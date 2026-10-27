@@ -31,10 +31,11 @@ cache.
 from __future__ import annotations
 
 import os
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+
+from allice_core import paths
 
 __all__ = [
     "ASSETS_DIR_ENV",
@@ -131,17 +132,12 @@ class VoiceAssets:
 
 def _app_base() -> Path:
     """Per-user configuration root (``%APPDATA%`` on Windows, XDG elsewhere)."""
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base
+    return paths.app_base()
 
 
 def _cache_assets_dir() -> Path:
     """The user-writable model cache, next to the settings document."""
-    return _app_base() / "Allice" / "assets"
+    return paths.data_dir() / "assets"
 
 
 def models_root() -> Path:
@@ -149,7 +145,7 @@ def models_root() -> Path:
     override = os.environ.get(MODELS_DIR_ENV)
     if override:
         return Path(override).expanduser()
-    return _app_base() / "Allice" / "models"
+    return paths.data_dir() / "models"
 
 
 def stt_model_dir(model: str = DEFAULT_STT_MODEL_SIZE, *, root: Path | None = None) -> Path:

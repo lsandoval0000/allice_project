@@ -43,6 +43,14 @@ interface StubOptions {
   readonly monitors?: unknown;
   /** Makes the monitor listing reject, as a shell without the window plugin would. */
   readonly monitorsReject?: boolean;
+  /** Whether the memory sidecar reports itself available (default `true`). */
+  readonly memoryAvailable?: boolean;
+  /** The reason shown when memory is not available. */
+  readonly memoryDetail?: string;
+  /** Overrides the sidecar's `memory.enabled` (the document's value is what the tab draws). */
+  readonly memoryEnabled?: boolean;
+  readonly memoryFacts?: readonly (typeof SAMPLE_FACT)[];
+  readonly memoryEpisodes?: readonly (typeof SAMPLE_EPISODE)[];
 }
 
 const SETTINGS_PATH = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\settings.json";
@@ -112,6 +120,115 @@ const SAMPLE_VOICES = {
   spanish: "ef_dora",
   detail: null,
 };
+
+/** One remembered fact, in the shape `GET /memory/facts` reports (unix seconds). */
+const SAMPLE_FACT = {
+  id: 7,
+  text: "Se llama Luis y vive en Madrid.",
+  createdAt: 1_790_000_000,
+  updatedAt: 1_790_000_000,
+  lastUsedAt: null,
+  scope: "user",
+  confidence: 1,
+  sourceMsgIds: [1, 2],
+};
+
+/** One recorded session, in the shape `GET /memory/episodes` reports. */
+const SAMPLE_EPISODE = {
+  id: 1,
+  startedAt: 1_790_000_000,
+  endedAt: 1_790_000_900,
+  summary: "Se presentó y pidió el estado del proyecto.",
+  messages: 4,
+};
+
+/** The Memory tab's mutable sidecar state, so a mutation is visible to the next read. */
+const memoryState: {
+  available: boolean;
+  enabled: boolean;
+  facts: (typeof SAMPLE_FACT)[];
+  episodes: (typeof SAMPLE_EPISODE)[];
+  detail: string | null;
+} = {
+  available: true,
+  enabled: true,
+  facts: [SAMPLE_FACT],
+  episodes: [SAMPLE_EPISODE],
+  detail: null,
+};
+
+function memoryStatus(): unknown {
+  return {
+    available: memoryState.available,
+    enabled: memoryState.enabled,
+    detail: memoryState.detail,
+    facts: memoryState.facts.length,
+    episodes: memoryState.episodes.length,
+    messages: 4,
+    embedded: true,
+    model: "BAAI/bge-small-en-v1.5",
+    extractor: true,
+    pendingExtractions: 0,
+    droppedExtractions: 0,
+    failedExtractions: 0,
+  };
+}
+
+/** A minimal `/memory/*` router for the loopback stub. */
+function memoryResponse(url: string, method: string, body: string): unknown | null {
+  if (url.includes("/memory/status")) {
+    return memoryStatus();
+  }
+  if (url.includes("/memory/search")) {
+    const query = decodeURIComponent(new URL(url).searchParams.get("q") ?? "").toLowerCase();
+    return {
+      available: memoryState.available,
+      detail: memoryState.detail,
+      query,
+      facts: memoryState.facts.filter((fact) => fact.text.toLowerCase().includes(query)),
+      episodes: memoryState.episodes.filter((episode) =>
+        (episode.summary ?? "").toLowerCase().includes(query),
+      ),
+    };
+  }
+  if (url.includes("/memory/facts")) {
+    if (method === "POST") {
+      const id = Number(url.split("/memory/facts/")[1]?.split("/")[0]);
+      if (url.endsWith("/forget")) {
+        memoryState.facts = memoryState.facts.filter((fact) => fact.id !== id);
+        return { available: true, detail: null, id, forgotten: true };
+      }
+      const payload = JSON.parse(body || "{}") as { text?: string };
+      memoryState.facts = memoryState.facts.map((fact) =>
+        fact.id === id ? { ...fact, text: payload.text ?? fact.text } : fact,
+      );
+      return { available: true, detail: null, fact: memoryState.facts.find((f) => f.id === id) };
+    }
+    return {
+      available: memoryState.available,
+      detail: memoryState.detail,
+      total: memoryState.facts.length,
+      facts: memoryState.facts,
+    };
+  }
+  if (url.includes("/memory/episodes")) {
+    return {
+      available: memoryState.available,
+      detail: memoryState.detail,
+      total: memoryState.episodes.length,
+      episodes: memoryState.episodes,
+    };
+  }
+  if (url.includes("/memory/reset")) {
+    memoryState.facts = [];
+    memoryState.episodes = [];
+    return { available: true, detail: null, deleted: 4, facts: 0 };
+  }
+  if (url.includes("/memory/rebuild")) {
+    return { available: true, detail: null, facts: memoryState.facts.length };
+  }
+  return null;
+}
 
 /**
  * What the window plugin answers for `available_monitors`: the raw wire shape (`mapMonitor` in
@@ -198,6 +315,13 @@ function installFetchStub(options: StubOptions): void {
   fetchResponses.devices = options.audioDevices ?? SAMPLE_DEVICES;
   fetchResponses.status = options.voiceStatus ?? SAMPLE_VOICE_STATUS;
   fetchResponses.voices = options.voiceCatalog ?? SAMPLE_VOICES;
+  memoryState.available = options.memoryAvailable ?? true;
+  memoryState.detail = options.memoryDetail ?? null;
+  memoryState.enabled = options.memoryEnabled ?? true;
+  memoryState.facts = (options.memoryFacts ?? [SAMPLE_FACT]).map((fact) => ({ ...fact }));
+  memoryState.episodes = (options.memoryEpisodes ?? [SAMPLE_EPISODE]).map((episode) => ({
+    ...episode,
+  }));
 }
 
 function optionsOf(root: ParentNode, role: string): HTMLOptionElement[] {
@@ -248,6 +372,14 @@ beforeAll(() => {
         ok: true,
         status: 200,
         json: async () => ({ voice: request.voice ?? "", language: "en-us", note: null }),
+      };
+    }
+    if (url.includes("/memory/")) {
+      const body = memoryResponse(url, init?.method ?? "GET", String(init?.body ?? ""));
+      return {
+        ok: body !== null,
+        status: body !== null ? 200 : 404,
+        json: async () => body,
       };
     }
     const body = url.endsWith("/audio/devices")
@@ -305,13 +437,210 @@ describe("settings shell", () => {
 
   it("keeps the placeholder on the tabs that still have no panel", async () => {
     const { root } = await mount();
-    const memoryTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[3];
-    memoryTab?.click();
+    const skillsTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[4];
+    skillsTab?.click();
     expect(root.querySelector("#settings-panel")?.textContent).toContain(PLACEHOLDER_MESSAGE);
     expect(root.querySelector("#settings-panel")?.getAttribute("aria-labelledby")).toBe(
-      "tab-memory",
+      "tab-skills",
     );
+    expect(skillsTab?.getAttribute("aria-selected")).toBe("true");
+
+    const permissionsTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[5];
+    permissionsTab?.click();
+    expect(root.querySelector("#settings-panel")?.textContent).toContain(PLACEHOLDER_MESSAGE);
+    expect(root.querySelector("#settings-panel")?.getAttribute("aria-labelledby")).toBe(
+      "tab-permissions",
+    );
+  });
+
+  it("opens the real Memory panel instead of the placeholder", async () => {
+    const { root } = await mount();
+    const memoryTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[3];
+    memoryTab?.click();
+
+    const panel = root.querySelector("#settings-panel");
+    expect(panel?.getAttribute("aria-labelledby")).toBe("tab-memory");
     expect(memoryTab?.getAttribute("aria-selected")).toBe("true");
+    expect(panel?.textContent).not.toContain(PLACEHOLDER_MESSAGE);
+    expect(panel?.textContent).toContain("Memory");
+    expect(root.querySelector<HTMLInputElement>("#memory-enabled")).not.toBeNull();
+    expect(root.querySelector<HTMLInputElement>("#memory-search")).not.toBeNull();
+    expect(root.querySelector<HTMLButtonElement>("#memory-reset")).not.toBeNull();
+  });
+});
+
+describe("memory tab", () => {
+  async function openMemory(options: StubOptions = { settings: defaultSettings() }): Promise<{
+    root: HTMLElement;
+    session: Awaited<ReturnType<typeof openSettingsSession>>;
+  }> {
+    const { root, session } = await mount(options);
+    root.querySelectorAll<HTMLElement>('[role="tab"]')[3]?.click();
+    return { root, session };
+  }
+
+  it("ships with the switch on and says what is stored locally", async () => {
+    const { root } = await openMemory();
+
+    const toggle = root.querySelector<HTMLInputElement>("#memory-enabled");
+    expect(toggle?.checked).toBe(true);
+    const panel = root.querySelector("#settings-panel")?.textContent ?? "";
+    expect(panel).toContain("Remember our conversations");
+    expect(panel).toContain("one database on this PC");
+    expect(panel).toContain("stops the storing, the learning and the recall");
+  });
+
+  it("lists the stored facts and sessions with their dates", async () => {
+    const { root } = await openMemory();
+
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("Se llama Luis") === true,
+      "the fact list",
+    );
+    const panel = root.querySelector("#settings-panel")?.textContent ?? "";
+    expect(panel).toContain("Se llama Luis y vive en Madrid.");
+    expect(panel).toContain("Se presentó y pidió el estado del proyecto.");
+    expect(panel).toContain("Learned");
+  });
+
+  it("searches facts and sessions through the sidecar", async () => {
+    const { root } = await openMemory();
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("Se llama Luis") === true,
+      "the fact list",
+    );
+
+    const search = root.querySelector<HTMLInputElement>("#memory-search");
+    if (search !== null) {
+      search.value = "madrid";
+    }
+    root.querySelector<HTMLButtonElement>("#memory-search-run")?.click();
+
+    await waitFor(
+      () => root.querySelector("#memory-results-note")?.textContent?.includes("madrid") === true,
+      "the search note",
+    );
+    expect(root.querySelector("#memory-fact-list")?.textContent).toContain("Se llama Luis");
+    expect(root.querySelector("#memory-episode-list")?.textContent).not.toContain("Se presentó");
+  });
+
+  it("edits a fact in place", async () => {
+    const { root } = await openMemory();
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("Se llama Luis") === true,
+      "the fact list",
+    );
+
+    const edit = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("#memory-fact-list button"),
+    ).find((button) => button.textContent === "Edit");
+    edit?.click();
+
+    const field = root.querySelector<HTMLInputElement>("#memory-edit-7");
+    expect(field).not.toBeNull();
+    if (field !== null) {
+      field.value = "Se llama Luis y vive en Barcelona.";
+    }
+    const save = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("#memory-fact-list button"),
+    ).find((button) => button.textContent === "Save");
+    save?.click();
+
+    await waitFor(
+      () => root.querySelector("#memory-fact-list")?.textContent?.includes("Barcelona") === true,
+      "the edited fact",
+    );
+  });
+
+  it("forgets one fact and leaves the others alone", async () => {
+    const { root } = await openMemory({
+      settings: defaultSettings(),
+      memoryFacts: [SAMPLE_FACT, { ...SAMPLE_FACT, id: 8, text: "Odia el café." }],
+    });
+    await waitFor(
+      () => root.querySelector("#memory-fact-list")?.textContent?.includes("Odia el café") === true,
+      "both facts",
+    );
+
+    const forget = root
+      .querySelector('[data-fact-id="8"]')
+      ?.querySelector<HTMLButtonElement>("button");
+    forget?.click();
+
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("Odia el café") === false,
+      "the forgotten fact to disappear",
+    );
+    expect(root.querySelector("#memory-fact-list")?.textContent).toContain("Se llama Luis");
+  });
+
+  it("keeps the reset disabled until FORGET is typed, then erases everything", async () => {
+    const { root } = await openMemory();
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("Se llama Luis") === true,
+      "the fact list",
+    );
+
+    const button = root.querySelector<HTMLButtonElement>("#memory-reset");
+    const field = root.querySelector<HTMLInputElement>("#memory-reset-confirm");
+    expect(button?.disabled).toBe(true);
+
+    if (field !== null) {
+      field.value = "forget";
+      field.dispatchEvent(new Event("input"));
+    }
+    expect(button?.disabled).toBe(true);
+
+    if (field !== null) {
+      field.value = "FORGET";
+      field.dispatchEvent(new Event("input"));
+    }
+    expect(button?.disabled).toBe(false);
+
+    button?.click();
+    await waitFor(
+      () =>
+        root.querySelector("#memory-fact-list")?.textContent?.includes("No facts to show.") ===
+        true,
+      "the emptied list",
+    );
+  });
+
+  it("draws an unavailable engine as data instead of failing", async () => {
+    const { root } = await openMemory({
+      settings: defaultSettings(),
+      memoryAvailable: false,
+      memoryDetail: "the memory database could not be read",
+      memoryFacts: [],
+      memoryEpisodes: [],
+    });
+
+    await waitFor(
+      () => root.querySelector("#memory-status")?.textContent?.includes("not available") === true,
+      "the unavailable note",
+    );
+    const panel = root.querySelector("#settings-panel")?.textContent ?? "";
+    expect(panel).toContain("the memory database could not be read");
+    expect(panel).toContain("Nothing is sent anywhere.");
+  });
+
+  it("persists the switch through the settings document, never the sidecar", async () => {
+    const { root, session } = await openMemory();
+
+    const toggle = root.querySelector<HTMLInputElement>("#memory-enabled");
+    if (toggle !== null) {
+      toggle.checked = false;
+      toggle.dispatchEvent(new Event("change"));
+    }
+
+    await waitFor(() => session.settings.memory.enabled === false, "the persisted switch");
+    // The document is what the sidecar reads at boot; the Memory routes are not settings writers.
+    expect(settingsDocument(session.settings).memory).toEqual({ enabled: false });
   });
 });
 

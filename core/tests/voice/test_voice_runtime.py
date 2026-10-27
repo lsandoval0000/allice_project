@@ -491,7 +491,14 @@ class FakeSink:
 class QuietRunner:
     """Chat agent stand-in: the runtime only needs the callable shape to build a pipeline."""
 
-    async def run_turn(self, turn_id: str, message: str, history: object = ()) -> None:
+    async def run_turn(
+        self,
+        turn_id: str,
+        message: str,
+        history: object = (),
+        *,
+        modality: str = "chat",
+    ) -> None:
         return None
 
 

@@ -12,6 +12,17 @@ The IPC contract (canonical for the whole app): REST for commands, SSE for event
 * ``POST /voice/preview`` → speak a short sample through one voice (picker "Preview")
 * ``POST /voice/listen``  → start a turn now (global hotkey, tray toggle); ``{state}``
 * ``POST /voice/cancel``  → drop the turn in flight and return to ``idle``; ``{state}``
+* ``GET  /memory/status`` → memory availability, counts and scheduler state
+* ``GET  /memory/search`` → facts and episodes matching ``?q=`` (the Memory tab's search box)
+* ``GET  /memory/facts``  → the live facts, newest first
+* ``GET  /memory/episodes`` → the recorded sessions, newest first
+* ``POST /memory/facts/{id}`` → rewrite one fact's text
+* ``POST /memory/facts/{id}/forget`` → soft-delete one fact
+* ``POST /memory/reset``  → erase everything, gated by ``{"confirm": "FORGET"}``
+* ``POST /memory/rebuild`` → re-embed every fact (the vector-index recovery path)
+
+The memory routes are ``POST`` for every mutation on purpose: ``DELETE``/``PATCH`` would need the
+CORS method list widened, and the WebView's preflight would refuse them before they left the app.
 
 The app is built by a factory and every dependency is injectable, so tests replace the event
 bus, the model and the whole voice runtime with in-process fakes and never touch the network,
@@ -49,6 +60,15 @@ from allice_core.ipc.events import (
 )
 from allice_core.ipc.sse import event_stream
 from allice_core.llm.opencode import KEY_ENV_VAR, has_subscription_key
+from allice_core.memory import (
+    EMBEDDING_MODEL,
+    MemoryService,
+    MemoryStatus,
+    UtilityExtractor,
+)
+from allice_core.memory.db import Episode, Fact, MemoryUnavailable
+from allice_core.memory.extractor import MAX_FACT_CHARS
+from allice_core.memory.service import MemoryInvalid
 from allice_core.voice.capture import AudioDevice, DeviceList
 from allice_core.voice.latency import (
     LATENCY_METRICS,
@@ -67,6 +87,7 @@ from allice_core.voice.runtime import (
 
 __all__ = [
     "ALLOWED_ORIGINS",
+    "MEMORY_RESET_CONFIRMATION",
     "AudioDeviceModel",
     "AudioDevicesResponse",
     "ChatAccepted",
@@ -74,6 +95,18 @@ __all__ = [
     "HealthResponse",
     "LatencyMetricModel",
     "LatencyTurnModel",
+    "MemoryEpisodeListResponse",
+    "MemoryEpisodeModel",
+    "MemoryFactEditRequest",
+    "MemoryFactListResponse",
+    "MemoryFactModel",
+    "MemoryFactResponse",
+    "MemoryForgetResponse",
+    "MemoryRebuildResponse",
+    "MemoryResetRequest",
+    "MemoryResetResponse",
+    "MemorySearchResponse",
+    "MemoryStatusResponse",
     "VoiceCancelResponse",
     "VoiceCatalogResponse",
     "VoiceGroupModel",
@@ -89,6 +122,10 @@ logger = logging.getLogger(__name__)
 
 #: SSE keep-alive cadence; long enough to be free, short enough to notice a dead socket.
 KEEP_ALIVE_SECONDS: Final = 15.0
+
+#: What ``POST /memory/reset`` requires in its body. A typed word, because the action is
+#: irreversible and a mis-click on a destructive button must not be enough.
+MEMORY_RESET_CONFIRMATION: Final = "FORGET"
 
 #: Origins the sidecar answers, explicitly and without a wildcard.
 #:
@@ -283,6 +320,186 @@ class VoiceLatencyResponse(BaseModel):
 LatencyLimit = Annotated[int, Query(ge=1, le=LATENCY_TURNS_MAX)]
 
 
+#: ``?limit=`` on the memory listing routes: one page of facts or episodes.
+MemoryLimit = Annotated[int, Query(ge=1, le=200)]
+
+
+class MemoryFactModel(BaseModel):
+    """One remembered fact, as the Memory tab draws it."""
+
+    id: int
+    text: str
+    createdAt: float
+    updatedAt: float
+    lastUsedAt: float | None
+    scope: str
+    confidence: float
+    sourceMsgIds: list[int]
+
+
+class MemoryEpisodeModel(BaseModel):
+    """One recorded session (an episode)."""
+
+    id: int
+    startedAt: float
+    endedAt: float | None
+    summary: str | None
+    messages: int
+
+
+class MemoryStatusResponse(BaseModel):
+    """``GET /memory/status``: availability, counts and the extraction scheduler's state.
+
+    ``available`` is data, never an error: memory is a feature that can be off or cold while the
+    rest of the app works, so the tab has to be able to draw that state.
+    """
+
+    available: bool
+    enabled: bool
+    detail: str | None
+    facts: int
+    episodes: int
+    messages: int
+    embedded: bool
+    model: str
+    extractor: bool
+    pendingExtractions: int
+    droppedExtractions: int
+    failedExtractions: int
+
+
+class MemorySearchResponse(BaseModel):
+    """``GET /memory/search``: facts and episodes whose text matches the query."""
+
+    available: bool
+    detail: str | None
+    query: str
+    facts: list[MemoryFactModel]
+    episodes: list[MemoryEpisodeModel]
+
+
+class MemoryFactListResponse(BaseModel):
+    """``GET /memory/facts``: a page of live facts, newest first."""
+
+    available: bool
+    detail: str | None
+    total: int
+    facts: list[MemoryFactModel]
+
+
+class MemoryEpisodeListResponse(BaseModel):
+    """``GET /memory/episodes``: a page of sessions, newest first."""
+
+    available: bool
+    detail: str | None
+    total: int
+    episodes: list[MemoryEpisodeModel]
+
+
+class MemoryFactEditRequest(BaseModel):
+    """``POST /memory/facts/{id}`` body: the replacement text."""
+
+    text: str = Field(min_length=1, max_length=MAX_FACT_CHARS * 4)
+
+
+class MemoryFactResponse(BaseModel):
+    """``POST /memory/facts/{id}``: the fact as stored after the edit."""
+
+    available: bool
+    detail: str | None
+    fact: MemoryFactModel | None
+
+
+class MemoryForgetResponse(BaseModel):
+    """``POST /memory/facts/{id}/forget``: whether a live fact was removed."""
+
+    available: bool
+    detail: str | None
+    id: int
+    forgotten: bool
+
+
+class MemoryResetRequest(BaseModel):
+    """``POST /memory/reset`` body: the typed confirmation that makes it deliberate."""
+
+    confirm: str = Field(default="", max_length=32)
+
+
+class MemoryResetResponse(BaseModel):
+    """``POST /memory/reset``: how much was erased."""
+
+    available: bool
+    detail: str | None
+    deleted: int
+    facts: int
+
+
+class MemoryRebuildResponse(BaseModel):
+    """``POST /memory/rebuild``: how many facts were re-embedded."""
+
+    available: bool
+    detail: str | None
+    facts: int
+
+
+def _fact_model(fact: Fact) -> MemoryFactModel:
+    return MemoryFactModel(
+        id=fact.id,
+        text=fact.text,
+        createdAt=fact.created_at,
+        updatedAt=fact.updated_at,
+        lastUsedAt=fact.last_used_at,
+        scope=fact.scope,
+        confidence=fact.confidence,
+        sourceMsgIds=list(fact.source_msg_ids),
+    )
+
+
+def _episode_model(episode: Episode) -> MemoryEpisodeModel:
+    return MemoryEpisodeModel(
+        id=episode.id,
+        startedAt=episode.started_at,
+        endedAt=episode.ended_at,
+        summary=episode.summary,
+        messages=episode.message_count,
+    )
+
+
+def _memory_status_response(status: MemoryStatus) -> MemoryStatusResponse:
+    return MemoryStatusResponse(
+        available=status.available,
+        enabled=status.enabled,
+        detail=status.detail,
+        facts=status.facts,
+        episodes=status.episodes,
+        messages=status.messages,
+        embedded=status.embedded,
+        model=status.model,
+        extractor=status.extractor,
+        pendingExtractions=status.pending,
+        droppedExtractions=status.dropped,
+        failedExtractions=status.failed,
+    )
+
+
+def _memory_off_status(detail: str) -> MemoryStatusResponse:
+    """The status of a process with no memory collaborator at all."""
+    return MemoryStatusResponse(
+        available=False,
+        enabled=False,
+        detail=detail,
+        facts=0,
+        episodes=0,
+        messages=0,
+        embedded=False,
+        model=EMBEDDING_MODEL,
+        extractor=False,
+        pendingExtractions=0,
+        droppedExtractions=0,
+        failedExtractions=0,
+    )
+
+
 def _device_model(device: AudioDevice) -> AudioDeviceModel:
     return AudioDeviceModel(
         id=device.id,
@@ -389,6 +606,11 @@ def _latency_response(stats: LatencyStats) -> VoiceLatencyResponse:
     )
 
 
+async def _warm_memory(service: MemoryService) -> None:
+    """Load the embedding model in a worker thread (the lifespan's background warm-up)."""
+    await asyncio.to_thread(service.warmup)
+
+
 def _status_snapshot() -> tuple[BackendState, str]:
     """The ``backend.status`` a fresh subscriber receives immediately."""
     if has_subscription_key():
@@ -405,6 +627,7 @@ def create_app(
     model_provider: ModelProvider | None = None,
     bus: EventBus | None = None,
     voice: VoiceRuntime | None = None,
+    memory: MemoryService | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -416,12 +639,28 @@ def create_app(
     unit tests of the HTTP/chat surface do not want a supervisor task). The default runtime
     loads nothing at construction, and only starts loading if ``voice.enabled`` is set in the
     settings document.
+
+    ``memory`` is the memory service. When it is not injected it is built here — and only when
+    ``memory.enabled`` is set — so a document with memory off produces an app that records,
+    extracts and retrieves nothing at all. Its extractor is wired to the **utility** slot
+    through the production router, never to ``model_provider``: the latter is the chat slot, and
+    R-002 forbids extraction from competing with the reply's model.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
         model_provider if model_provider is not None else routing_model_provider(settings_provider)
     )
-    agent = ChatAgent(event_bus, model_provider=provider)
+    boot_settings = settings_provider()
+    memory_service = memory
+    if memory_service is None and boot_settings.memory.enabled:
+        memory_service = MemoryService.open(
+            extractor=(
+                UtilityExtractor(routing_model_provider(settings_provider))
+                if has_subscription_key()
+                else None
+            )
+        )
+    agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
     elif enable_voice:
@@ -429,6 +668,7 @@ def create_app(
     else:
         voice_runtime = None
     turns: set[asyncio.Task[None]] = set()
+    warmup: asyncio.Task[None] | None = None
 
     def _turn_finished(task: asyncio.Task[None]) -> None:
         turns.discard(task)
@@ -438,17 +678,28 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        nonlocal warmup
         logger.info(
             "allice-core %s starting (%d subscribers)", __version__, event_bus.subscriber_count
         )
         if voice_runtime is not None:
             await voice_runtime.start()
+        # The embedding model load is a blocking, ~130 MB-on-first-run operation. Warming it in
+        # the background means the first reply does not pay for it, and a failure (no model file,
+        # no network for the first download) leaves memory merely cold instead of failing boot.
+        if memory_service is not None and memory_service.enabled and memory_service.available:
+            warmup = asyncio.create_task(_warm_memory(memory_service), name="memory-warmup")
         try:
             yield
         finally:
             if voice_runtime is not None:
                 await voice_runtime.stop()
+            if memory_service is not None:
+                await memory_service.aclose()
             pending = tuple(turns)
+            if warmup is not None:
+                warmup.cancel()
+                pending += (warmup,)
             for task in pending:
                 task.cancel()
             if pending:
@@ -474,6 +725,8 @@ def create_app(
     )
     # Exposed so shutdown and tests can await in-flight turns.
     app.state.pending_turns = turns
+    # Exposed so the tests can drive the scheduler and assert what the app wired up.
+    app.state.memory = memory_service
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -634,6 +887,144 @@ def create_app(
         except VoiceUnavailable as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return VoiceCancelResponse(state=state)
+
+    # ------------------------------------------------------------------ memory
+    #
+    # Memory is a feature that can be off, cold or unopenable while the app is fine, so the read
+    # side answers 200 with ``available: false`` and a ``detail`` — that is a state the tab has
+    # to draw, not an error. Only a *hard* failure of an otherwise-available memory is an
+    # ``HTTPException``. Every mutation is a POST: ``DELETE``/``PATCH`` are outside the app's CORS
+    # method list, and the WebView's preflight would refuse them before they left the app.
+
+    def _memory_unavailable() -> str:
+        """Why there is no memory collaborator (for the ``available: false`` answers)."""
+        if memory_service is None:
+            return "memory is disabled in this process"
+        return memory_service.detail or "memory is unavailable"
+
+    @app.get("/memory/status", tags=["memory"])
+    async def memory_status() -> MemoryStatusResponse:
+        """Availability, counts and the extraction scheduler's state."""
+        if memory_service is None:
+            return _memory_off_status("memory is disabled in this process")
+        return _memory_status_response(await asyncio.to_thread(memory_service.status))
+
+    @app.get("/memory/search", tags=["memory"])
+    async def memory_search(q: str = "", limit: MemoryLimit = 20) -> MemorySearchResponse:
+        """Facts and episodes matching ``q`` (literal, case-insensitive)."""
+        if memory_service is None or not memory_service.available:
+            return MemorySearchResponse(
+                available=False, detail=_memory_unavailable(), query=q, facts=[], episodes=[]
+            )
+        result = await asyncio.to_thread(memory_service.find, q, limit=limit)
+        return MemorySearchResponse(
+            available=True,
+            detail=None,
+            query=q,
+            facts=[_fact_model(fact) for fact in result.facts],
+            episodes=[_episode_model(episode) for episode in result.episodes],
+        )
+
+    @app.get("/memory/facts", tags=["memory"])
+    async def memory_facts(limit: MemoryLimit = 100) -> MemoryFactListResponse:
+        """The live facts, newest first."""
+        if memory_service is None or not memory_service.available:
+            return MemoryFactListResponse(
+                available=False, detail=_memory_unavailable(), total=0, facts=[]
+            )
+        facts = await asyncio.to_thread(memory_service.facts, limit=limit)
+        return MemoryFactListResponse(
+            available=True,
+            detail=None,
+            total=len(facts),
+            facts=[_fact_model(fact) for fact in facts],
+        )
+
+    @app.get("/memory/episodes", tags=["memory"])
+    async def memory_episodes(limit: MemoryLimit = 50) -> MemoryEpisodeListResponse:
+        """The recorded sessions, newest first."""
+        if memory_service is None or not memory_service.available:
+            return MemoryEpisodeListResponse(
+                available=False, detail=_memory_unavailable(), total=0, episodes=[]
+            )
+        episodes = await asyncio.to_thread(memory_service.episodes, limit=limit)
+        return MemoryEpisodeListResponse(
+            available=True,
+            detail=None,
+            total=len(episodes),
+            episodes=[_episode_model(episode) for episode in episodes],
+        )
+
+    @app.post("/memory/facts/{fact_id}", tags=["memory"])
+    async def memory_edit_fact(
+        fact_id: int, request: MemoryFactEditRequest
+    ) -> MemoryFactResponse:
+        """Rewrite one fact's text (and re-embed it)."""
+        if memory_service is None or not memory_service.available:
+            return MemoryFactResponse(
+                available=False, detail=_memory_unavailable(), fact=None
+            )
+        try:
+            fact = await asyncio.to_thread(memory_service.edit_fact, fact_id, request.text)
+        except MemoryInvalid as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except MemoryUnavailable as exc:
+            return MemoryFactResponse(available=False, detail=str(exc), fact=None)
+        if fact is None:
+            raise HTTPException(status_code=404, detail=f"fact {fact_id} does not exist")
+        return MemoryFactResponse(available=True, detail=None, fact=_fact_model(fact))
+
+    @app.post("/memory/facts/{fact_id}/forget", tags=["memory"])
+    async def memory_forget_fact(fact_id: int) -> MemoryForgetResponse:
+        """Forget one fact: the row is kept soft-deleted, its vector row goes away."""
+        if memory_service is None or not memory_service.available:
+            return MemoryForgetResponse(
+                available=False, detail=_memory_unavailable(), id=fact_id, forgotten=False
+            )
+        try:
+            forgotten = await asyncio.to_thread(memory_service.forget_fact, fact_id)
+        except MemoryUnavailable as exc:
+            return MemoryForgetResponse(
+                available=False, detail=str(exc), id=fact_id, forgotten=False
+            )
+        if not forgotten:
+            raise HTTPException(status_code=404, detail=f"fact {fact_id} does not exist")
+        return MemoryForgetResponse(available=True, detail=None, id=fact_id, forgotten=True)
+
+    @app.post("/memory/reset", tags=["memory"])
+    async def memory_reset(request: MemoryResetRequest) -> MemoryResetResponse:
+        """Erase messages, episodes and facts. Refuses without the typed confirmation."""
+        if memory_service is None or not memory_service.available:
+            return MemoryResetResponse(
+                available=False, detail=_memory_unavailable(), deleted=0, facts=0
+            )
+        if request.confirm != MEMORY_RESET_CONFIRMATION:
+            raise HTTPException(
+                status_code=409,
+                detail=f'send {{"confirm": "{MEMORY_RESET_CONFIRMATION}"}} to erase all memory',
+            )
+        try:
+            report = await asyncio.to_thread(memory_service.reset)
+        except MemoryUnavailable as exc:
+            return MemoryResetResponse(available=False, detail=str(exc), deleted=0, facts=0)
+        return MemoryResetResponse(
+            available=True, detail=None, deleted=report.total, facts=report.facts
+        )
+
+    @app.post("/memory/rebuild", tags=["memory"])
+    async def memory_rebuild() -> MemoryRebuildResponse:
+        """Re-embed every live fact (the recovery path after a lost vector table).
+
+        Runs in a worker thread: it embeds every fact, and doing that on the event loop would
+        stall every SSE stream (including the reply being spoken) for the whole rebuild.
+        """
+        if memory_service is None or not memory_service.available:
+            return MemoryRebuildResponse(available=False, detail=_memory_unavailable(), facts=0)
+        try:
+            count = await asyncio.to_thread(memory_service.rebuild_index)
+        except MemoryUnavailable as exc:
+            return MemoryRebuildResponse(available=False, detail=str(exc), facts=0)
+        return MemoryRebuildResponse(available=True, detail=None, facts=count)
 
     return app
 
