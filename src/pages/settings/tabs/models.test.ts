@@ -1,14 +1,22 @@
+// @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
 
 import { DEFAULT_CATALOG } from "../../../shared/catalog";
 import { defaultSettings, type Settings } from "../../../shared/settings";
-import { catalogSummary, describeModel, formatSyncedAt, pickerOptions } from "./models";
+import type { SettingsSession } from "../session";
+import {
+  catalogSummary,
+  describeModel,
+  formatSyncedAt,
+  pickerOptions,
+  renderModelsTab,
+} from "./models";
 
 describe("pickerOptions", () => {
   it("offers the whole active catalog in catalog order", () => {
     const options = pickerOptions(DEFAULT_CATALOG, "glm-5.3-flash");
     expect(options.map((option) => option.value)).toEqual(DEFAULT_CATALOG.map((model) => model.id));
-    expect(options).toHaveLength(23);
+    expect(options).toHaveLength(24);
     expect(options.every((option) => option.label.length > 0)).toBe(true);
   });
 
@@ -33,7 +41,7 @@ describe("pickerOptions", () => {
   });
 
   it("tolerates an empty selection", () => {
-    expect(pickerOptions(DEFAULT_CATALOG, "")).toHaveLength(23);
+    expect(pickerOptions(DEFAULT_CATALOG, "")).toHaveLength(24);
   });
 });
 
@@ -52,7 +60,7 @@ describe("catalogSummary", () => {
   }
 
   it("describes the bundled fallback", () => {
-    expect(catalogSummary(defaultSettings())).toBe("Bundled default · 23 models · never synced");
+    expect(catalogSummary(defaultSettings())).toBe("Bundled default · 24 models · never synced");
   });
 
   it("describes a synced catalog with its size and time", () => {
@@ -67,8 +75,117 @@ describe("describeModel", () => {
     expect(describeModel(DEFAULT_CATALOG, "glm-5.3")).toBe("openai-completions · text");
   });
 
-  it("warns about a model outside the active catalog", () => {
-    expect(describeModel(DEFAULT_CATALOG, "retired-model")).toContain("Not in the active catalog");
+  it("(e) says a seed-known model still resolves when the synced catalog lacks it", () => {
+    // A stale cache shadows the seed in the picker (catalog.ts owns that precedence), but the
+    // resolver still finds the id in the bundled list — the caption must not claim a failure.
+    const synced = [
+      { id: "glm-5.3", modality: "text", endpointStyle: "openai-completions" },
+    ] as const;
+
+    expect(describeModel(synced, "mimo-v2.6-flash")).toBe(
+      "openai-completions · text · in the bundled seed, not in the synced catalog (requests still resolve; sync to list it here)",
+    );
+  });
+
+  it("warns about a model outside the active catalog and the bundled seed", () => {
+    expect(describeModel(DEFAULT_CATALOG, "retired-model")).toBe(
+      "Not in the active catalog or the bundled seed — requests will fail until it is synced back.",
+    );
+  });
+});
+
+describe("the clear synced catalog control", () => {
+  function sessionFor(settings: Settings): { session: SettingsSession; writes: Settings[] } {
+    let current = settings;
+    const writes: Settings[] = [];
+    const session: SettingsSession = {
+      get settings() {
+        return current;
+      },
+      path: "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\settings.json",
+      origin: "existing",
+      writable: true,
+      quarantinedFile: null,
+      problem: null,
+      async persist(next) {
+        writes.push(next);
+        current = next;
+      },
+    };
+    return { session, writes };
+  }
+
+  function syncedSettings(): Settings {
+    const settings = defaultSettings();
+    settings.opencode.catalog = {
+      models: [
+        { id: "glm-5.3", modality: "text", endpointStyle: "openai-completions" },
+        { id: "mimo-v2.6-flash", modality: "text", endpointStyle: "openai-completions" },
+      ],
+      syncedAt: "2026-10-24T12:00:00.000Z",
+      autoSync: true,
+      autoSyncIntervalHours: 6,
+    };
+    return settings;
+  }
+
+  function mount(settings: Settings): {
+    panel: HTMLElement;
+    session: SettingsSession;
+    writes: Settings[];
+  } {
+    const { session, writes } = sessionFor(settings);
+    const panel = document.createElement("div");
+    document.body.append(panel);
+    renderModelsTab(panel, session);
+    return { panel, session, writes };
+  }
+
+  async function until(predicate: () => boolean, label: string): Promise<void> {
+    const deadline = Date.now() + 2000;
+    while (!predicate()) {
+      if (Date.now() > deadline) {
+        throw new Error(`timed out waiting for ${label}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  it("(c) writes an empty cache, keeps the auto-sync preferences, and re-renders", async () => {
+    const { panel, writes } = mount(syncedSettings());
+    const button = panel.querySelector<HTMLButtonElement>("#clear-catalog");
+    expect(button?.disabled).toBe(false);
+
+    button?.click();
+    await until(() => writes.length === 1, "the clear write");
+
+    expect(writes[0]?.opencode.catalog).toEqual({
+      models: [],
+      syncedAt: null,
+      autoSync: true,
+      autoSyncIntervalHours: 6,
+    });
+    // The model selections are not part of the clear.
+    expect(writes[0]?.models).toEqual(defaultSettings().models);
+
+    await until(
+      () => panel.textContent?.includes("Bundled default · 24 models · never synced") === true,
+      "the bundled-default status",
+    );
+    expect(panel.querySelector<HTMLButtonElement>("#clear-catalog")?.disabled).toBe(true);
+    for (const role of ["chat", "vision", "utility"]) {
+      const values = Array.from(
+        panel.querySelectorAll<HTMLOptionElement>(`#model-${role} option`),
+      ).map((option) => option.value);
+      expect(values.filter((value) => value === "mimo-v2.6-flash")).toHaveLength(1);
+    }
+  });
+
+  it("(c) is disabled while the bundled seed is the active catalog", () => {
+    const { panel } = mount(defaultSettings());
+    const button = panel.querySelector<HTMLButtonElement>("#clear-catalog");
+    expect(button).not.toBeNull();
+    expect(button?.disabled).toBe(true);
   });
 });
 

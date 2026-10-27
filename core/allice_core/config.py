@@ -47,10 +47,11 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 #: Per-modality defaults; the same literals as ``MODEL_DEFAULTS`` in ``src/shared/settings.ts``.
+#: All three name ``mimo-v2.6-flash`` (the model every live verification run uses, GR-003).
 MODEL_DEFAULTS: dict[str, str] = {
-    "chat": "glm-5.3-flash",
-    "vision": "gemini-4-argon-contributor",
-    "utility": "glm-5.3-flash",
+    "chat": "mimo-v2.6-flash",
+    "vision": "mimo-v2.6-flash",
+    "utility": "mimo-v2.6-flash",
 }
 
 #: The three per-modality model slots the resolver routes.

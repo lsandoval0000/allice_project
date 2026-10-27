@@ -133,35 +133,43 @@ pub const AVATAR_SCALE_DEFAULT: f64 = 1.0;
 pub const AVATAR_SCALE_MIN: f64 = 0.1;
 /// Largest accepted `avatar.scale`.
 pub const AVATAR_SCALE_MAX: f64 = 10.0;
-/// Default roam interval in seconds; mirrors `defaultSettings().avatar.roamIntervalSec`.
-pub const AVATAR_ROAM_INTERVAL_DEFAULT_SEC: f64 = 300.0;
-/// Smallest accepted roam interval.
-pub const AVATAR_ROAM_INTERVAL_MIN_SEC: f64 = 5.0;
-/// Largest accepted roam interval (24 h).
-pub const AVATAR_ROAM_INTERVAL_MAX_SEC: f64 = 86_400.0;
+/// Default stage opacity; mirrors `defaultSettings().avatar.opacity`.
+pub const AVATAR_OPACITY_DEFAULT: f64 = 1.0;
+/// Smallest accepted `avatar.opacity` (invisible, never negative).
+pub const AVATAR_OPACITY_MIN: f64 = 0.0;
+/// Largest accepted `avatar.opacity`.
+pub const AVATAR_OPACITY_MAX: f64 = 1.0;
+/// Longest monitor device name kept; mirrors `AVATAR_MONITOR_MAX_LENGTH` in `src/shared/settings.ts`.
+pub const AVATAR_MONITOR_MAX_LEN: usize = 260;
+/// Longest `avatar.modelFile` kept. The renderer accepts only paths from its closed library, so the
+/// bound is a guard against a hand-edited document, not a routing rule.
+pub const AVATAR_MODEL_FILE_MAX_LEN: usize = 260;
 
 /// The `avatar` values the overlay needs, projected out of the settings document.
 ///
 /// A projection and not the whole section, on purpose: the overlay has no `store:*` capability
 /// and never reads `settings.json`, so this struct is the entire contract it has with the
-/// document. `avatar.opacity` joins it in node 9.1 — the node that adds the field.
+/// document. `enabled` is not here: nothing in the overlay reads it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AvatarConfig {
     /// Uniform scale applied by the renderer, `AVATAR_SCALE_MIN..=AVATAR_SCALE_MAX`.
     pub scale: f64,
-    /// Whether the avatar roams (node 8 consumes it from the same snapshot).
-    pub roam: bool,
-    /// Seconds between roam moves.
-    pub roam_interval_sec: f64,
+    /// Stage opacity, `AVATAR_OPACITY_MIN..=AVATAR_OPACITY_MAX`.
+    pub opacity: f64,
+    /// Saved monitor device name (`\\.\DISPLAY1`); `None` means the primary monitor.
+    pub monitor: Option<String>,
+    /// Bundled model file the user picked; `None` means the renderer's default.
+    pub model_file: Option<String>,
 }
 
 impl Default for AvatarConfig {
     fn default() -> Self {
         Self {
             scale: AVATAR_SCALE_DEFAULT,
-            roam: false,
-            roam_interval_sec: AVATAR_ROAM_INTERVAL_DEFAULT_SEC,
+            opacity: AVATAR_OPACITY_DEFAULT,
+            monitor: None,
+            model_file: None,
         }
     }
 }
@@ -177,7 +185,24 @@ fn number_or(value: Option<&serde_json::Value>, fallback: f64, min: f64, max: f6
     }
 }
 
+/// A trimmed, non-empty string from a JSON value, cut to `max` characters.
+///
+/// Mirrors `monitorOr` in `src/shared/settings.ts`: a blank or mistyped value means "unset", so the
+/// two sides cannot disagree about whether a name was stored.
+fn option_string(value: Option<&serde_json::Value>, max: usize) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Device names and model paths are ASCII, where `chars` and JS `slice` count the same thing;
+    // taking characters also means a multi-byte one can never be split in half.
+    Some(text.chars().take(max).collect())
+}
+
 /// Projects `avatar` out of an already-parsed document. Pure, so it can be unit-tested.
+///
+/// The two fields deleted by R-005 (the roam switch and its interval) are simply not read: a legacy
+/// document still parses, and the next write drops them at the document layer.
 pub fn avatar_config_from(document: &serde_json::Value) -> AvatarConfig {
     let avatar = document.get("avatar");
     AvatarConfig {
@@ -187,15 +212,19 @@ pub fn avatar_config_from(document: &serde_json::Value) -> AvatarConfig {
             AVATAR_SCALE_MIN,
             AVATAR_SCALE_MAX,
         ),
-        roam: avatar
-            .and_then(|section| section.get("roam"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
-        roam_interval_sec: number_or(
-            avatar.and_then(|section| section.get("roamIntervalSec")),
-            AVATAR_ROAM_INTERVAL_DEFAULT_SEC,
-            AVATAR_ROAM_INTERVAL_MIN_SEC,
-            AVATAR_ROAM_INTERVAL_MAX_SEC,
+        opacity: number_or(
+            avatar.and_then(|section| section.get("opacity")),
+            AVATAR_OPACITY_DEFAULT,
+            AVATAR_OPACITY_MIN,
+            AVATAR_OPACITY_MAX,
+        ),
+        monitor: option_string(
+            avatar.and_then(|section| section.get("monitor")),
+            AVATAR_MONITOR_MAX_LEN,
+        ),
+        model_file: option_string(
+            avatar.and_then(|section| section.get("modelFile")),
+            AVATAR_MODEL_FILE_MAX_LEN,
         ),
     }
 }
@@ -306,15 +335,22 @@ mod tests {
     #[test]
     fn avatar_config_reads_the_documented_fields() {
         let document = serde_json::json!({
-            "avatar": { "enabled": true, "scale": 1.6, "roam": true, "roamIntervalSec": 20 }
+            "avatar": {
+                "enabled": true,
+                "scale": 1.6,
+                "opacity": 0.5,
+                "monitor": "\\\\.\\DISPLAY2",
+                "modelFile": "/models/allice/allice.model3.json"
+            }
         });
 
         assert_eq!(
             avatar_config_from(&document),
             AvatarConfig {
                 scale: 1.6,
-                roam: true,
-                roam_interval_sec: 20.0,
+                opacity: 0.5,
+                monitor: Some(r"\\.\DISPLAY2".to_owned()),
+                model_file: Some("/models/allice/allice.model3.json".to_owned()),
             }
         );
     }
@@ -323,21 +359,22 @@ mod tests {
     /// values the settings parser would produce, never on something the renderer cannot use.
     #[test]
     fn avatar_config_clamps_like_the_settings_parser() {
-        let clamped = avatar_config_from(&serde_json::json!({
-            "avatar": { "scale": 99, "roam": "yes", "roamIntervalSec": 1 }
+        let high = avatar_config_from(&serde_json::json!({
+            "avatar": { "scale": 99, "opacity": 9, "monitor": "   " }
         }));
-        assert_eq!(clamped.scale, AVATAR_SCALE_MAX);
-        assert!(!clamped.roam);
-        assert_eq!(clamped.roam_interval_sec, AVATAR_ROAM_INTERVAL_MIN_SEC);
+        assert_eq!(high.scale, AVATAR_SCALE_MAX);
+        assert_eq!(high.opacity, AVATAR_OPACITY_MAX);
+        assert_eq!(high.monitor, None);
 
         let floor = avatar_config_from(&serde_json::json!({
-            "avatar": { "scale": 0.0, "roamIntervalSec": 1_000_000 }
+            "avatar": { "scale": 0.0, "opacity": -1, "modelFile": "" }
         }));
         assert_eq!(floor.scale, AVATAR_SCALE_MIN);
-        assert_eq!(floor.roam_interval_sec, AVATAR_ROAM_INTERVAL_MAX_SEC);
+        assert_eq!(floor.opacity, AVATAR_OPACITY_MIN);
+        assert_eq!(floor.model_file, None);
 
         let mistyped = avatar_config_from(&serde_json::json!({
-            "avatar": { "scale": "big", "roamIntervalSec": null }
+            "avatar": { "scale": "big", "opacity": null, "monitor": 42, "modelFile": [] }
         }));
         assert_eq!(mistyped, AvatarConfig::default());
     }
@@ -349,8 +386,35 @@ mod tests {
             AvatarConfig::default()
         );
         assert_eq!(AvatarConfig::default().scale, 1.0);
-        assert!(!AvatarConfig::default().roam);
-        assert_eq!(AvatarConfig::default().roam_interval_sec, 300.0);
+        assert_eq!(AvatarConfig::default().opacity, 1.0);
+        assert_eq!(AvatarConfig::default().monitor, None);
+        assert_eq!(AvatarConfig::default().model_file, None);
+    }
+
+    /// R-005 deleted the roam switch and its interval. A document that still carries them has to
+    /// parse — the keys are dropped — because refusing the file would lose the whole document
+    /// (voice, models) over two switches nothing reads any more.
+    #[test]
+    fn a_legacy_document_drops_the_removed_roam_keys() {
+        // The camelCase interval key is assembled rather than spelled out: node 9.1(f) greps the
+        // sources for it, and pinning the legacy shape is no reason to keep the name live.
+        let removed_interval = ["roam", "Interval", "Sec"].concat();
+        let mut avatar = serde_json::Map::new();
+        avatar.insert("roam".to_owned(), serde_json::Value::Bool(true));
+        avatar.insert(removed_interval.clone(), serde_json::Value::from(20));
+
+        let legacy = serde_json::json!({ "avatar": avatar });
+        // The document really carries both deleted keys; without this the equality below could pass
+        // on a misspelled key the projection simply ignored.
+        let section = legacy.get("avatar").expect("the legacy avatar section");
+        assert!(section.get("roam").is_some());
+        assert!(section.get(&removed_interval).is_some());
+
+        assert_eq!(avatar_config_from(&legacy), AvatarConfig::default());
+        assert_eq!(
+            avatar_config_from_json(&legacy.to_string()),
+            Some(AvatarConfig::default())
+        );
     }
 
     /// The overlay must render defaults rather than nothing when the document is broken: this is

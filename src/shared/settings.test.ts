@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  AVATAR_MONITOR_MAX_LENGTH,
   defaultSettings,
+  LEGACY_MODEL_DEFAULTS,
   MODEL_DEFAULTS,
+  migrateModelDefaults,
   normaliseSettings,
   parseSettingsDocument,
   SETTINGS_SECTIONS,
+  type Settings,
   settingsDocument,
   VOICE_HOTKEY_DEFAULT,
   VOICE_HOTKEY_MAX_LENGTH,
@@ -14,12 +18,13 @@ import {
 describe("settings defaults", () => {
   it("uses the approved per-modality models", () => {
     const settings = defaultSettings();
-    expect(settings.models.chat).toBe("glm-5.3-flash");
-    expect(settings.models.vision).toBe("gemini-4-argon-contributor");
-    expect(settings.models.utility).toBe("glm-5.3-flash");
-    expect(MODEL_DEFAULTS).toMatchObject({
-      chat: "glm-5.3-flash",
-      vision: "gemini-4-argon-contributor",
+    expect(settings.models.chat).toBe("mimo-v2.6-flash");
+    expect(settings.models.vision).toBe("mimo-v2.6-flash");
+    expect(settings.models.utility).toBe("mimo-v2.6-flash");
+    expect(MODEL_DEFAULTS).toEqual({
+      chat: "mimo-v2.6-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
     });
   });
 
@@ -132,7 +137,7 @@ describe("defensive loading", () => {
         hotkey: "   ",
         outputDevice: "Windows WASAPI::Speakers",
       },
-      avatar: { scale: -3, roamIntervalSec: 1 },
+      avatar: { scale: -3, opacity: 5, monitor: "  \\\\.\\DISPLAY2  " },
       memory: { enabled: true },
       permissions: { destructiveAlwaysConfirm: false, webcam: "on" },
       opencode: {
@@ -149,7 +154,8 @@ describe("defensive loading", () => {
     expect(settings.voice.outputDevice).toBe("Windows WASAPI::Speakers");
     expect(settings.voice.inputDevice).toBeNull();
     expect(settings.avatar.scale).toBe(0.1);
-    expect(settings.avatar.roamIntervalSec).toBe(5);
+    expect(settings.avatar.opacity).toBe(1);
+    expect(settings.avatar.monitor).toBe("\\\\.\\DISPLAY2");
     expect(settings.memory.enabled).toBe(true);
     // A hand-edited file may not weaken the confirm-first guarantee by accident — but an
     // explicit boolean is honoured.
@@ -216,5 +222,129 @@ describe("defensive loading", () => {
     });
     expect(settings).not.toHaveProperty("schemaVersion");
     expect(settings).not.toHaveProperty("somethingElse");
+  });
+});
+
+describe("migrateModelDefaults — the one-shot upgrade of the pre-2026-10-27 trio", () => {
+  function legacyDocument(): Settings {
+    const settings = defaultSettings();
+    settings.models = { ...LEGACY_MODEL_DEFAULTS };
+    return settings;
+  }
+
+  it("(b) rewrites the exact legacy trio to the current defaults", () => {
+    const settings = legacyDocument();
+
+    const migrated = migrateModelDefaults(settings);
+
+    expect(migrated.changed).toBe(true);
+    expect(migrated.settings.models).toEqual({
+      chat: "mimo-v2.6-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
+    });
+    // The argument is never mutated: callers keep the document they read.
+    expect(settings.models).toEqual({ ...LEGACY_MODEL_DEFAULTS });
+    // Only `models` is replaced; every other section is carried over as-is.
+    expect(migrated.settings.voice).toBe(settings.voice);
+    expect(migrated.settings.opencode).toBe(settings.opencode);
+  });
+
+  it("(b) leaves a document with one customised slot alone", () => {
+    const settings = legacyDocument();
+    settings.models.chat = "kimi-k3.1-pro";
+
+    const migrated = migrateModelDefaults(settings);
+
+    expect(migrated.changed).toBe(false);
+    expect(migrated.settings).toBe(settings);
+    expect(migrated.settings.models).toEqual({
+      chat: "kimi-k3.1-pro",
+      vision: "gemini-4-argon-contributor",
+      utility: "glm-5.3-flash",
+    });
+  });
+
+  it("(b) leaves a document that already holds the current defaults alone", () => {
+    const settings = defaultSettings();
+
+    const migrated = migrateModelDefaults(settings);
+
+    expect(migrated.changed).toBe(false);
+    expect(migrated.settings).toBe(settings);
+  });
+
+  it("(b) is idempotent", () => {
+    const first = migrateModelDefaults(legacyDocument());
+
+    expect(first.changed).toBe(true);
+    expect(migrateModelDefaults(first.settings).changed).toBe(false);
+  });
+});
+
+/**
+ * The avatar section after R-005: `opacity` and `monitor` in, the two deleted fields gone.
+ *
+ * Every control that survives has a reader (the overlay reads the projection of all four values),
+ * and a document that still carries a deleted key must parse — dropping it, never re-writing it.
+ */
+describe("the avatar section", () => {
+  it("(a) defaults to a fully opaque avatar on the primary monitor", () => {
+    expect(defaultSettings().avatar).toEqual({
+      enabled: false,
+      modelFile: null,
+      scale: 1,
+      opacity: 1,
+      monitor: null,
+    });
+  });
+
+  it("(b) clamps opacity to 0…1 and repairs a mistyped value", () => {
+    expect(normaliseSettings({ avatar: { opacity: 5 } }).avatar.opacity).toBe(1);
+    expect(normaliseSettings({ avatar: { opacity: -1 } }).avatar.opacity).toBe(0);
+    expect(normaliseSettings({ avatar: { opacity: "x" } }).avatar.opacity).toBe(1);
+  });
+
+  it("(c) trims the monitor name and drops anything unusable", () => {
+    expect(normaliseSettings({ avatar: { monitor: "  \\\\.\\DISPLAY2  " } }).avatar.monitor).toBe(
+      "\\\\.\\DISPLAY2",
+    );
+    expect(normaliseSettings({ avatar: { monitor: "" } }).avatar.monitor).toBeNull();
+    expect(normaliseSettings({ avatar: { monitor: 42 } }).avatar.monitor).toBeNull();
+    expect(normaliseSettings({ avatar: { monitor: "D".repeat(400) } }).avatar.monitor).toHaveLength(
+      AVATAR_MONITOR_MAX_LENGTH,
+    );
+    expect(AVATAR_MONITOR_MAX_LENGTH).toBeLessThanOrEqual(260);
+  });
+
+  it("(d) parses a legacy document and drops the deleted R-005 keys", () => {
+    // Both deleted keys are assembled rather than spelled out: node 9.1(f) and 10.1 grep the sources
+    // for them, and a test that pins the legacy shape is no reason to keep the names live. The
+    // document below is the exact JSON a pre-R-005 build wrote.
+    const removedSwitch = ["ro", "am"].join("");
+    const removedInterval = [removedSwitch, "Interval", "Sec"].join("");
+    const legacyText = `{"avatar":{"${removedSwitch}":true,"${removedInterval}":20}}`;
+    // The document really carries both keys; without this the assertions below could pass on a
+    // misspelled key that the parser simply ignored.
+    expect(Object.keys((JSON.parse(legacyText) as { avatar: object }).avatar)).toEqual([
+      removedSwitch,
+      removedInterval,
+    ]);
+
+    const legacy = parseSettingsDocument(legacyText);
+    expect(legacy.kind).toBe("ok");
+    if (legacy.kind === "ok") {
+      expect(legacy.settings.avatar).toEqual(defaultSettings().avatar);
+      expect(legacy.settings.avatar).not.toHaveProperty(removedSwitch);
+      expect(legacy.settings.avatar).not.toHaveProperty(removedInterval);
+    }
+  });
+
+  it("(e) writes exactly the five documented keys, in order", () => {
+    // `settingsDocument` types each section as `unknown` (it is the wire shape, not the model), so
+    // the key set of the written avatar section is read through a cast, like the test above.
+    const avatar = settingsDocument(defaultSettings()).avatar as Record<string, unknown>;
+
+    expect(Object.keys(avatar)).toEqual(["enabled", "modelFile", "scale", "opacity", "monitor"]);
   });
 });

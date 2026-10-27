@@ -38,6 +38,7 @@ import {
 } from "@jannchie/pixi-live2d-display/cubism4";
 import type { Container, Ticker } from "pixi.js";
 
+import { MODEL_LIBRARY } from "../../shared/avatar";
 import { describeError, renderFallback } from "./fallback";
 import { createParamAccess, type ParamAccess } from "./params";
 import { ANCHOR_X, ANCHOR_Y, type Box, placeAvatar, type Size } from "./placement";
@@ -46,8 +47,23 @@ import { excludeFromTextureGc } from "./texture-gc";
 /**
  * The bundled pack, vendored by node 2.1. Served as a static byte range from `public/`, so the
  * overlay needs no asset protocol and no file picker (the model library is a closed list of one).
+ *
+ * Derived from {@link MODEL_LIBRARY} so the URL and the user's `avatar.modelFile` can never drift
+ * apart; the literal is only the fallback for a library that somehow lost its first entry.
  */
-export const MODEL_URL = "/models/allice/allice.model3.json";
+export const MODEL_URL: string = MODEL_LIBRARY[0]?.path ?? "/models/allice/allice.model3.json";
+
+/**
+ * The URL for a saved `avatar.modelFile`, restricted to the closed library.
+ *
+ * `null` (never chosen), an empty string, or a hand-edited path that is not in
+ * {@link MODEL_LIBRARY} all mean the bundled default — a settings value must never be able to make
+ * the renderer fetch an arbitrary URL, which is also what keeps this app out of Live2D's
+ * "Expandable Applications" category.
+ */
+export function modelUrlFor(modelFile: string | null): string {
+  return MODEL_LIBRARY.find((entry) => entry.path === modelFile)?.path ?? MODEL_URL;
+}
 
 /** What the user can do about a model that will not load. */
 export const MODEL_HINT =
@@ -106,6 +122,13 @@ export interface AvatarLoadRequest {
   readonly viewport: Size;
   /** `avatar.scale` from the settings snapshot. */
   readonly scale: number;
+  /**
+   * The model to load, from {@link modelUrlFor}. Absent means the bundled default.
+   *
+   * A URL rather than the raw `avatar.modelFile` on purpose: the caller goes through the closed
+   * library, so this module never has to decide what a hand-edited path means.
+   */
+  readonly modelUrl?: string;
   /**
    * `app.ticker`.
    *
@@ -169,13 +192,14 @@ function adoptNewerCore(internal: Cubism4InternalModel): void {
  * Shows the in-window hint and hides the canvas.
  *
  * `reason` is appended to the panel verbatim, so callers should pass one sentence that ends in a
- * full stop; the expected model path is added by the panel itself from {@link MODEL_URL}.
+ * full stop; the expected model path comes from the request (or the bundled default) rather than
+ * from a constant, so a hint can never name a file the user did not ask for.
  */
-export function showFallback(reason: string): void {
+export function showFallback(reason: string, modelUrl: string = MODEL_URL): void {
   renderFallback({
     title: "The avatar could not load",
     detail: reason,
-    expectedPath: MODEL_URL,
+    expectedPath: modelUrl,
     hint: MODEL_HINT,
   });
 }
@@ -187,17 +211,18 @@ export function showFallback(reason: string): void {
  * transparent window, so an unhandled rejection would leave the user with nothing to look at.
  */
 export async function loadAvatar(request: AvatarLoadRequest): Promise<Avatar | null> {
+  const modelUrl = request.modelUrl ?? MODEL_URL;
   let model: Live2DModel;
   try {
-    model = await Live2DModel.from(MODEL_URL, { ticker: request.ticker });
+    model = await Live2DModel.from(modelUrl, { ticker: request.ticker });
   } catch (error) {
-    showFallback(`The model could not be loaded (${describeError(error)}).`);
+    showFallback(`The model could not be loaded (${describeError(error)}).`, modelUrl);
     return null;
   }
 
   const internal = model.internalModel as Cubism4InternalModel | undefined;
   if (internal === undefined) {
-    showFallback("The Live2D engine loaded the model but produced no internal model.");
+    showFallback("The Live2D engine loaded the model but produced no internal model.", modelUrl);
     return null;
   }
 

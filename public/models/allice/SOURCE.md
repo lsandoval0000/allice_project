@@ -9,15 +9,15 @@ Copied — never moved — from the owner's pack (`D:\Users\Luis\Downloads\allic
 vendored 2026-10-26), with the pack's own names normalized so the paths survive URL handling in Vite
 dev and Tauri's custom protocol:
 
-| Source (owner's pack)                      | Here                            |
-| ------------------------------------------ | ------------------------------- |
-| `allice_model.model3.json`                 | `allice.model3.json`            |
-| `allice_model.moc3`                        | `allice.moc3`                   |
-| `allice_model.4096/texture_00.png`         | `textures/texture_00.png`       |
-| `allice_model.4096/texture_01.png`         | `textures/texture_01.png`       |
-| `allice_model.physics3.json`               | `allice.physics3.json`          |
-| `allice_model.cdi3.json`                   | `allice.cdi3.json`              |
-| `exp/1…8.exp3.json`                        | `exp/1…8.exp3.json` (unchanged) |
+| Source (owner's pack)              | Here                            |
+| ---------------------------------- | ------------------------------- |
+| `allice_model.model3.json`         | `allice.model3.json`            |
+| `allice_model.moc3`                | `allice.moc3`                   |
+| `allice_model.4096/texture_00.png` | `textures/texture_00.png`       |
+| `allice_model.4096/texture_01.png` | `textures/texture_01.png`       |
+| `allice_model.physics3.json`       | `allice.physics3.json`          |
+| `allice_model.cdi3.json`           | `allice.cdi3.json`              |
+| `exp/1…8.exp3.json`                | `exp/1…8.exp3.json` (unchanged) |
 
 Everything except the manifest is **byte-identical** to the source; only `allice.model3.json` was
 edited, in exactly six places: the five path fields (`Moc`, `Textures[0]`, `Textures[1]`, `Physics`,

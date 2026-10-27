@@ -8,11 +8,14 @@ import {
   bareModelId,
   CatalogSyncError,
   endpointStyleFrom,
+  type FetchInit,
   type FetchLike,
+  fetchLiveCatalog,
   MODELS_ENDPOINT,
   mapModelsPayload,
   shouldAutoSync,
   syncCatalog,
+  syncHeaders,
 } from "./catalogSync";
 
 interface Harness {
@@ -161,6 +164,62 @@ describe("mapModelsPayload", () => {
   });
 });
 
+describe("syncHeaders — GR-002 conformance", () => {
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  /** A stub that records the `init` of every request — `respond()` ignores it. */
+  function capture(): { fetch: FetchLike; seen: FetchInit[] } {
+    const seen: FetchInit[] = [];
+    const fetch: FetchLike = async (_input, init) => {
+      seen.push(init ?? {});
+      return { ok: true, status: 200, text: async () => JSON.stringify(LIVE_PAYLOAD) };
+    };
+    return { fetch, seen };
+  }
+
+  it("(a) is exactly the three documented headers", () => {
+    expect(syncHeaders("session-under-test")).toEqual({
+      accept: "application/json",
+      "User-Agent": "allice/1.0",
+      "x-opencode-session": "session-under-test",
+    });
+  });
+
+  it("(a) travels on the only request, with the documented connect timeout", async () => {
+    const { fetch, seen } = capture();
+
+    await fetchLiveCatalog(fetch);
+
+    expect(seen).toHaveLength(1);
+    const headers = seen[0]?.headers ?? {};
+    expect(Object.keys(headers).sort()).toEqual(["User-Agent", "accept", "x-opencode-session"]);
+    expect(headers.accept).toBe("application/json");
+    expect(headers["User-Agent"]).toBe("allice/1.0");
+    expect(seen[0]?.connectTimeout).toBe(15_000);
+  });
+
+  it("(b) sends our User-Agent, never the HTTP plugin's", async () => {
+    const { fetch, seen } = capture();
+
+    await fetchLiveCatalog(fetch);
+
+    const agent = seen[0]?.headers?.["User-Agent"];
+    expect(agent).toBe("allice/1.0");
+    expect(agent).not.toMatch(/^tauri-plugin-http\//);
+  });
+
+  it("(b) keeps one session id across calls in a page lifetime", async () => {
+    const { fetch, seen } = capture();
+
+    await fetchLiveCatalog(fetch);
+    await fetchLiveCatalog(fetch);
+
+    const first = seen[0]?.headers?.["x-opencode-session"];
+    expect(first).toMatch(UUID);
+    expect(seen[1]?.headers?.["x-opencode-session"]).toBe(first);
+  });
+});
+
 describe("syncCatalog", () => {
   it("replaces the cached catalog and records the sync time", async () => {
     const harness = sessionFor(defaultSettings());
@@ -187,7 +246,7 @@ describe("syncCatalog", () => {
       "glm-5.3-flash",
     ]);
     // The bundled fallback is never touched by a sync.
-    expect(DEFAULT_CATALOG).toHaveLength(23);
+    expect(DEFAULT_CATALOG).toHaveLength(24);
   });
 
   it("preserves the model selections and unrelated sections", async () => {

@@ -6,7 +6,13 @@
     <title>Allice Avatar</title>
   </head>
   <body>
-    <div id="overlay-root"></div>
+    <!-- `data-tauri-drag-region="deep"` is what makes "Drag avatar" work. tauri 2.12.5's drag.js
+         (`el === composedPath[0]`) accepts a bare attribute only when the element itself is the
+         event target, and inside this window that target is always the Pixi canvas — so only the
+         `deep` value drags from a descendant. It also needs `core:window:allow-start-dragging`
+         in `src-tauri/capabilities/overlay.json`, and it is harmless while click-through is on:
+         the window receives no mouse events until "Drag avatar" lifts that flag. -->
+    <div id="overlay-root" data-tauri-drag-region="deep"></div>
     <!-- Cubism Core is proprietary and not on npm, so it ships as a vendored classic script.
          Classic scripts are evaluated before deferred module scripts, which makes
          `Live2DCubismCore` a global by the time the entry module below runs. -->

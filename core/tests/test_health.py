@@ -59,7 +59,7 @@ async def test_health_falls_back_to_defaults_when_settings_are_empty() -> None:
     body = await _health(Settings)
 
     assert body["models"] == {
-        "chat": "glm-5.3-flash",
-        "vision": "gemini-4-argon-contributor",
-        "utility": "glm-5.3-flash",
+        "chat": "mimo-v2.6-flash",
+        "vision": "mimo-v2.6-flash",
+        "utility": "mimo-v2.6-flash",
     }

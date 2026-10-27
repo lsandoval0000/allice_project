@@ -273,6 +273,74 @@ function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTM
 }
 
 /**
+ * Whether the page currently holds the keyboard.
+ *
+ * A wrapper rather than the bare method: passing `document.hasFocus` around by reference would
+ * call it unbound, and Chromium rejects that with "Illegal invocation".
+ */
+function documentHasFocus(): boolean {
+  return document.hasFocus();
+}
+
+/**
+ * Gives the caret to the composer, at the end of whatever draft is already there.
+ *
+ * Returns whether it moved the focus, so a caller can tell a real focus from a no-op. The
+ * draft is never touched: this is the window appearing, not a submit. The caret position is
+ * set explicitly because Chromium's own `focus()` caret placement is not a contract.
+ */
+export function focusComposer(hasFocus: () => boolean = documentHasFocus): boolean {
+  const composer = document.getElementById(COMPOSER_ID);
+  if (
+    !(composer instanceof HTMLTextAreaElement) ||
+    composer === document.activeElement ||
+    !hasFocus()
+  ) {
+    return false;
+  }
+
+  composer.focus();
+  composer.setSelectionRange(composer.value.length, composer.value.length);
+  return true;
+}
+
+/**
+ * Focuses the composer whenever this page gains the keyboard or becomes visible again.
+ *
+ * Two signals, because they answer different questions: `focus` is the browsing context gaining
+ * the keyboard (a tray "Show chat" or "Open chat", or a click on the page), while
+ * `visibilitychange → visible` is the native window coming back from hidden — WebView2 flips
+ * the page's visibility there, and that transition need not also dispatch `focus`. The
+ * attach-time check covers a boot where the window was created already focused: that `focus`
+ * event fired before this listener existed.
+ *
+ * Returns a detach function, mirroring {@link attachBackend}.
+ */
+export function attachComposerFocus(hasFocus: () => boolean = documentHasFocus): () => void {
+  const onFocus = (): void => {
+    focusComposer(hasFocus);
+  };
+  const onVisibility = (): void => {
+    // A hidden page must not take the caret; only the return to `visible` is interesting.
+    if (document.visibilityState === "visible") {
+      focusComposer(hasFocus);
+    }
+  };
+
+  window.addEventListener("focus", onFocus);
+  document.addEventListener("visibilitychange", onVisibility);
+
+  if (hasFocus()) {
+    focusComposer(hasFocus);
+  }
+
+  return () => {
+    window.removeEventListener("focus", onFocus);
+    document.removeEventListener("visibilitychange", onVisibility);
+  };
+}
+
+/**
  * Sends one turn; failures become an error bubble instead of an exception in an event handler.
  *
  * `POST /chat` only acknowledges the turn: the reply (and any model failure) arrives on the
@@ -442,6 +510,10 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
 export function startChat(root: HTMLElement, backend: ChatBackend = backendClient): HTMLElement {
   const list = mountChat(root, { backend });
   attachBackend(root, backend);
+  // Page-lifetime listener, like the backend binding above: the window lives as long as the
+  // process, so the detach is deliberately dropped. Registered here and not in `mountChat`,
+  // which the DOM tests mount repeatedly and must leave with no global handlers attached.
+  attachComposerFocus();
   void backend.connect().catch((error: unknown) => {
     console.error("[allice] could not start the chat backend", error);
   });

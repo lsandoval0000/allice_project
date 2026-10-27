@@ -1,6 +1,6 @@
 """The bundled opencode-go model catalog.
 
-Python mirror of ``src/shared/catalog.ts`` — one source per language, same 23 entries, same
+Python mirror of ``src/shared/catalog.ts`` — one source per language, same 24 entries, same
 order, same metadata. ``tests/test_catalog.py`` vendors the ids and asserts parity, so a drift
 in either file fails the build instead of silently routing a model to the wrong wire protocol.
 
@@ -66,7 +66,7 @@ class ModelInfo(BaseModel):
         return value if value in ENDPOINT_STYLES else "openai-completions"
 
 
-#: Offline seed: the 23 approved opencode-go models (frozen, never written to).
+#: Offline seed: the 24 approved opencode-go models (frozen, never written to).
 DEFAULT_CATALOG: tuple[ModelInfo, ...] = (
     # Anthropic-style models speak ``.../go/anthropic/v1/messages``, Google-style ones have a
     # native endpoint; everything else speaks OpenAI chat completions.
@@ -83,6 +83,10 @@ DEFAULT_CATALOG: tuple[ModelInfo, ...] = (
     ModelInfo(id="deepseek-v4.1-flash", modality="text", endpoint_style="openai-completions"),
     ModelInfo(id="grok-4.7", modality="vision", endpoint_style="openai-completions"),
     ModelInfo(id="mimo-v2.6-pro", modality="text", endpoint_style="openai-completions"),
+    # ``text``, not ``vision``: the endpoint publishes no capabilities and no recorded request has
+    # sent an image to this id. ``modality`` only drives a badge and a caption in the picker —
+    # nothing routes or filters on it — so ``vision`` would assert a capability we cannot verify.
+    ModelInfo(id="mimo-v2.6-flash", modality="text", endpoint_style="openai-completions"),
     ModelInfo(id="mimo-v2.5", modality="text", endpoint_style="openai-completions"),
     ModelInfo(id="mimo-v2.5-pro", modality="text", endpoint_style="openai-completions"),
     ModelInfo(id="step-5-preview", modality="text", endpoint_style="openai-completions"),

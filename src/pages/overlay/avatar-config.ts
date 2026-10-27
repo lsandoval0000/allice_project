@@ -6,30 +6,39 @@
  * section over IPC — the same split `triggers::configured_binding` already uses for
  * `voice.hotkey`. That keeps a single parser (and a single set of clamps) for the document.
  *
- * `avatar.scale` is the only value node 4.2 uses; `roam` and `roamIntervalSec` travel in the
- * same snapshot so node 8 does not need a second round-trip or a second command.
+ * All four values travel in one snapshot: `scale` resizes the model on the stage, `opacity` is the
+ * stage alpha (there is no idle fade any more — R-005), `monitor` is where the window anchors, and
+ * `modelFile` picks the bundled model. `enabled` stays in the document but is not projected: the
+ * overlay's lifetime is the tray's business, not a switch inside the page.
  */
 
 export interface AvatarConfig {
   /** Multiplier on the fit, `0.1…10`; see `placeAvatar`. */
   readonly scale: number;
-  readonly roam: boolean;
-  readonly roamIntervalSec: number;
+  /** Stage alpha, `0…1`, applied to `app.stage.alpha`. */
+  readonly opacity: number;
+  /** Saved monitor device name; `null` means the primary monitor. */
+  readonly monitor: string | null;
+  /** Bundled model file the user picked; `null` means the renderer's default. */
+  readonly modelFile: string | null;
 }
 
 /** Must match `AvatarConfig::default()` in `src-tauri/src/settings.rs`. */
 export const AVATAR_CONFIG_DEFAULTS: AvatarConfig = {
   scale: 1,
-  roam: false,
-  roamIntervalSec: 300,
+  opacity: 1,
+  monitor: null,
+  modelFile: null,
 };
 
 /** Must match `AVATAR_SCALE_MIN` / `AVATAR_SCALE_MAX` (and `shared/settings.ts`). */
 export const AVATAR_SCALE_MIN = 0.1;
 export const AVATAR_SCALE_MAX = 10;
-/** Must match `AVATAR_ROAM_INTERVAL_MIN_SEC` / `..._MAX_SEC` (and `shared/settings.ts`). */
-export const AVATAR_ROAM_INTERVAL_MIN_SEC = 5;
-export const AVATAR_ROAM_INTERVAL_MAX_SEC = 86_400;
+/** Must match `AVATAR_OPACITY_MIN` / `AVATAR_OPACITY_MAX` (and `shared/settings.ts`). */
+export const AVATAR_OPACITY_MIN = 0;
+export const AVATAR_OPACITY_MAX = 1;
+/** Must match `AVATAR_MONITOR_MAX_LEN` in `src-tauri/src/settings.rs`. */
+export const AVATAR_MONITOR_MAX_LENGTH = 260;
 
 /**
  * Normalises whatever the command returned.
@@ -44,13 +53,14 @@ export function normaliseAvatarConfig(value: unknown): AvatarConfig {
     typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
   return {
     scale: numberOr(record.scale, AVATAR_CONFIG_DEFAULTS.scale, AVATAR_SCALE_MIN, AVATAR_SCALE_MAX),
-    roam: typeof record.roam === "boolean" ? record.roam : AVATAR_CONFIG_DEFAULTS.roam,
-    roamIntervalSec: numberOr(
-      record.roamIntervalSec,
-      AVATAR_CONFIG_DEFAULTS.roamIntervalSec,
-      AVATAR_ROAM_INTERVAL_MIN_SEC,
-      AVATAR_ROAM_INTERVAL_MAX_SEC,
+    opacity: numberOr(
+      record.opacity,
+      AVATAR_CONFIG_DEFAULTS.opacity,
+      AVATAR_OPACITY_MIN,
+      AVATAR_OPACITY_MAX,
     ),
+    monitor: textOrNull(record.monitor),
+    modelFile: textOrNull(record.modelFile),
   };
 }
 
@@ -72,4 +82,16 @@ function numberOr(value: unknown, fallback: number, min: number, max: number): n
     return fallback;
   }
   return Math.min(max, Math.max(min, value));
+}
+
+/**
+ * Mirrors `monitorOr` in `src/shared/settings.ts` for the two textual fields: a blank or mistyped
+ * value means "unset", and the length bound matches the one the document is written with.
+ */
+function textOrNull(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const text = value.trim();
+  return text.length === 0 ? null : text.slice(0, AVATAR_MONITOR_MAX_LENGTH);
 }

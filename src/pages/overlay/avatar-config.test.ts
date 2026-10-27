@@ -2,19 +2,30 @@ import { describe, expect, it } from "vitest";
 
 import {
   AVATAR_CONFIG_DEFAULTS,
-  AVATAR_ROAM_INTERVAL_MAX_SEC,
-  AVATAR_ROAM_INTERVAL_MIN_SEC,
+  AVATAR_MONITOR_MAX_LENGTH,
+  AVATAR_OPACITY_MAX,
+  AVATAR_OPACITY_MIN,
   AVATAR_SCALE_MAX,
   AVATAR_SCALE_MIN,
   normaliseAvatarConfig,
 } from "./avatar-config";
 
+const MODEL = "/models/allice/allice.model3.json";
+
 describe("normaliseAvatarConfig", () => {
   it("keeps a well-formed snapshot unchanged", () => {
-    expect(normaliseAvatarConfig({ scale: 1.6, roam: true, roamIntervalSec: 20 })).toEqual({
+    expect(
+      normaliseAvatarConfig({
+        scale: 1.6,
+        opacity: 0.5,
+        monitor: "\\\\.\\DISPLAY2",
+        modelFile: MODEL,
+      }),
+    ).toEqual({
       scale: 1.6,
-      roam: true,
-      roamIntervalSec: 20,
+      opacity: 0.5,
+      monitor: "\\\\.\\DISPLAY2",
+      modelFile: MODEL,
     });
   });
 
@@ -24,26 +35,35 @@ describe("normaliseAvatarConfig", () => {
     }
   });
 
-  it("clamps like the settings parser instead of trusting the caller", () => {
+  it("clamps scale and opacity like the settings parser instead of trusting the caller", () => {
     expect(normaliseAvatarConfig({ scale: 99 }).scale).toBe(AVATAR_SCALE_MAX);
     expect(normaliseAvatarConfig({ scale: 0 }).scale).toBe(AVATAR_SCALE_MIN);
     expect(normaliseAvatarConfig({ scale: -4 }).scale).toBe(AVATAR_SCALE_MIN);
-    expect(normaliseAvatarConfig({ roamIntervalSec: 1 }).roamIntervalSec).toBe(
-      AVATAR_ROAM_INTERVAL_MIN_SEC,
-    );
-    expect(normaliseAvatarConfig({ roamIntervalSec: 1_000_000 }).roamIntervalSec).toBe(
-      AVATAR_ROAM_INTERVAL_MAX_SEC,
-    );
+    expect(normaliseAvatarConfig({ opacity: 9 }).opacity).toBe(AVATAR_OPACITY_MAX);
+    expect(normaliseAvatarConfig({ opacity: -1 }).opacity).toBe(AVATAR_OPACITY_MIN);
   });
 
-  it("rejects non-finite numbers and non-boolean flags", () => {
+  it("rejects non-finite numbers and mistyped text values", () => {
     const config = normaliseAvatarConfig({
       scale: Number.NaN,
-      roam: "yes",
-      roamIntervalSec: Number.POSITIVE_INFINITY,
+      opacity: Number.POSITIVE_INFINITY,
+      monitor: 42,
+      modelFile: { path: MODEL },
     });
 
     expect(config).toEqual(AVATAR_CONFIG_DEFAULTS);
+  });
+
+  it("trims the two textual values and treats a blank one as unset", () => {
+    expect(normaliseAvatarConfig({ monitor: "  \\\\.\\DISPLAY1  " }).monitor).toBe(
+      "\\\\.\\DISPLAY1",
+    );
+    expect(normaliseAvatarConfig({ modelFile: `  ${MODEL}  ` }).modelFile).toBe(MODEL);
+    expect(normaliseAvatarConfig({ monitor: "   " }).monitor).toBeNull();
+    expect(normaliseAvatarConfig({ modelFile: "" }).modelFile).toBeNull();
+    expect(normaliseAvatarConfig({ monitor: "M".repeat(400) }).monitor).toHaveLength(
+      AVATAR_MONITOR_MAX_LENGTH,
+    );
   });
 
   it("pins the clamps the Rust projection mirrors", () => {
@@ -51,7 +71,8 @@ describe("normaliseAvatarConfig", () => {
     // settings page and the overlay disagree about the same document.
     expect(AVATAR_SCALE_MIN).toBe(0.1);
     expect(AVATAR_SCALE_MAX).toBe(10);
-    expect(AVATAR_ROAM_INTERVAL_MIN_SEC).toBe(5);
-    expect(AVATAR_ROAM_INTERVAL_MAX_SEC).toBe(86_400);
+    expect(AVATAR_OPACITY_MIN).toBe(0);
+    expect(AVATAR_OPACITY_MAX).toBe(1);
+    expect(AVATAR_MONITOR_MAX_LENGTH).toBe(260);
   });
 });

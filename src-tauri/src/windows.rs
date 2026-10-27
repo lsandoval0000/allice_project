@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
@@ -40,8 +40,22 @@ pub const OVERLAY_LABEL: &str = "overlay";
 /// It must stay a root entry — Vite would emit `dist/src/pages/overlay/index.html` for a nested
 /// one while `WebviewUrl::App` resolves against the document root.
 const OVERLAY_ENTRY: &str = "overlay.html";
-/// Logical size of the overlay. `src/pages/overlay/roam-math.ts` derives every other size from
-/// the same 360 × 520 ratio (`logicalSizeFor`), so the two numbers are one contract.
+
+/// "Re-read your avatar config" — mirrors `AVATAR_CONFIG_EVENT` in `src/shared/avatar.ts`.
+///
+/// The payload is only the reason (`"show"` here, `"config"` from the Settings tab), never the
+/// values: the overlay answers by calling the `avatar_config` projection again, so the settings
+/// document stays the single source of truth. Emitting to a webview that has not loaded yet is a
+/// no-op and not an error — at creation time the page reads the config itself anyway.
+pub const AVATAR_CONFIG_EVENT: &str = "allice://avatar-config";
+
+/// Initial **logical** size of the overlay window as it is created.
+///
+/// Not the footprint contract: the window is anchored and resized immediately after `show()` to
+/// 360 × 520 **physical** pixels on whatever monitor `avatar.monitor` names, and that contract is
+/// `OVERLAY_PHYSICAL_SIZE` in `src/pages/overlay/monitor-placement.ts` (with `logicalSizeFor`
+/// dividing by the target monitor's scale factor). This constant only keeps the very first frame
+/// the right shape before the WebView has run any code.
 const OVERLAY_SIZE: (f64, f64) = (360.0, 520.0);
 /// Title of the overlay window.
 ///
@@ -155,6 +169,39 @@ pub fn watch_caret() {
 pub fn show_chat(app: &AppHandle) -> tauri::Result<()> {
     match app.get_webview_window(CHAT_LABEL) {
         Some(window) => bring_to_front(&window),
+        None => Err(tauri::Error::WindowNotFound),
+    }
+}
+
+/// Tray "Show chat": hides the chat window, or brings it back focused where it was.
+///
+/// Hiding, never closing: `main.rs`'s `CloseRequested` handler and the tray's Quit item stay the
+/// only owners of those semantics, `api.prevent_close()` keeps the window alive, and the process
+/// must survive this action. [`show_chat`] is the reveal path — show + unminimize + set_focus — so
+/// the window returns at its saved size and position with the keyboard focus on it. (What the page
+/// focuses *inside* that window is the page's business: the composer is not autofocused today, and
+/// that predates this action.)
+///
+/// The `target != own` guard on the hide path is not defensive noise: the remembered caret holder
+/// can be the chat window itself — the user was typing in it before reaching for the tray — and
+/// `SetForegroundWindow` on a window that was just hidden only logs an error.
+pub fn toggle_chat(app: &AppHandle) -> tauri::Result<()> {
+    match app.get_webview_window(CHAT_LABEL) {
+        Some(window) if window.is_visible()? => {
+            window.hide()?;
+            // The tray menu leaves the caret on its own hidden window (see [`CARET_HOLDER`]), so
+            // the foreground is handed back even though nothing was shown.
+            let own = window
+                .hwnd()
+                .ok()
+                .map_or(std::ptr::null_mut(), |hwnd| hwnd.0);
+            let target = caret_target();
+            if target != own {
+                restore_caret(target, own);
+            }
+            Ok(())
+        }
+        Some(_) => show_chat(app),
         None => Err(tauri::Error::WindowNotFound),
     }
 }
@@ -442,6 +489,10 @@ fn reveal_overlay(app: &AppHandle, window: &WebviewWindow, previous: HWND) -> ta
         }
         restore_caret(previous, own);
         strip_overlay_frame(&window);
+        // Every reveal is a re-anchor (the placement contract's second trigger): the page answers
+        // by re-reading `avatar_config` and applying the anchor, scale and opacity it finds. A
+        // webview that has not loaded its module yet simply has no listener — not an error.
+        let _ = window.emit(AVATAR_CONFIG_EVENT, "show");
     })
 }
 
@@ -697,11 +748,32 @@ mod tests {
         );
     }
 
-    /// `logicalSizeFor` in `src/pages/overlay/roam-math.ts` recomputes the window size from
-    /// this ratio on every monitor; if the two drift apart the avatar changes shape as it roams.
+    /// `OVERLAY_SIZE` is the size the window is *created* at, before the anchor runs.
+    ///
+    /// The footprint contract is 360 × 520 **physical** pixels on every display, enforced by
+    /// `OVERLAY_PHYSICAL_SIZE` + `logicalSizeFor` in `src/pages/overlay/monitor-placement.ts`: this
+    /// constant is logical, so on a 150 % monitor the anchored window ends up 240 × 346.67 logical
+    /// to stay 360 × 520 physical. The two numbers agreeing here only keeps the first frame the
+    /// right shape; a change to one without the other is still a defect the live probe would show.
     #[test]
-    fn overlay_size_matches_the_roam_ratios() {
+    fn overlay_size_is_the_initial_creation_size() {
         assert_eq!(OVERLAY_SIZE, (360.0, 520.0));
+    }
+
+    /// The overlay listens for this exact name (`AVATAR_CONFIG_EVENT` in `src/shared/avatar.ts`)
+    /// and the Settings tab emits to it; a rename on either side would be a silent no-op — the
+    /// overlay would simply never re-read its settings.
+    #[test]
+    fn avatar_config_event_name_is_the_documented_one() {
+        assert_eq!(AVATAR_CONFIG_EVENT, "allice://avatar-config");
+        let shared = include_str!("../../src/shared/avatar.ts");
+        assert!(
+            shared.contains(concat!(
+                "AVATAR_CONFIG_EVENT = \"",
+                "allice://avatar-config\""
+            )),
+            "src/shared/avatar.ts must carry the same event name"
+        );
     }
 
     /// "Drag avatar" is an eight-second window: shorter and click-through returns while the

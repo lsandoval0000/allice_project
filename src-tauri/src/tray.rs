@@ -8,13 +8,22 @@
 //! check mark whose state follows `GET /voice/status` once per second — the menu cannot know the
 //! loop's state on its own, and guessing would make the tick lie.
 //!
+//! The *Show chat* item is the chat window's visibility switch. It is a check item whose state is
+//! polled from the real window every half second — the same mechanism, for the same reason, as
+//! *Listening*: closing the window with its own × hides it to the tray without telling the menu,
+//! so a hard-coded tick would lie. "Open chat" stays the bring-to-front action (and the tray
+//! icon's left click): one item owns visibility, the other owns focus.
+//!
 //! The two *avatar* items belong to the overlay window: "Show avatar" flips its visibility (it
 //! exists on demand, so the first use creates it), and "Drag avatar" lends the mouse to the
 //! click-through window for a few seconds so it can be moved.
 
+use std::thread;
+use std::time::Duration;
+
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager, Wry};
 
 use crate::{triggers, windows};
 
@@ -23,6 +32,7 @@ pub const TRAY_ID: &str = "main";
 
 /// Menu item ids. Doubles as the routing table for [`action_for_menu_id`].
 pub const MENU_OPEN_CHAT: &str = "open_chat";
+pub const MENU_TOGGLE_CHAT: &str = "toggle_chat";
 pub const MENU_LISTEN: &str = "listen";
 pub const MENU_TOGGLE_AVATAR: &str = "toggle_avatar";
 pub const MENU_DRAG_AVATAR: &str = "drag_avatar";
@@ -35,7 +45,12 @@ pub const MENU_QUIT: &str = "quit";
 /// without a running Tauri app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    /// Bring the chat window to the front (also the tray icon's left click).
     OpenChat,
+    /// Own the chat window's *visibility*: unticking hides it, ticking shows it focused. Separate
+    /// from [`TrayAction::OpenChat`] because a check item can only mirror one thing honestly —
+    /// visibility — while "Open chat" must keep working when the window is already visible.
+    ToggleChat,
     ToggleListen,
     /// Show, hide, or create the avatar overlay — the on/off switch for the companion.
     ToggleAvatar,
@@ -52,6 +67,7 @@ pub enum TrayAction {
 pub fn action_for_menu_id(id: &str) -> TrayAction {
     match id {
         MENU_OPEN_CHAT => TrayAction::OpenChat,
+        MENU_TOGGLE_CHAT => TrayAction::ToggleChat,
         MENU_LISTEN => TrayAction::ToggleListen,
         MENU_TOGGLE_AVATAR => TrayAction::ToggleAvatar,
         MENU_DRAG_AVATAR => TrayAction::DragAvatar,
@@ -67,6 +83,10 @@ pub fn action_for_menu_id(id: &str) -> TrayAction {
 /// the app's resource table, which keeps the icon alive for the process lifetime.
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let open_chat = MenuItem::with_id(app, MENU_OPEN_CHAT, "Open chat", true, None::<&str>)?;
+    // Checked at build time because the chat window declared in `tauri.conf.json` is visible when
+    // `init` runs; the poll owns the state from then on.
+    let toggle_chat =
+        CheckMenuItem::with_id(app, MENU_TOGGLE_CHAT, "Show chat", true, true, None::<&str>)?;
     // Unchecked at build time: the first poll below sets the real state, and a hard-coded
     // "checked" would claim a turn that is not running.
     let listen = CheckMenuItem::with_id(app, MENU_LISTEN, "Listening", true, false, None::<&str>)?;
@@ -79,11 +99,12 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
     // Order is a design decision, pinned by `menu_items_are_in_the_documented_order`:
-    // Open chat · Listening · Show avatar · Drag avatar · Settings · Quit.
+    // Open chat · Show chat · Listening · Show avatar · Drag avatar · Settings · Quit.
     let menu = Menu::with_items(
         app,
         &[
             &open_chat,
+            &toggle_chat,
             &listen,
             &toggle_avatar,
             &drag_avatar,
@@ -118,14 +139,17 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     windows::watch_caret();
 
     builder.build(app)?;
-    // The check mark mirrors the loop; the poll owns the state from here on.
+    // The check marks mirror the real state; the polls own them from here on.
     triggers::watch_tray(app, listen);
+    watch_chat_visibility(app, toggle_chat.clone());
     Ok(())
 }
 
 fn dispatch(app: &AppHandle, action: TrayAction) {
     match action {
         TrayAction::OpenChat => report("open chat", windows::show_chat(app)),
+        // Hides, never closes: the process keeps running and `main.rs` owns CloseRequested.
+        TrayAction::ToggleChat => report("show chat", windows::toggle_chat(app)),
         // Never blocks the menu thread: the trigger reads and posts on its own worker.
         TrayAction::ToggleListen => triggers::toggle_listen(app),
         TrayAction::ToggleAvatar => report("show avatar", windows::toggle_overlay(app)),
@@ -144,6 +168,45 @@ fn report(action: &str, result: tauri::Result<()>) {
     }
 }
 
+/// How often the "Show chat" tick is reconciled with the real window.
+///
+/// The same reasoning as the voice poll: fast enough that a menu opened right after the × cannot
+/// show a stale tick, slow enough to be one `is_visible()` per half second.
+const CHAT_VISIBILITY_POLL: Duration = Duration::from_millis(500);
+
+/// Keeps the "Show chat" check mark equal to the chat window's visibility.
+///
+/// Mirrors `triggers::watch_tray`, including why it has to exist at all: the menu cannot know that
+/// the user closed the window with its own × (which hides it to the tray), so a hard-coded tick
+/// would lie. A missing window reads as *visible* — that is the state `tauri.conf.json` starts in,
+/// and reporting "hidden" for a window that has not been created yet would be the opposite lie.
+fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("allice-chat-visibility".to_owned())
+        .spawn(move || loop {
+            let visible = handle
+                .get_webview_window(windows::CHAT_LABEL)
+                .and_then(|window| window.is_visible().ok())
+                .unwrap_or(true);
+            // Menu handles may only be touched on the main thread.
+            let item = item.clone();
+            if let Err(error) = handle.run_on_main_thread(move || {
+                if let Err(error) = item.set_checked(visible) {
+                    eprintln!("allice: could not update the show-chat check mark: {error}");
+                }
+            }) {
+                eprintln!(
+                    "allice: could not reach the main thread for the show-chat mark: {error}"
+                );
+            }
+            thread::sleep(CHAT_VISIBILITY_POLL);
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the chat visibility poll: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,6 +214,7 @@ mod tests {
     #[test]
     fn menu_ids_route_to_their_actions() {
         assert_eq!(action_for_menu_id(MENU_OPEN_CHAT), TrayAction::OpenChat);
+        assert_eq!(action_for_menu_id(MENU_TOGGLE_CHAT), TrayAction::ToggleChat);
         assert_eq!(action_for_menu_id(MENU_LISTEN), TrayAction::ToggleListen);
         assert_eq!(
             action_for_menu_id(MENU_TOGGLE_AVATAR),
@@ -181,6 +245,7 @@ mod tests {
 
         let expected = [
             "&open_chat",
+            "&toggle_chat",
             "&listen",
             "&toggle_avatar",
             "&drag_avatar",
@@ -194,6 +259,26 @@ mod tests {
             });
             cursor += offset + item.len();
         }
+    }
+
+    /// "Show chat" must be a *check* item built from the documented id, and its tick must be
+    /// reconciled with the real window by the poll: a check item that nothing updates would be
+    /// worse than a plain item, because it would claim a state the window does not have.
+    ///
+    /// Read from the source with split literals so the assertion cannot match its own text.
+    #[test]
+    fn show_chat_is_a_check_item() {
+        let source = include_str!("tray.rs");
+        assert!(
+            source.contains(concat!("CheckMenuItem::with_id(app, ", "MENU_TOGGLE_CHAT")),
+            "Show chat must be built as a CheckMenuItem from MENU_TOGGLE_CHAT"
+        );
+        assert!(
+            source.contains(concat!("watch_chat_visibility(app, ", "toggle_chat")),
+            "the Show-chat check mark must be polled from the real window"
+        );
+        // ~1 s of tolerance in the acceptance, so a poll at most that slow is the contract.
+        assert!(CHAT_VISIBILITY_POLL <= Duration::from_millis(1000));
     }
 
     #[test]

@@ -8,10 +8,16 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { DEFAULT_CATALOG } from "../../shared/catalog";
-import { defaultSettings, type Settings, settingsDocument } from "../../shared/settings";
+import {
+  defaultSettings,
+  normaliseSettings,
+  type Settings,
+  settingsDocument,
+} from "../../shared/settings";
 import { KEY_STATUS_ID } from "./keyStatus";
 import { openSettingsSession } from "./session";
 import { renderSettingsShell, TABS } from "./shell";
+import { PLACEHOLDER_MESSAGE } from "./tabs/placeholder";
 
 interface Invocation {
   readonly cmd: string;
@@ -33,6 +39,10 @@ interface StubOptions {
   readonly appliedHotkey?: string;
   /** Makes `apply_voice_hotkey` reject, as a taken binding does. */
   readonly refuseHotkey?: boolean;
+  /** Overrides what `plugin:window|available_monitors` reports (the wire shape, not `Monitor`s). */
+  readonly monitors?: unknown;
+  /** Makes the monitor listing reject, as a shell without the window plugin would. */
+  readonly monitorsReject?: boolean;
 }
 
 const SETTINGS_PATH = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\settings.json";
@@ -103,6 +113,27 @@ const SAMPLE_VOICES = {
   detail: null,
 };
 
+/**
+ * What the window plugin answers for `available_monitors`: the raw wire shape (`mapMonitor` in
+ * `@tauri-apps/api/window` turns it into `Monitor`s), i.e. physical pixels and camelCase keys.
+ */
+const SAMPLE_MONITORS = [
+  {
+    name: "\\\\.\\DISPLAY1",
+    scaleFactor: 1,
+    position: { x: 0, y: 0 },
+    size: { width: 1920, height: 1080 },
+    workArea: { position: { x: 0, y: 0 }, size: { width: 1920, height: 1050 } },
+  },
+  {
+    name: "\\\\.\\DISPLAY2",
+    scaleFactor: 1,
+    position: { x: 1920, y: 0 },
+    size: { width: 1920, height: 1080 },
+    workArea: { position: { x: 1920, y: 0 }, size: { width: 1920, height: 1050 } },
+  },
+];
+
 function installTauriStub(options: StubOptions): Invocation[] {
   const calls: Invocation[] = [];
   const internals = {
@@ -132,6 +163,13 @@ function installTauriStub(options: StubOptions): Invocation[] {
           return [undefined, false];
         case "plugin:store|set":
         case "plugin:store|save":
+          return null;
+        case "plugin:window|available_monitors":
+          if (options.monitorsReject === true) {
+            throw new Error("window plugin unavailable");
+          }
+          return options.monitors ?? SAMPLE_MONITORS;
+        case "plugin:event|emit_to":
           return null;
         case "plugin:http|fetch":
           if (options.failHttp === true) {
@@ -183,6 +221,7 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
 async function mount(options: StubOptions = { settings: defaultSettings() }): Promise<{
   root: HTMLElement;
   calls: Invocation[];
+  session: Awaited<ReturnType<typeof openSettingsSession>>;
 }> {
   const calls = installTauriStub(options);
   installFetchStub(options);
@@ -192,7 +231,7 @@ async function mount(options: StubOptions = { settings: defaultSettings() }): Pr
     throw new Error("test setup lost #settings-root");
   }
   renderSettingsShell(root, session);
-  return { root, calls };
+  return { root, calls, session };
 }
 
 /**
@@ -264,17 +303,15 @@ describe("settings shell", () => {
     expect(root.querySelector(".footer__path")?.textContent).toBe(SETTINGS_PATH);
   });
 
-  it("renders the milestone placeholder on the remaining unimplemented tabs", async () => {
+  it("keeps the placeholder on the tabs that still have no panel", async () => {
     const { root } = await mount();
-    const avatarTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[2];
-    avatarTab?.click();
-    expect(root.querySelector("#settings-panel")?.textContent).toContain(
-      "Configured in a later milestone.",
-    );
+    const memoryTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[3];
+    memoryTab?.click();
+    expect(root.querySelector("#settings-panel")?.textContent).toContain(PLACEHOLDER_MESSAGE);
     expect(root.querySelector("#settings-panel")?.getAttribute("aria-labelledby")).toBe(
-      "tab-avatar",
+      "tab-memory",
     );
-    expect(avatarTab?.getAttribute("aria-selected")).toBe("true");
+    expect(memoryTab?.getAttribute("aria-selected")).toBe("true");
   });
 });
 
@@ -323,9 +360,9 @@ describe("models tab pickers", () => {
     for (const role of ["chat", "vision", "utility"]) {
       const options = optionsOf(root, role).map((option) => option.value);
       expect(options).toEqual(DEFAULT_CATALOG.map((model) => model.id));
-      expect(options).toHaveLength(23);
+      expect(options).toHaveLength(24);
     }
-    expect(root.textContent).toContain("Bundled default · 23 models");
+    expect(root.textContent).toContain("Bundled default · 24 models");
   });
 
   it("shows the persisted selection in each picker", async () => {
@@ -362,6 +399,64 @@ describe("models tab pickers", () => {
   });
 });
 
+/**
+ * The upgrade runs on the load path (node 2): `openSettingsSession()` is the settings window's
+ * only document entry point, and the chat window calls `loadSettings()` at every app launch.
+ */
+describe("the one-shot model-default upgrade", () => {
+  const LEGACY_TRIO = {
+    chat: "glm-5.3-flash",
+    vision: "gemini-4-argon-contributor",
+    utility: "glm-5.3-flash",
+  } as const;
+
+  it("(c) rewrites a legacy trio in exactly one write at load", async () => {
+    const settings = defaultSettings();
+    settings.models = { ...LEGACY_TRIO };
+
+    const { root, calls, session } = await mount({ settings });
+
+    expect(calls.filter((call) => call.cmd === "plugin:store|save")).toHaveLength(1);
+    const modelsWrites = calls.filter(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "models",
+    );
+    expect(modelsWrites).toHaveLength(1);
+    expect(modelsWrites[0]?.args.value).toEqual({
+      chat: "mimo-v2.6-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
+    });
+    expect(session.settings.models).toEqual({
+      chat: "mimo-v2.6-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
+    });
+    // The file existed and parsed, so the upgrade leaves `origin` alone.
+    expect(session.origin).toBe("existing");
+    expect(session.problem).toBeNull();
+    for (const role of ["chat", "vision", "utility"]) {
+      expect(pickerValue(root, role)).toBe("mimo-v2.6-flash");
+    }
+  });
+
+  it("(d) writes nothing when a slot was customised, and returns the document unchanged", async () => {
+    const settings = defaultSettings();
+    settings.models = {
+      chat: "kimi-k3.1-pro",
+      vision: "gemini-4-argon-contributor",
+      utility: "glm-5.3-flash",
+    };
+
+    const { root, calls, session } = await mount({ settings });
+
+    expect(calls.some((call) => call.cmd === "plugin:store|save")).toBe(false);
+    expect(calls.some((call) => call.cmd === "plugin:store|set")).toBe(false);
+    // Every section survives the load identically, not only `models`.
+    expect(session.settings).toEqual(normaliseSettings(settingsDocument(settings)));
+    expect(pickerValue(root, "chat")).toBe("kimi-k3.1-pro");
+  });
+});
+
 describe("model selection persistence", () => {
   it("writes the new selection through the store plugin", async () => {
     const settings = defaultSettings();
@@ -379,8 +474,8 @@ describe("model selection persistence", () => {
     );
     expect(modelsWrite?.args.value).toEqual({
       chat: "grok-4.7",
-      vision: "gemini-4-argon-contributor",
-      utility: "glm-5.3-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
     });
     // Every section is written before the single save: one atomic document, not a patch.
     expect(calls.filter((call) => call.cmd === "plugin:store|set")).toHaveLength(7);
@@ -403,7 +498,7 @@ describe("model selection persistence", () => {
 
     await waitFor(() => document.querySelector(".toast--error") !== null, "error toast");
     expect(document.querySelector(".toast--error")?.textContent).toContain("disk full");
-    expect(select.value).toBe("gemini-4-argon-contributor");
+    expect(select.value).toBe("mimo-v2.6-flash");
   });
 });
 
@@ -430,7 +525,7 @@ describe("catalog sync button", () => {
     // Nothing was written and the bundled default is still on screen.
     expect(calls.some((call) => call.cmd === "plugin:store|save")).toBe(false);
     for (const role of ["chat", "vision", "utility"]) {
-      expect(optionsOf(root, role)).toHaveLength(23);
+      expect(optionsOf(root, role)).toHaveLength(24);
     }
   });
 
@@ -442,6 +537,47 @@ describe("catalog sync button", () => {
 
     expect((root.querySelector("#auto-sync") as HTMLInputElement).checked).toBe(true);
     expect((root.querySelector("#auto-sync-interval") as HTMLInputElement).value).toBe("6");
+  });
+
+  it("(c) clears the synced cache and returns the tab to the bundled default", async () => {
+    const settings = defaultSettings();
+    settings.opencode.catalog = {
+      models: [
+        { id: "glm-5.3", modality: "text", endpointStyle: "openai-completions" },
+        { id: "mimo-v2.6-flash", modality: "text", endpointStyle: "openai-completions" },
+      ],
+      syncedAt: "2026-10-24T12:00:00.000Z",
+      autoSync: true,
+      autoSyncIntervalHours: 6,
+    };
+    const { root, calls } = await mount({ settings });
+
+    const clear = root.querySelector<HTMLButtonElement>("#clear-catalog");
+    expect(clear?.disabled).toBe(false);
+    clear?.click();
+
+    await waitFor(
+      () => calls.some((call) => call.cmd === "plugin:store|set" && call.args.key === "opencode"),
+      "the opencode write",
+    );
+
+    const opencodeWrite = calls.find(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "opencode",
+    );
+    // The cache is dropped; the auto-sync preferences are not part of it.
+    expect(opencodeWrite?.args.value).toEqual({
+      catalog: { models: [], syncedAt: null, autoSync: true, autoSyncIntervalHours: 6 },
+    });
+
+    await waitFor(
+      () => root.textContent?.includes("Bundled default · 24 models · never synced") === true,
+      "the bundled-default status",
+    );
+    for (const role of ["chat", "vision", "utility"]) {
+      const values = optionsOf(root, role).map((option) => option.value);
+      expect(values).toEqual(DEFAULT_CATALOG.map((model) => model.id));
+    }
+    expect(root.querySelector<HTMLButtonElement>("#clear-catalog")?.disabled).toBe(true);
   });
 });
 
@@ -752,5 +888,239 @@ describe("voice tab", () => {
     await waitFor(() => document.querySelector(".toast--error") !== null, "error toast");
     expect(document.querySelector(".toast--error")?.textContent).toContain("disk full");
     expect(enabled.checked).toBe(false);
+  });
+});
+
+describe("avatar tab", () => {
+  function openAvatarTab(root: ParentNode): void {
+    root.querySelectorAll<HTMLElement>('[role="tab"]')[2]?.click();
+  }
+
+  /** The last `avatar` section written through the store. */
+  function avatarWrite(calls: Invocation[]): Record<string, unknown> | undefined {
+    const writes = calls.filter(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "avatar",
+    );
+    return writes.at(-1)?.args.value as Record<string, unknown> | undefined;
+  }
+
+  /** The "re-read your config" signal addressed to the overlay, if one was sent. */
+  function overlaySignal(calls: Invocation[]): Invocation | undefined {
+    return calls.find((call) => call.cmd === "plugin:event|emit_to");
+  }
+
+  it("replaces the placeholder with exactly the four planned controls", async () => {
+    const { root } = await mount();
+    openAvatarTab(root);
+
+    const panel = root.querySelector("#settings-panel");
+    expect(panel?.textContent).not.toContain(PLACEHOLDER_MESSAGE);
+    // (i) the four documented ids — a model picker, a monitor picker and two sliders, no fifth
+    // control (`avatar.enabled` deliberately has none).
+    expect(root.querySelector("#avatar-model")).not.toBeNull();
+    expect(root.querySelector("#avatar-monitor")).not.toBeNull();
+    expect(root.querySelector("#avatar-scale")).not.toBeNull();
+    expect(root.querySelector("#avatar-opacity")).not.toBeNull();
+    expect(panel?.querySelectorAll("input, select")).toHaveLength(4);
+
+    const scale = root.querySelector("#avatar-scale") as HTMLInputElement;
+    expect(scale.type).toBe("range");
+    expect(scale.min).toBe("0.1");
+    expect(scale.max).toBe("10");
+    expect(scale.step).toBe("0.05");
+    const opacity = root.querySelector("#avatar-opacity") as HTMLInputElement;
+    expect(opacity.type).toBe("range");
+    expect(opacity.min).toBe("0");
+    expect(opacity.max).toBe("1");
+    expect(opacity.step).toBe("0.01");
+
+    // A live readout next to each slider, showing the persisted values.
+    expect(root.querySelector("#avatar-scale-value")?.textContent).toBe("1.00×");
+    expect(root.querySelector("#avatar-opacity-value")?.textContent).toBe("100 %");
+
+    // The panel still names this tab, and its rail button is the selected one.
+    expect(panel?.getAttribute("aria-labelledby")).toBe("tab-avatar");
+    expect(
+      root.querySelectorAll<HTMLElement>('[role="tab"]')[2]?.getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+
+  it("shows the persisted model, monitor, scale and opacity", async () => {
+    const settings = defaultSettings();
+    settings.avatar.modelFile = "/models/allice/allice.model3.json";
+    settings.avatar.monitor = "\\\\.\\DISPLAY2";
+    settings.avatar.scale = 0.8;
+    settings.avatar.opacity = 0.6;
+    const { root } = await mount({ settings });
+    openAvatarTab(root);
+
+    expect((root.querySelector("#avatar-model") as HTMLSelectElement).value).toBe(
+      "/models/allice/allice.model3.json",
+    );
+    expect((root.querySelector("#avatar-scale") as HTMLInputElement).value).toBe("0.8");
+    expect(root.querySelector("#avatar-scale-value")?.textContent).toBe("0.80×");
+    expect((root.querySelector("#avatar-opacity") as HTMLInputElement).value).toBe("0.6");
+    expect(root.querySelector("#avatar-opacity-value")?.textContent).toBe("60 %");
+
+    await waitFor(
+      () =>
+        (root.querySelector("#avatar-monitor-note")?.textContent ?? "").includes(
+          "anchored to \\\\.\\DISPLAY2",
+        ),
+      "the anchored note",
+    );
+    expect((root.querySelector("#avatar-monitor") as HTMLSelectElement).value).toBe(
+      "\\\\.\\DISPLAY2",
+    );
+  });
+
+  it("writes the opacity immediately and pushes the new config to the overlay", async () => {
+    const { root, calls } = await mount();
+    openAvatarTab(root);
+
+    const opacity = root.querySelector("#avatar-opacity") as HTMLInputElement;
+    opacity.value = "0.5";
+    opacity.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("#avatar-opacity-value")?.textContent).toBe("50 %");
+    opacity.dispatchEvent(new Event("change", { bubbles: true }));
+
+    // (iii) the document carries the new value, with the rest of the section intact.
+    await waitFor(() => avatarWrite(calls)?.opacity === 0.5, "avatar write");
+    expect(avatarWrite(calls)).toMatchObject({
+      opacity: 0.5,
+      scale: 1,
+      monitor: null,
+      modelFile: null,
+      // Still in the document, still untouched: no control writes it.
+      enabled: false,
+    });
+
+    // (iv) the overlay is told to re-read `avatar_config`, and only after the write landed.
+    await waitFor(() => overlaySignal(calls) !== undefined, "overlay signal");
+    expect(overlaySignal(calls)?.args).toEqual({
+      target: { kind: "AnyLabel", label: "overlay" },
+      event: "allice://avatar-config",
+      payload: "config",
+    });
+    const signal = calls.indexOf(overlaySignal(calls) as Invocation);
+    const save = calls.findIndex((call) => call.cmd === "plugin:store|save");
+    expect(save).toBeGreaterThanOrEqual(0);
+    expect(signal).toBeGreaterThan(save);
+  });
+
+  it("lists the attached monitors and persists the choice, including the primary", async () => {
+    const { root, calls } = await mount();
+    openAvatarTab(root);
+
+    await waitFor(
+      () => (root.querySelector("#avatar-monitor") as HTMLSelectElement).options.length === 3,
+      "monitor options",
+    );
+    const select = root.querySelector("#avatar-monitor") as HTMLSelectElement;
+    expect(Array.from(select.options).map((option) => option.textContent)).toEqual([
+      "Primary monitor",
+      "\\\\.\\DISPLAY1 — 1920 × 1080",
+      "\\\\.\\DISPLAY2 — 1920 × 1080",
+    ]);
+
+    select.value = "\\\\.\\DISPLAY2";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => avatarWrite(calls)?.monitor === "\\\\.\\DISPLAY2", "monitor write");
+    await waitFor(() => overlaySignal(calls) !== undefined, "overlay signal");
+    await waitFor(
+      () => (root.querySelector("#avatar-monitor-note")?.textContent ?? "").includes("DISPLAY2"),
+      "the anchored note",
+    );
+
+    // The primary choice is stored as `null`, never as "".
+    select.value = "";
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => avatarWrite(calls)?.monitor === null, "primary write");
+    expect(root.querySelector("#avatar-monitor-note")?.textContent).toContain("primary monitor");
+  });
+
+  it("(v) shows a saved monitor that is gone once, and says the primary is in use", async () => {
+    const settings = defaultSettings();
+    settings.avatar.monitor = "\\\\.\\DISPLAY9";
+    const { root } = await mount({ settings });
+    openAvatarTab(root);
+
+    await waitFor(
+      () =>
+        (root.querySelector("#avatar-monitor-note")?.textContent ?? "").includes(
+          "is not connected",
+        ),
+      "the fallback note",
+    );
+    const select = root.querySelector("#avatar-monitor") as HTMLSelectElement;
+    expect(select.value).toBe("\\\\.\\DISPLAY9");
+    const stale = Array.from(select.options).filter((option) => option.value === "\\\\.\\DISPLAY9");
+    expect(stale).toHaveLength(1);
+    expect(stale[0]?.textContent).toBe("\\\\.\\DISPLAY9 (not connected)");
+    expect(root.querySelector("#avatar-monitor-note")?.textContent).toContain("primary monitor");
+  });
+
+  it("keeps working when the monitor list cannot be read", async () => {
+    const { root } = await mount({ settings: defaultSettings(), monitorsReject: true });
+    openAvatarTab(root);
+
+    await waitFor(
+      () =>
+        (root.querySelector("#avatar-monitor-note")?.textContent ?? "").includes(
+          "Could not read the monitor list",
+        ),
+      "the failure note",
+    );
+    const select = root.querySelector("#avatar-monitor") as HTMLSelectElement;
+    expect(select.options).toHaveLength(1);
+    expect(select.options[0]?.textContent).toBe("Primary monitor");
+    expect(root.querySelector("#avatar-monitor-note")?.textContent).toContain(
+      "window plugin unavailable",
+    );
+    // The rest of the tab is untouched by the failure.
+    expect(root.querySelector("#avatar-scale")).not.toBeNull();
+    expect(root.querySelector("#avatar-opacity")).not.toBeNull();
+  });
+
+  it("persists a model choice", async () => {
+    const { root, calls } = await mount();
+    openAvatarTab(root);
+
+    const model = root.querySelector("#avatar-model") as HTMLSelectElement;
+    expect(model.value).toBe("/models/allice/allice.model3.json");
+    model.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await waitFor(
+      () => avatarWrite(calls)?.modelFile === "/models/allice/allice.model3.json",
+      "model write",
+    );
+    await waitFor(() => overlaySignal(calls) !== undefined, "overlay signal");
+  });
+
+  it("rolls the slider back, says why, and sends nothing when the write fails", async () => {
+    const { root, calls } = await mount();
+    openAvatarTab(root);
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: unknown } })
+      .__TAURI_INTERNALS__;
+    internals.invoke = async (cmd: string, args: Record<string, unknown> = {}) => {
+      calls.push({ cmd, args });
+      if (cmd === "plugin:store|set") {
+        throw new Error("disk full");
+      }
+      return null;
+    };
+
+    const scale = root.querySelector("#avatar-scale") as HTMLInputElement;
+    scale.value = "2";
+    scale.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(root.querySelector("#avatar-scale-value")?.textContent).toBe("2.00×");
+    scale.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await waitFor(() => document.querySelector(".toast--error") !== null, "error toast");
+    expect(document.querySelector(".toast--error")?.textContent).toContain("disk full");
+    expect(scale.value).toBe("1");
+    expect(root.querySelector("#avatar-scale-value")?.textContent).toBe("1.00×");
+    // Nothing reached the overlay: the document it would re-read never changed.
+    expect(overlaySignal(calls)).toBeUndefined();
   });
 });

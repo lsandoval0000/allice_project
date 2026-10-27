@@ -1,8 +1,10 @@
 """Settings parsing — against the real document ``tauri-plugin-store`` writes.
 
-``REAL_DOCUMENT`` is copied verbatim from ``%APPDATA%\\Allice\\settings.json`` on a fresh
-install: a *flat* object of sections with camelCased keys, ``opencode.baseUrl`` absent until
-the user sets one, and an empty ``opencode.catalog.models``.
+``REAL_DOCUMENT`` is copied verbatim from ``%APPDATA%\\Allice\\settings.json`` — the document a
+fresh install wrote before 2026-10-27: a *flat* object of sections with camelCased keys,
+``opencode.baseUrl`` absent until the user sets one, an empty ``opencode.catalog.models``, and the
+model trio that shipped then. The fixture stays as-is on purpose: explicit values are legal input,
+and after 2026-10-27 they are exactly what the frontend's one-shot upgrade rewrites.
 """
 
 from __future__ import annotations
@@ -165,7 +167,7 @@ def test_a_file_with_a_bom_is_still_readable(tmp_path: Path) -> None:
 
 def test_defaults_match_the_settings_module_contract() -> None:
     assert Settings().models.model_dump() == {
-        "chat": "glm-5.3-flash",
-        "vision": "gemini-4-argon-contributor",
-        "utility": "glm-5.3-flash",
+        "chat": "mimo-v2.6-flash",
+        "vision": "mimo-v2.6-flash",
+        "utility": "mimo-v2.6-flash",
     }

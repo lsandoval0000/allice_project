@@ -15,6 +15,9 @@ import {
   type EndpointStyle,
   type ModelInfo,
   type ModelModality,
+  OPENCODE_SESSION_HEADER,
+  OPENCODE_USER_AGENT,
+  opencodeSessionId,
 } from "../../../shared/catalog";
 import type { CatalogCache, Settings } from "../../../shared/settings";
 import { messageOf } from "../dom";
@@ -40,6 +43,22 @@ export interface FetchInit {
 }
 
 export type FetchLike = (input: string, init?: FetchInit) => Promise<FetchResponse>;
+
+/**
+ * The headers the sync request carries.
+ *
+ * GR-002 conformance, mirroring `_headers` in `core/allice_core/llm/opencode.py:107-108` — it is
+ * not a fix: the endpoint answered 200 without them on 2026-10-23/24, so nothing about the catalog
+ * result depends on this. `tauri-plugin-http` only injects its own `User-Agent` when the caller
+ * did not set one, so ours survives the Rust-side request.
+ */
+export function syncHeaders(session: string = opencodeSessionId()): Record<string, string> {
+  return {
+    accept: "application/json",
+    "User-Agent": OPENCODE_USER_AGENT,
+    [OPENCODE_SESSION_HEADER]: session,
+  };
+}
 
 /** Anything the user can act on: surfaced verbatim in the error toast. */
 export class CatalogSyncError extends Error {
@@ -230,7 +249,7 @@ export async function fetchLiveCatalog(fetchImpl?: FetchLike): Promise<CatalogMa
   let response: FetchResponse;
   try {
     response = await fetchModels(MODELS_ENDPOINT, {
-      headers: { accept: "application/json" },
+      headers: syncHeaders(),
       connectTimeout: SYNC_CONNECT_TIMEOUT_MS,
     });
   } catch (error) {

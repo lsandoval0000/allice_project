@@ -132,7 +132,7 @@ def test_google_style_falls_back_to_the_default_chat_model(
 
     assert isinstance(routed.model, OpenAIChatModel)
     assert routed.endpoint_style == "openai-completions"
-    assert routed.info.id == "glm-5.3-flash"
+    assert routed.info.id == "mimo-v2.6-flash"
     assert routed.used_fallback is True
     assert routed.base_url == DEFAULT_BASE_URL
     assert any("not implemented" in record.message for record in caplog.records)

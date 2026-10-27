@@ -34,7 +34,28 @@ export interface ModelInfo {
 export const MODELS_ENDPOINT = "https://opencode.ai/inference/go/v1/models";
 
 /**
- * Offline seed: the 23 approved opencode-go models.
+ * GR-002's request headers; mirrors `USER_AGENT` / `SESSION_HEADER` in
+ * `core/allice_core/llm/opencode.py:62-63`.
+ */
+export const OPENCODE_USER_AGENT = "allice/1.0";
+export const OPENCODE_SESSION_HEADER = "x-opencode-session";
+
+let pageSession: string | null = null;
+
+/**
+ * One `x-opencode-session` id per page lifetime.
+ *
+ * The settings window is created once per app run and only hidden, so memoising here matches the
+ * sidecar's process-lifetime `session_id()` for a one-shot catalog GET. `crypto.randomUUID()` is a
+ * global in WebView2 and in the Node used by vitest, so no dependency is needed.
+ */
+export function opencodeSessionId(): string {
+  pageSession ??= crypto.randomUUID();
+  return pageSession;
+}
+
+/**
+ * Offline seed: the 24 approved opencode-go models.
  *
  * Frozen and never written to. Sync results are stored in the settings document only, so an
  * empty or stale sync can never destroy the offline fallback.
@@ -55,6 +76,10 @@ export const DEFAULT_CATALOG: readonly ModelInfo[] = Object.freeze([
   { id: "deepseek-v4.1-flash", modality: "text", endpointStyle: "openai-completions" },
   { id: "grok-4.7", modality: "vision", endpointStyle: "openai-completions" },
   { id: "mimo-v2.6-pro", modality: "text", endpointStyle: "openai-completions" },
+  // Tagged `text`, not `vision`: the endpoint publishes no capabilities and no recorded request
+  // has sent an image to this id. `modality` only drives a picker badge and a caption — nothing
+  // routes or filters on it — so `vision` here would assert a capability we cannot verify.
+  { id: "mimo-v2.6-flash", modality: "text", endpointStyle: "openai-completions" },
   { id: "mimo-v2.5", modality: "text", endpointStyle: "openai-completions" },
   { id: "mimo-v2.5-pro", modality: "text", endpointStyle: "openai-completions" },
   { id: "step-5-preview", modality: "text", endpointStyle: "openai-completions" },

@@ -1,15 +1,16 @@
 /**
  * Settings window shell: the header strip, the left tab rail and the panel host.
  *
- * The Models and Voice tabs are implemented; every other tab renders the shared placeholder. The
- * header carries the subscription-key state for the whole window. The tab rail follows the
- * WAI-ARIA tabs pattern (vertical orientation, roving focus with the arrow keys) so it is usable
- * from the keyboard alone.
+ * The Models, Voice and Avatar tabs are implemented; every other tab renders the shared
+ * placeholder. The header carries the subscription-key state for the whole window. The tab rail
+ * follows the WAI-ARIA tabs pattern (vertical orientation, roving focus with the arrow keys) so it
+ * is usable from the keyboard alone.
  */
 
 import { h } from "./dom";
 import { createKeyStatus } from "./keyStatus";
 import type { SettingsSession } from "./session";
+import { renderAvatarTab } from "./tabs/avatar";
 import { renderModelsTab } from "./tabs/models";
 import { renderPlaceholderTab } from "./tabs/placeholder";
 import { renderVoiceTab } from "./tabs/voice";
@@ -63,6 +64,10 @@ export function renderSettingsShell(root: HTMLElement, session: SettingsSession)
     }
     if (id === "voice") {
       renderVoiceTab(panel, session);
+      return;
+    }
+    if (id === "avatar") {
+      renderAvatarTab(panel, session);
       return;
     }
     renderPlaceholderTab(panel, TABS.find((tab) => tab.id === id)?.label ?? id);

@@ -29,6 +29,7 @@ VENDORED_CATALOG: tuple[tuple[str, str, str], ...] = (
     ("deepseek-v4.1-flash", "text", "openai-completions"),
     ("grok-4.7", "vision", "openai-completions"),
     ("mimo-v2.6-pro", "text", "openai-completions"),
+    ("mimo-v2.6-flash", "text", "openai-completions"),
     ("mimo-v2.5", "text", "openai-completions"),
     ("mimo-v2.5-pro", "text", "openai-completions"),
     ("step-5-preview", "text", "openai-completions"),
@@ -45,7 +46,7 @@ VENDORED_CATALOG: tuple[tuple[str, str, str], ...] = (
 def test_bundled_catalog_mirrors_the_typescript_list() -> None:
     mirrored = tuple((m.id, m.modality, m.endpoint_style) for m in DEFAULT_CATALOG)
 
-    assert len(VENDORED_CATALOG) == 23
+    assert len(VENDORED_CATALOG) == 24
     assert mirrored == VENDORED_CATALOG
 
 

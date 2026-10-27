@@ -5,7 +5,12 @@
  * widget back to the persisted value, so what the UI shows is always what is on disk.
  */
 
-import { activeCatalog, hasSyncedCatalog, type ModelInfo } from "../../../shared/catalog";
+import {
+  activeCatalog,
+  bundledModelById,
+  hasSyncedCatalog,
+  type ModelInfo,
+} from "../../../shared/catalog";
 import type { Settings } from "../../../shared/settings";
 import { h, messageOf, toast } from "../dom";
 import type { SettingsSession } from "../session";
@@ -64,12 +69,23 @@ export function catalogSummary(settings: Settings): string {
   return `Synced catalog · ${catalog.length} models · last sync ${formatSyncedAt(cache.syncedAt)}`;
 }
 
-/** `endpoint-style · modality` for the selected id, or an explicit warning when unknown. */
+/**
+ * `endpoint-style · modality` for the selected id.
+ *
+ * Three cases, because "not in the active catalog" alone is false for an id the bundled seed
+ * knows: inference still resolves it (the resolver falls back to the seed), only the picker's list
+ * is behind until a sync or a clear.
+ */
 export function describeModel(catalog: readonly ModelInfo[], id: string): string {
   const model = catalog.find((entry) => entry.id === id);
-  return model === undefined
-    ? "Not in the active catalog — requests will fail until it is synced back."
-    : `${model.endpointStyle} · ${model.modality}`;
+  if (model !== undefined) {
+    return `${model.endpointStyle} · ${model.modality}`;
+  }
+  const bundled = bundledModelById(id);
+  if (bundled !== undefined) {
+    return `${bundled.endpointStyle} · ${bundled.modality} · in the bundled seed, not in the synced catalog (requests still resolve; sync to list it here)`;
+  }
+  return "Not in the active catalog or the bundled seed — requests will fail until it is synced back.";
 }
 
 export interface ModelsTabOptions {
@@ -108,6 +124,16 @@ export function renderModelsTab(
   });
   syncButton.addEventListener("click", () => {
     void runManualSync(panel, session, syncButton, syncStatus);
+  });
+
+  const clearButton = h("button", {
+    class: "button",
+    text: "Clear synced catalog",
+    attrs: { type: "button", id: "clear-catalog" },
+  });
+  clearButton.disabled = !hasSyncedCatalog(settings);
+  clearButton.addEventListener("click", () => {
+    void clearCatalog(panel, session);
   });
 
   const autoSync = h("input", {
@@ -158,10 +184,10 @@ export function renderModelsTab(
     h("h3", { class: "card__title", text: "Catalog" }),
     h("p", {
       class: "hint",
-      text: "The bundled 23-model list is the offline fallback. A sync caches the live opencode-go catalog and takes precedence until it is cleared.",
+      text: "The bundled model list is the offline fallback. A sync caches the live opencode-go catalog and takes precedence until you clear it.",
     }),
     syncStatus,
-    h("div", { class: "row" }, [syncButton]),
+    h("div", { class: "row" }, [syncButton, clearButton]),
     h("div", { class: "field field--inline" }, [
       h("label", {
         class: "field__label",
@@ -240,13 +266,18 @@ async function chooseModel(
   }
 }
 
-/** Writes a catalog option (auto-sync flag or interval) and reverts the widget on failure. */
+/** Writes a catalog option (auto-sync flag, interval or the cache itself). */
 async function persistCatalogChange(
   session: SettingsSession,
-  patch: { autoSync?: boolean; autoSyncIntervalHours?: number },
+  patch: {
+    autoSync?: boolean;
+    autoSyncIntervalHours?: number;
+    models?: ModelInfo[];
+    syncedAt?: string | null;
+  },
   revert: () => void,
   label: string,
-): Promise<void> {
+): Promise<boolean> {
   const opencode = session.settings.opencode;
   const next: Settings = {
     ...session.settings,
@@ -255,9 +286,30 @@ async function persistCatalogChange(
   try {
     await session.persist(next);
     toast(`Saved ${label}.`, "success");
+    return true;
   } catch (error) {
     revert();
     toast(`Could not save the ${label} (${messageOf(error)}).`, "error");
+    return false;
+  }
+}
+
+/**
+ * Drops the synced cache so {@link activeCatalog} falls back to the bundled seed.
+ *
+ * Only `models` and `syncedAt` are cleared — `autoSync` / `autoSyncIntervalHours` belong to the
+ * user, not to the cache. A failed write leaves the tab as it was: the re-render happens only
+ * after the save resolved.
+ */
+async function clearCatalog(panel: HTMLElement, session: SettingsSession): Promise<void> {
+  const saved = await persistCatalogChange(
+    session,
+    { models: [], syncedAt: null },
+    () => {},
+    "catalog",
+  );
+  if (saved && panel.isConnected) {
+    renderModelsTab(panel, session);
   }
 }
 

@@ -8,9 +8,11 @@
  * of it cannot start (`fallback.ts`), and the wiring that turns backend events into a face:
  * `reply.mood` → `emotion.ts` plus the accent in `idle.ts`, `tts.rms` / `reply.delta` → `lipsync.ts`.
  *
- * What it deliberately does not own: roaming (8). It attaches through the returned {@link Overlay} —
- * `onFrame` for per-frame writers, then `avatar.params.add` / `.set`; `avatar.model` for breath
- * tuning; `avatar.layout` for geometry.
+ * What it deliberately does not own: the window's geometry. `window-anchor.ts` owns that — boot,
+ * the tray's "Show avatar" and a monitor change are the only re-anchors, and a drag is a
+ * session-only override. This file only asks for an anchor and then attaches through the returned
+ * {@link Overlay} — `onFrame` for per-frame writers, then `avatar.params.add` / `.set`;
+ * `avatar.model` for breath tuning; `avatar.layout` for geometry *inside* the window.
  *
  * Two hard rules live here:
  * - **One loop.** Everything rides `app.ticker` through {@link Overlay.onFrame}. No
@@ -37,6 +39,12 @@ import { describeError, renderFallback } from "./fallback";
 import { apportionSway, GesturePlayer, sampleIdle } from "./idle";
 import { LipSync } from "./lipsync";
 import type { Avatar } from "./model";
+import {
+  anchorOverlay,
+  probeAnchor,
+  subscribeAvatarConfig,
+  watchScaleChanges,
+} from "./window-anchor";
 
 const CORE_URL = "/live2d/live2dcubismcore.min.js";
 
@@ -131,8 +139,9 @@ export async function bootOverlay(): Promise<Overlay | null> {
   }
 
   let loadAvatar: typeof import("./model")["loadAvatar"];
+  let modelUrlFor: typeof import("./model")["modelUrlFor"];
   try {
-    ({ loadAvatar } = await import("./model"));
+    ({ loadAvatar, modelUrlFor } = await import("./model"));
   } catch (error) {
     renderFallback({
       title: "The Live2D engine could not load",
@@ -142,11 +151,28 @@ export async function bootOverlay(): Promise<Overlay | null> {
     return null;
   }
 
+  // The window first, the model second (node 8.2). The anchor may resize the window, so measuring
+  // her against the pre-anchor viewport would lay her out for a footprint that no longer exists —
+  // at 150 % the created window is 360 × 520 *logical*, and the anchored one 240 × 346.67.
   const config = await readAvatarConfig();
+  let current = config;
+  const anchor = await anchorOverlay(current.monitor);
+  if (anchor.fellBack && current.monitor !== null) {
+    // Exactly one line, naming the monitor that was saved. The Settings tab says the same thing;
+    // a silent move to the primary monitor would be indistinguishable from a placement bug.
+    console.warn(
+      `[allice] the saved monitor ${current.monitor} is not attached; using ${anchor.monitor?.name ?? "the default monitor"}.`,
+    );
+  }
+  // Stage alpha *is* `avatar.opacity` — no idle fade, no timer, no ramp (R-005); it changes only
+  // when the config event says the document did.
+  app.stage.alpha = current.opacity;
+
   const avatar = await loadAvatar({
     container: app.stage,
     viewport: { width: app.screen.width, height: app.screen.height },
-    scale: config.scale,
+    scale: current.scale,
+    modelUrl: modelUrlFor(current.modelFile),
     ticker: app.ticker,
   });
   if (avatar === null) {
@@ -157,6 +183,10 @@ export async function bootOverlay(): Promise<Overlay | null> {
   app.renderer.on("resize", () => {
     avatar.layout({ width: app.screen.width, height: app.screen.height });
   });
+  // The anchor above resized the window before that listener existed, so Pixi's queued resize for
+  // it has already been delivered and would never be seen again: one explicit layout closes the
+  // gap. If the resize is still pending, this call is merely redundant and the listener catches it.
+  avatar.layout({ width: app.screen.width, height: app.screen.height });
 
   const emotion = new EmotionState();
   const lipSync = new LipSync();
@@ -213,6 +243,31 @@ export async function bootOverlay(): Promise<Overlay | null> {
     avatar.params.set("ParamMouthOpenY", lipSync.update(nowMs));
   });
 
+  // Live settings (node 8.2). The event carries only the *reason*; the values are re-read from the
+  // same projection used at boot, so the settings document stays the single source of truth and no
+  // event can deliver a value the document does not hold.
+  const stopConfig = await subscribeAvatarConfig(async (reason) => {
+    try {
+      const next = await readAvatarConfig();
+      const monitorChanged = next.monitor !== current.monitor;
+      current = next;
+      // "Show avatar" is the documented re-anchor; a monitor change has to move her. A scale or
+      // opacity change must NOT move the window: that is the whole point of a session-only drag.
+      if (reason === "show" || monitorChanged) {
+        await anchorOverlay(next.monitor);
+      }
+      avatar.setScale(next.scale);
+      app.stage.alpha = next.opacity;
+    } catch (error) {
+      // A failed window write must not leave an unhandled rejection behind, and must not stop the
+      // next event: the overlay keeps rendering with what it already had.
+      console.error("[allice] could not apply the avatar settings", error);
+    }
+  });
+  // A cross-DPI rescale is corrected only inside the short window after our own anchor; a later
+  // scale change is the user dragging her across monitors, and it must not be undone.
+  const stopScale = await watchScaleChanges(() => current.monitor);
+
   // The overlay is its own webview with its own module graph, so this is its own client and its own
   // SSE connection: the chat window's stream is a different object in a different JS context, and a
   // mood must reach the face whether or not that window is open.
@@ -222,6 +277,8 @@ export async function bootOverlay(): Promise<Overlay | null> {
     () => {
       stopFrames();
       stopEvents();
+      stopConfig();
+      stopScale();
       backendClient.disconnect();
     },
     { once: true },
@@ -232,6 +289,9 @@ export async function bootOverlay(): Promise<Overlay | null> {
 
   if (import.meta.env.DEV) {
     window.__alliceAvatar = overlay;
+    // The measuring instrument of nodes 8.2/10.2: `await window.__alliceAnchor.probe()` reports
+    // the gap to the work area and the physical footprint, on the monitor the current config names.
+    window.__alliceAnchor = { probe: () => probeAnchor(current.monitor) };
   }
 
   return overlay;

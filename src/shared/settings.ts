@@ -26,18 +26,64 @@ import type { EndpointStyle, ModelInfo, ModelModality } from "./catalog";
 /** File name inside the data home. Exported for tests and for the Rust-side contract. */
 export const SETTINGS_FILE_NAME = "settings.json";
 
-/** Defaults for the three per-modality model slots. */
+/**
+ * Defaults for the three per-modality model slots.
+ *
+ * All three name `mimo-v2.6-flash` — the model every live verification run uses (GR-003). The
+ * vision slot naming a text-tagged model changes no request: `modality` is advisory and no
+ * routing path reads it.
+ */
 export const MODEL_DEFAULTS = {
+  chat: "mimo-v2.6-flash",
+  vision: "mimo-v2.6-flash",
+  utility: "mimo-v2.6-flash",
+} as const;
+
+/**
+ * The trio this app shipped before 2026-10-27; kept only for the one-shot upgrade.
+ *
+ * Values exactly equal to these are treated as "never chosen by the user" — see
+ * {@link migrateModelDefaults}.
+ */
+export const LEGACY_MODEL_DEFAULTS = {
   chat: "glm-5.3-flash",
   vision: "gemini-4-argon-contributor",
   utility: "glm-5.3-flash",
 } as const;
+
+/**
+ * Rewrites the three slots when — and only when — the document still carries the exact trio this
+ * app shipped before 2026-10-27, i.e. the pickers were never used.
+ *
+ * Whole-trio matching is what makes this one-shot without a marker key: after the rewrite the
+ * trio can never match again, so a user who later re-picks an old id keeps it. A document with
+ * any customised slot is left alone on purpose (its other slots keep the old values until the
+ * user touches the pickers). The argument is never mutated.
+ */
+export function migrateModelDefaults(settings: Settings): { settings: Settings; changed: boolean } {
+  const { chat, vision, utility } = settings.models;
+  const legacy =
+    chat === LEGACY_MODEL_DEFAULTS.chat &&
+    vision === LEGACY_MODEL_DEFAULTS.vision &&
+    utility === LEGACY_MODEL_DEFAULTS.utility;
+  if (!legacy) {
+    return { settings, changed: false };
+  }
+  return { settings: { ...settings, models: { ...MODEL_DEFAULTS } }, changed: true };
+}
 
 /** Default global push-to-talk binding; mirrors `VOICE_HOTKEY_DEFAULT` in `config.py`. */
 export const VOICE_HOTKEY_DEFAULT = "Ctrl+Shift+Space";
 
 /** Longest binding the tab may persist; mirrors `VOICE_HOTKEY_MAX_LENGTH` in `config.py`. */
 export const VOICE_HOTKEY_MAX_LENGTH = 64;
+
+/**
+ * Longest monitor device name persisted; mirrors `AVATAR_MONITOR_MAX_LEN` in
+ * `src-tauri/src/settings.rs`. Windows device names are short (`\\.\DISPLAY1`); the bound only
+ * stops a hand-edited document from carrying a paragraph into the tray and the overlay.
+ */
+export const AVATAR_MONITOR_MAX_LENGTH = 260;
 
 /** Default TTS voice; mirrors `DEFAULT_VOICE` in `allice_core/voice/tts.py`. */
 export const VOICE_TTS_DEFAULT = "af_heart";
@@ -77,10 +123,12 @@ export interface VoiceSettings {
 export interface AvatarSettings {
   enabled: boolean;
   modelFile: string | null;
-  /** Uniform scale applied to the VRM model, 0.1…10. */
+  /** Uniform scale applied to the model, 0.1…10. */
   scale: number;
-  roam: boolean;
-  roamIntervalSec: number;
+  /** Opacity of the whole overlay stage, 0…1. */
+  opacity: number;
+  /** Saved monitor device name (`Monitor.name`, e.g. `\\.\DISPLAY1`), or null for the primary. */
+  monitor: string | null;
 }
 
 export interface MemorySettings {
@@ -158,7 +206,7 @@ export function defaultSettings(): Settings {
       ttsVoiceEn: "",
       ttsVoiceEs: "",
     },
-    avatar: { enabled: false, modelFile: null, scale: 1, roam: false, roamIntervalSec: 300 },
+    avatar: { enabled: false, modelFile: null, scale: 1, opacity: 1, monitor: null },
     // Opt-in: nothing is stored or extracted until the user enables it.
     memory: { enabled: false },
     skills: { allowTrustedSilent: false },
@@ -241,6 +289,20 @@ function hotkeyOr(value: unknown): string {
 }
 
 /**
+ * A persisted monitor device name.
+ *
+ * Blank, mistyped or absent all mean "the primary monitor" — the same explicit `null` the overlay's
+ * resolver reads, so the fallback can never be a guess about an unnamed `""` monitor.
+ */
+function monitorOr(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const name = value.trim();
+  return name.length === 0 ? null : name.slice(0, AVATAR_MONITOR_MAX_LENGTH);
+}
+
+/**
  * Validates a cached model list, dropping entries that could not be used to build a request.
  * The bundled list and the sync mapper both produce this shape, so this only guards against
  * hand-edited files.
@@ -310,8 +372,8 @@ export function normaliseSettings(value: unknown): Settings {
       enabled: booleanOr(avatar.enabled, false),
       modelFile: stringOrNull(avatar.modelFile),
       scale: numberOr(avatar.scale, 1, 0.1, 10),
-      roam: booleanOr(avatar.roam, false),
-      roamIntervalSec: numberOr(avatar.roamIntervalSec, 300, 5, 86_400),
+      opacity: numberOr(avatar.opacity, 1, 0, 1),
+      monitor: monitorOr(avatar.monitor),
     },
     memory: { enabled: booleanOr(memory.enabled, false) },
     skills: { allowTrustedSilent: booleanOr(skills.allowTrustedSilent, false) },
@@ -458,12 +520,18 @@ export async function loadSettings(): Promise<SettingsLoadResult> {
       : parseSettingsDocument(snapshot.contents);
 
   if (parsed.kind === "ok") {
+    // The one-shot upgrade of the pre-2026-10-27 model trio. `migrateModelDefaults` is pure and
+    // whole-trio-only, so this runs at most once per document: after the rewrite nothing matches,
+    // and a document with any customised slot is returned unchanged and not written. The write is
+    // non-fatal — a read-only file must not keep the settings window from opening.
+    const migrated = migrateModelDefaults(parsed.settings);
+    const failure = migrated.changed ? await tryPersist(migrated.settings, snapshot.path) : null;
     return {
       ...shared,
-      settings: parsed.settings,
+      settings: migrated.settings,
       origin: "existing",
       writable: true,
-      problem: null,
+      problem: failure === null ? null : `The model defaults could not be saved (${failure}).`,
     };
   }
 

@@ -77,7 +77,7 @@ def test_an_unknown_id_falls_back_to_the_modality_default(
         resolved = ModelResolver(lambda: settings).resolve("vision")
 
     assert resolved.id == MODEL_DEFAULTS["vision"]
-    assert resolved.id == "gemini-4-argon-contributor"
+    assert resolved.id == "mimo-v2.6-flash"
     assert any("falling back" in record.message for record in caplog.records)
 
 
