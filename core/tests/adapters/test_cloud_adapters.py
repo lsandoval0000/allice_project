@@ -328,3 +328,26 @@ async def test_gemini_listing_strips_the_prefix_and_skips_non_chat_models() -> N
         ("gemma-4-27b", "text"),
     ]
     assert all("g-secret" not in str(call.url) for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "chat"),
+    [
+        ("gemini-3.8-flash", True),
+        ("gemini-3.5-flash-lite", True),
+        ("gemini-flash-latest", True),
+        ("gemma-4-31b-it", True),
+        ("gemini-3.1-flash-image", False),
+        ("gemini-3.8-flash-tts", False),
+        ("gemini-3.5-transcribe", False),
+        ("gemini-3.1-pro-preview-customtools", False),
+        ("gemini-2.5-computer-use-preview-10-2025", False),
+        ("gemini-robotics-er-2-preview", False),
+        ("deep-research-preview-04-2026", False),
+        ("antigravity-preview-latest", False),
+        ("lyria-3.5", False),
+        ("nano-banana-pro-preview", False),
+    ],
+)
+def test_gemini_keeps_only_conversational_models(model_id: str, chat: bool) -> None:
+    assert gemini.is_chat_model(model_id) is chat

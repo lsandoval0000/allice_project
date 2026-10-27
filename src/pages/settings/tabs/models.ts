@@ -150,7 +150,12 @@ export const GROUP_THRESHOLD = 40;
  * picker stays scannable. Short lists, and ids without a prefix, are left as one flat group.
  */
 export function groupOptions(options: readonly PickerOption[]): OptionGroup[] {
-  if (options.length <= GROUP_THRESHOLD) {
+  // Gemini, OpenAI and local servers publish bare ids: grouping them would only add one
+  // meaningless "other" heading.
+  if (
+    options.length <= GROUP_THRESHOLD ||
+    !options.some((option) => option.value.indexOf("/") > 0)
+  ) {
     return [{ label: "", options }];
   }
   const groups = new Map<string, PickerOption[]>();

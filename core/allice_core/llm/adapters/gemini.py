@@ -37,6 +37,31 @@ def build(
     )
 
 
+# Google flags image, speech, music and agent models with ``generateContent`` too, so the method
+# alone does not mean "can hold a conversation". These name fragments mark the ones that cannot.
+NON_CHAT_MARKERS: Final = (
+    "-image",
+    "-tts",
+    "-transcribe",
+    "customtools",
+    "computer-use",
+    "robotics",
+    "deep-research",
+    "antigravity",
+    "lyria",
+    "nano-banana",
+    "imagen",
+    "veo",
+    "embedding",
+    "aqa",
+)
+
+
+def is_chat_model(model_id: str) -> bool:
+    """True when ``model_id`` (without ``models/``) is a conversational text model."""
+    return not any(marker in model_id for marker in NON_CHAT_MARKERS)
+
+
 async def list_models(
     *, key: str, base_url: str | None, client: httpx2.AsyncClient
 ) -> list[ModelInfo]:
@@ -52,6 +77,8 @@ async def list_models(
             if "generateContent" not in entry.get("supportedGenerationMethods", []):
                 continue
             model_id = entry["name"].removeprefix("models/")
+            if not is_chat_model(model_id):
+                continue
             models.append(
                 ModelInfo(
                     id=model_id,

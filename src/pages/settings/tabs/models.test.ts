@@ -169,4 +169,16 @@ describe("provider-aware pickers", () => {
     expect(groups.map((group) => group.label)).toEqual(["anthropic", "openai", "other"]);
     expect(groups.reduce((total, group) => total + group.options.length, 0)).toBe(long.length);
   });
+
+  it("leaves a long list of bare ids flat", () => {
+    const bare = pickerOptions(
+      Array.from({ length: GROUP_THRESHOLD + 5 }, (_, index) => ({
+        id: `gemini-model-${index}`,
+        modality: "text" as const,
+        endpointStyle: "google" as const,
+      })),
+      "",
+    );
+    expect(groupOptions(bare)).toEqual([{ label: "", options: bare }]);
+  });
 });
