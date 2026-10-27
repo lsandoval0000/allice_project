@@ -26,7 +26,7 @@ dependencies = [
     # override in ``[tool.uv]`` below.
     "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27; sys_platform != 'darwin'",
     "pydantic>=2.10",
-    "pydantic-ai-slim[openai,anthropic]==2.61.0",
+    "pydantic-ai-slim[openai,anthropic,google]==2.61.0",
     "sounddevice>=0.5.6",
     "uvicorn>=0.34",
 ]
@@ -106,7 +106,8 @@ asyncio_mode = "auto"
 # `-m "not gpu"` is the default CI-less path: the suite needs neither a CUDA device nor the
 # downloaded weights. `uv run pytest -q -m gpu` overrides it (the last `-m` wins) and runs the
 # real-model tests. --strict-markers keeps a typo from silently deselecting a whole module.
-addopts = "-ra -m \"not gpu\" --strict-markers"
+addopts = "-ra -m \"not gpu and not live\" --strict-markers"
 markers = [
+    "live: calls a real provider with its ALLICE_* key (costs tokens; deselected by default, `-m live`)",
     "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
 ]

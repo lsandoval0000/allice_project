@@ -23,7 +23,7 @@ import os
 import uuid
 from dataclasses import dataclass, replace
 from functools import cache
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from pydantic_ai.models import Model
 
@@ -34,8 +34,7 @@ if TYPE_CHECKING:
     # Never imported at startup: the Anthropic SDK alone is ~5 s of module loading on Windows
     # (it ships ~2500 generated resource modules), which would blow the supervisor's 5 s
     # connect budget. Only the `anthropic-messages` route needs it, so it is imported lazily.
-    from anthropic import AsyncAnthropic
-    from openai import AsyncOpenAI
+    pass
 
 __all__ = [
     "ANTHROPIC_BASE_URL",
@@ -100,8 +99,12 @@ class RoutedModel:
     model: Model
     endpoint_style: EndpointStyle
     base_url: str
-    client: AsyncOpenAI | AsyncAnthropic
+    #: The SDK client the model talks through: ``AsyncOpenAI``, ``AsyncAnthropic`` or Gemini's
+    #: ``google.genai.Client``. Loosely typed on purpose — only diagnostics and tests read it.
+    client: Any
     used_fallback: bool = False
+    #: Which provider serves the turn; opencode-go unless an adapter says otherwise (GR-007).
+    provider: str = "opencode"
 
 
 def _headers(session: str) -> dict[str, str]:

@@ -1018,9 +1018,7 @@ async def test_every_playback_path_reports_its_boundaries_to_the_listener() -> N
         on_playback=seen.append,
     )
 
-    await player.speak(
-        "turn-1", sentences("One short sentence."), VoiceChoice("af_heart", "en-us")
-    )
+    await player.speak("turn-1", sentences("One short sentence."), VoiceChoice("af_heart", "en-us"))
     assert seen == ["start", "end"]
 
     seen.clear()

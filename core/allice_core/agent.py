@@ -102,6 +102,13 @@ def _redact(text: str) -> str:
     return keys.redact(text)
 
 
+def _model_label(routed: RoutedModel) -> str:
+    """The reply footer's model: bare id for opencode-go (unchanged), else ``provider:id``."""
+    if routed.provider == "opencode":
+        return routed.info.id
+    return f"{routed.provider}:{routed.info.id}"
+
+
 def _describe_failure(exc: BaseException) -> str:
     detail = str(exc).strip() or type(exc).__name__
     return _redact(f"{type(exc).__name__}: {detail}")[:_MAX_DETAIL]
@@ -131,7 +138,7 @@ class ChatAgent:
             await self._fail(turn_id, f"could not prepare the chat model: {_describe_failure(exc)}")
             return
 
-        await self._bus.publish(REPLY_START, ReplyStart(turnId=turn_id, model=routed.info.id))
+        await self._bus.publish(REPLY_START, ReplyStart(turnId=turn_id, model=_model_label(routed)))
         await self._bus.publish(
             BACKEND_STATUS, BackendStatus(state="ready", detail=f"chat model {routed.info.id}")
         )

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from allice_core.config import Settings
 from allice_core.llm import keys, opencode
+from allice_core.llm.adapters import BUILDERS
 from allice_core.llm.opencode import RoutedModel
 from allice_core.llm.providers import PROVIDERS, ProviderId
 from allice_core.llm.resolver import ResolvedModel
@@ -37,5 +38,9 @@ def build_model(resolved: ResolvedModel, settings: Settings) -> RoutedModel:
             api_key=keys.get_key("opencode"),
         )
     # Key first: a missing key is the more useful message even before the adapter exists.
-    keys.get_key(resolved.provider)
-    raise ProviderNotAvailableError(resolved.provider)
+    key = keys.get_key(resolved.provider)
+    builder = BUILDERS.get(resolved.provider)
+    if builder is None:
+        raise ProviderNotAvailableError(resolved.provider)
+    section = getattr(settings.providers, resolved.provider)
+    return builder(resolved.info, key=key, base_url=section.base_url)

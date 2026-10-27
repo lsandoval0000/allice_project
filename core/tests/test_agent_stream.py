@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 
 import pytest
 from openai import AsyncOpenAI
@@ -266,3 +267,21 @@ def _drain(queue: asyncio.Queue[Event]) -> list[Event]:
     while not queue.empty():
         events.append(queue.get_nowait())
     return events
+
+
+async def test_the_reply_names_a_non_opencode_provider() -> None:
+    """opencode-go keeps the bare id in the footer; any other provider is ``provider:id``."""
+    bus = EventBus()
+    routed = replace(
+        _routed(_scripted(["Hi."]), "anthropic/claude-haiku-5-5"), provider="openrouter"
+    )
+    agent = ChatAgent(bus, model_provider=lambda _modality: routed)
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "hola")
+        start = queue.get_nowait()
+
+    assert start.name == REPLY_START
+    assert start.payload["model"] == "openrouter:anthropic/claude-haiku-5-5"
+
+    opencode = await _run(_scripted(["Hi."]), model_id="glm-5.3")
+    assert opencode[0].payload["model"] == "glm-5.3"

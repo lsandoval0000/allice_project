@@ -29,3 +29,24 @@ Smoke: real core with `ALLICE_OPENROUTER_API_KEY` → `/providers` shows `env`, 
 
 2026-10-27 (later): network back — `keyring>=25` added and locked (windows pulls pywin32-ctypes;
 onnxruntime split unchanged); mypy override for keyring removed. Gates unchanged.
+
+## 2026-10-27 — PRP 003 cloud providers
+
+- Adapters in `core/allice_core/llm/adapters/` (openrouter, openai, anthropic, gemini): each builds
+  its own SDK client with the key Allice hands it (no ambient `OPENAI_API_KEY`/`GOOGLE_API_KEY`
+  pickup — covered by a test), optional `http_client` for tests/timeouts.
+- `catalog_fetch.py`: `fetch_catalog` → sorted unique `ModelInfo`; 401/404/502 with safe details
+  (keys redacted, upstream body never echoed). Routes `GET /providers/{id}/models`,
+  `POST /providers/{id}/test` (always 200).
+- `RoutedModel.provider` added; reply footer `provider:id` for non-opencode. `RoutedModel.client`
+  typed `Any` (three SDKs; only tests/diagnostics read it).
+- Deps: `pydantic-ai-slim[...,google]` (google-genai). Runtime HTTP uses `httpx2` — `httpx` is
+  only a dev dependency; the SDKs (openai 3.x, anthropic 2.x) are built on httpx2.
+- Finding: anthropic 2.x sends the key as `Authorization: Bearer`; our model listing still sends
+  `x-api-key` (documented header). Verify both against the real API with `-m live`.
+- Tests: end-to-end streaming per provider over `httpx2.MockTransport`, listings (filters,
+  pagination, Gemini key never in URL), error mapping, routes. `live` marker (deselected) with
+  per-provider skips; default live models overridable via `ALLICE_LIVE_MODEL_<PROVIDER>`.
+
+Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 454 passed + 1 pre-existing ·
+`-m live` 8 skipped (no keys here).

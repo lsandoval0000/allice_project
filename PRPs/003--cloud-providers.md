@@ -2,7 +2,7 @@
 
 > **Version:** 1.0
 > **Created:** 2026-10-27
-> **Status:** Draft — requiere PRP 002 completado
+> **Status:** Completed (live round trips = HUMAN check with real keys)
 > **Sub-plan:** GR-007 (multi-proveedor). Serie: 002 → **003** → 004 → 005
 > **Layers touched:** [ ] Frontend (TS) · [ ] Rust shell · [x] Python core (`core/`)
 

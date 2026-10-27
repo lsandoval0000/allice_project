@@ -25,6 +25,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Annotated, Final, Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -49,6 +50,7 @@ from allice_core.ipc.events import (
 )
 from allice_core.ipc.sse import event_stream
 from allice_core.llm import keys
+from allice_core.llm.catalog_fetch import CatalogFetchError, fetch_catalog
 from allice_core.llm.providers import PROVIDERS, ProviderId, ProviderKind
 from allice_core.voice.capture import AudioDevice, DeviceList
 from allice_core.voice.latency import (
@@ -122,6 +124,21 @@ class ProviderStatusModel(BaseModel):
 
 class ProvidersResponse(BaseModel):
     providers: list[ProviderStatusModel]
+
+
+class ProviderModelModel(BaseModel):
+    id: str
+    modality: str
+
+
+class ProviderModelsResponse(BaseModel):
+    models: list[ProviderModelModel]
+    fetchedAt: str
+
+
+class ProviderTestResponse(BaseModel):
+    ok: bool
+    detail: str
 
 
 class ProviderKeyRequest(BaseModel):
@@ -612,6 +629,31 @@ def create_app(
         keys.delete_key(known)
         await _republish_status()
         return _provider_status(settings_provider(), known)
+
+    @app.get("/providers/{provider}/models", tags=["providers"])
+    async def provider_models(provider: str) -> ProviderModelsResponse:
+        """The provider's model list, for the Settings window to store as its catalog."""
+        known = _known_provider(provider)
+        try:
+            models = await fetch_catalog(known, settings_provider())
+        except CatalogFetchError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+        return ProviderModelsResponse(
+            models=[ProviderModelModel(id=m.id, modality=m.modality) for m in models],
+            fetchedAt=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+
+    @app.post("/providers/{provider}/test", tags=["providers"])
+    async def provider_test(provider: str) -> ProviderTestResponse:
+        """Cheapest real check (a model listing). A diagnostic: always 200, never a 5xx."""
+        known = _known_provider(provider)
+        try:
+            models = await fetch_catalog(known, settings_provider())
+        except CatalogFetchError as exc:
+            return ProviderTestResponse(ok=False, detail=exc.detail)
+        return ProviderTestResponse(
+            ok=True, detail=f"{PROVIDERS[known].label} answered with {len(models)} models."
+        )
 
     @app.get("/audio/devices", tags=["voice"])
     async def audio_devices() -> AudioDevicesResponse:

@@ -137,6 +137,8 @@ same stream later without a protocol change.
 | `GET /providers`             | Every provider with `{id, label, kind, enabled, needsKey, configured, keySource, baseUrl}`. Never returns a key, not even a prefix.                                                                                       |
 | `PUT /providers/{id}/key`    | `{key}` → stores it in the system keychain; responds with the provider status (no key). `422` blank/keyless provider, `404` unknown id, `503` no keychain.                                                                |
 | `DELETE /providers/{id}/key` | Forgets the stored key; an `ALLICE_*` environment variable still applies.                                                                                                                                                 |
+| `GET /providers/{id}/models` | `{models: [{id, modality}], fetchedAt}` for the Settings window to store as `providers.<id>.catalog`. `401` no/rejected key, `404` no listing, `502` provider or network error. Never echoes the upstream body.           |
+| `POST /providers/{id}/test`  | `{ok, detail}` from a model listing — a diagnostic, always `200`.                                                                                                                                                         |
 
 | Event            | Payload                               | Meaning                                                                   |
 | ---------------- | ------------------------------------- | ------------------------------------------------------------------------- |
@@ -388,9 +390,11 @@ Each slot (`chat`, `vision`, `utility`) picks a provider in `models.providers` (
 `opencode` — documents written before this change keep working unchanged) and a model id.
 Keys are read from `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`, `ALLICE_OPENROUTER_API_KEY`,
 `ALLICE_OPENAI_API_KEY`, `ALLICE_ANTHROPIC_API_KEY` or `ALLICE_GEMINI_API_KEY` first, then from
-the system keychain (service `Allice`). Ollama and LM Studio need no key. Only opencode-go can
-answer a turn today: the other adapters land in PRPs 003/004 and the Settings UI in 005; until
-then another provider fails the turn with a readable error. If the keychain is unusable keys
+the system keychain (service `Allice`). Ollama and LM Studio need no key. opencode-go,
+OpenRouter, OpenAI, Anthropic and Gemini answer turns (the reply footer shows `provider:model`
+for anything but opencode-go); Ollama and LM Studio land in PRP 004 and the Settings UI in 005 —
+until then pick a provider by editing `settings.json`. `uv run pytest -q -m live` runs real
+round trips for each provider whose key is set (it spends tokens). If the keychain is unusable keys
 come from the environment only and `PUT /providers/{id}/key` answers `503`.
 
 ### macOS port (in progress, PRP 001)

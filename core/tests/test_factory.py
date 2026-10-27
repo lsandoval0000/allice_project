@@ -99,3 +99,19 @@ def test_a_provider_without_an_adapter_fails_readably(monkeypatch: pytest.Monkey
 
     with pytest.raises(ProviderNotAvailableError, match="Ollama"):
         build_model(ModelResolver(lambda: settings).resolve_slot("chat"), settings)
+
+
+def test_a_cloud_provider_builds_through_its_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALLICE_OPENROUTER_API_KEY", "or-key")
+    settings = _settings(
+        {
+            "models": {"chat": "anthropic/claude-haiku-5-5", "providers": {"chat": "openrouter"}},
+            "providers": {"openrouter": {"baseUrl": "https://or.example.test/api/v1"}},
+        }
+    )
+
+    routed = build_model(ModelResolver(lambda: settings).resolve_slot("chat"), settings)
+
+    assert routed.provider == "openrouter"
+    assert routed.base_url == "https://or.example.test/api/v1"
+    assert routed.client.api_key == "or-key"
