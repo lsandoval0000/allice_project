@@ -2,7 +2,7 @@
 
 > **Version:** 1.0
 > **Created:** 2026-10-27
-> **Status:** Draft — requiere PRP 002 (y reutiliza catalog_fetch de 003)
+> **Status:** Completed (real round trips with a running Ollama / LM Studio = HUMAN check)
 > **Sub-plan:** GR-007. Serie: 002 → 003 → **004** → 005
 > **Layers touched:** [ ] Frontend (TS) · [ ] Rust shell · [x] Python core (`core/`)
 

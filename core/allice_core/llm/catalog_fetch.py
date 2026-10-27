@@ -15,6 +15,7 @@ import httpx2
 
 from allice_core.config import Settings
 from allice_core.llm import keys
+from allice_core.llm.adapters._local import LocalEndpointError
 from allice_core.llm.catalog import ModelInfo
 from allice_core.llm.providers import PROVIDERS, ProviderId
 
@@ -67,7 +68,8 @@ async def fetch_catalog(
     """The provider's models, sorted by id and de-duplicated.
 
     Raises:
-        CatalogFetchError: 401 no/rejected key · 404 no listing · 502 provider or network error.
+        CatalogFetchError: 400 bad local base URL · 401 no/rejected key · 404 no listing ·
+            502 provider or network error (for a local provider: "not running at …").
     """
     lister = _lister(provider)
     spec = PROVIDERS[provider]
@@ -86,9 +88,19 @@ async def fetch_catalog(
         if status in (401, 403):
             raise CatalogFetchError(401, f"{spec.label} rejected the key (HTTP {status}).") from exc
         raise CatalogFetchError(502, f"{spec.label} answered HTTP {status}.") from exc
+    except httpx2.ConnectError as exc:
+        if spec.kind == "local":
+            where = _base_url(provider, settings) or spec.default_base_url
+            raise CatalogFetchError(
+                502, f"{spec.label} is not running at {where} (start it, or fix the base URL)."
+            ) from exc
+        reason = keys.redact(str(exc).strip() or type(exc).__name__)
+        raise CatalogFetchError(502, f"could not reach {spec.label}: {reason}") from exc
     except httpx2.HTTPError as exc:
         reason = keys.redact(str(exc).strip() or type(exc).__name__)
         raise CatalogFetchError(502, f"could not reach {spec.label}: {reason}") from exc
+    except LocalEndpointError as exc:
+        raise CatalogFetchError(400, f"{spec.label}: {exc}.") from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise CatalogFetchError(502, f"{spec.label} sent a model list Allice cannot read.") from exc
 

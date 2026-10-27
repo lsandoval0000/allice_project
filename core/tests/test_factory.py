@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from allice_core.config import Settings
-from allice_core.llm import keys
+from allice_core.llm import adapters, keys
 from allice_core.llm.factory import ProviderNotAvailableError, build_model
 from allice_core.llm.opencode import DEFAULT_BASE_URL, KEY_ENV_VAR, NoKeyError
 from allice_core.llm.resolver import ModelResolver
@@ -95,6 +95,8 @@ def test_a_provider_without_a_key_fails_with_the_key_message(
 
 
 def test_a_provider_without_an_adapter_fails_readably(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every registered provider has an adapter today; the guard stays for the next one added.
+    monkeypatch.delitem(adapters.BUILDERS, "ollama")
     settings = _settings({"models": {"chat": "qwen3:4b", "providers": {"chat": "ollama"}}})
 
     with pytest.raises(ProviderNotAvailableError, match="Ollama"):

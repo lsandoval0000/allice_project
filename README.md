@@ -391,11 +391,21 @@ Each slot (`chat`, `vision`, `utility`) picks a provider in `models.providers` (
 Keys are read from `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`, `ALLICE_OPENROUTER_API_KEY`,
 `ALLICE_OPENAI_API_KEY`, `ALLICE_ANTHROPIC_API_KEY` or `ALLICE_GEMINI_API_KEY` first, then from
 the system keychain (service `Allice`). Ollama and LM Studio need no key. opencode-go,
-OpenRouter, OpenAI, Anthropic and Gemini answer turns (the reply footer shows `provider:model`
-for anything but opencode-go); Ollama and LM Studio land in PRP 004 and the Settings UI in 005 —
-until then pick a provider by editing `settings.json`. `uv run pytest -q -m live` runs real
+OpenRouter, OpenAI, Anthropic, Gemini, Ollama and LM Studio answer turns (the reply footer
+shows `provider:model` for anything but opencode-go); the Settings UI lands in PRP 005 — until
+then pick a provider by editing `settings.json`. `uv run pytest -q -m live` runs real
 round trips for each provider whose key is set (it spends tokens). If the keychain is unusable keys
 come from the environment only and `PUT /providers/{id}/key` answers `503`.
+
+### Local models (Ollama, LM Studio)
+
+Allice only talks to a local server, it never installs or starts one. Ollama: install it, run
+`ollama pull qwen3:4b` (any chat model), and keep `ollama serve` running — the default address
+is `http://127.0.0.1:11434` (`providers.ollama.baseUrl` for another machine; a pasted `…/v1` is
+fine). LM Studio: load a model and start its local server (default `http://127.0.0.1:1234/v1`).
+`GET /providers/<id>/models` lists the installed models and says plainly when the server is not
+running. Turns connect within 2 s but wait up to 300 s for an answer, because the first turn
+on a cold model loads it into memory.
 
 ### macOS port (in progress, PRP 001)
 

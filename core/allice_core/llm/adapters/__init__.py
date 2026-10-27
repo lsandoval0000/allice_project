@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Final
 
-from allice_core.llm.adapters import anthropic, gemini, openai, openrouter
+from allice_core.llm.adapters import anthropic, gemini, lmstudio, ollama, openai, openrouter
 
 if TYPE_CHECKING:
     from allice_core.llm.catalog_fetch import Lister
@@ -29,6 +29,8 @@ BUILDERS: Final[Mapping[ProviderId, Builder]] = {
     "openai": openai.build,
     "anthropic": anthropic.build,
     "gemini": gemini.build,
+    "ollama": ollama.build,
+    "lmstudio": lmstudio.build,
 }
 
 LISTERS: Final[Mapping[ProviderId, Lister]] = {
@@ -36,4 +38,6 @@ LISTERS: Final[Mapping[ProviderId, Lister]] = {
     "openai": openai.list_models,
     "anthropic": anthropic.list_models,
     "gemini": gemini.list_models,
+    "ollama": ollama.list_models,
+    "lmstudio": lmstudio.list_models,
 }

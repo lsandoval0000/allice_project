@@ -102,7 +102,10 @@ async def test_an_unreadable_payload_is_a_502() -> None:
     assert raised.value.status == 502
 
 
-async def test_a_provider_without_a_listing_is_a_404() -> None:
+async def test_a_provider_without_a_listing_is_a_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    from allice_core.llm import adapters
+
+    monkeypatch.delitem(adapters.LISTERS, "ollama")
     with pytest.raises(CatalogFetchError) as raised:
         await _fetch(_models(), provider="ollama")
 

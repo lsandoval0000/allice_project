@@ -13,7 +13,7 @@ from pydantic_ai import Agent
 from pydantic_ai.models import override_allow_model_requests
 
 from allice_core.config import Settings
-from allice_core.llm.catalog_fetch import fetch_catalog
+from allice_core.llm.catalog_fetch import CatalogFetchError, fetch_catalog
 from allice_core.llm.factory import build_model
 from allice_core.llm.providers import PROVIDERS, ProviderId
 from allice_core.llm.resolver import ModelResolver
@@ -48,6 +48,36 @@ async def test_the_provider_lists_models(provider: ProviderId) -> None:
 async def test_the_provider_answers_a_turn(provider: ProviderId) -> None:
     _needs_key(provider)
     model_id = os.environ.get(f"ALLICE_LIVE_MODEL_{provider.upper()}", LIVE_MODELS[provider])
+    settings = Settings.model_validate(
+        {"models": {"chat": model_id, "providers": {"chat": provider}}}
+    )
+    routed = build_model(ModelResolver(lambda: settings).resolve_slot("chat"), settings)
+
+    agent: Agent[None, str] = Agent(routed.model, instructions="Answer with one word.")
+    with override_allow_model_requests(True):
+        result = await agent.run("Say: ready", model_settings={"max_tokens": 16})
+
+    assert result.output.strip()
+
+
+#: Local servers: the first installed model is used unless ALLICE_LIVE_MODEL_<PROVIDER> is set.
+LOCAL_PROVIDERS: list[ProviderId] = ["ollama", "lmstudio"]
+
+
+async def _installed(provider: ProviderId) -> list[str]:
+    try:
+        models = await fetch_catalog(provider, Settings())
+    except CatalogFetchError as exc:
+        pytest.skip(exc.detail)
+    if not models:
+        pytest.skip(f"{provider} has no models installed")
+    return [model.id for model in models]
+
+
+@pytest.mark.parametrize("provider", LOCAL_PROVIDERS)
+async def test_the_local_server_answers_a_turn(provider: ProviderId) -> None:
+    installed = await _installed(provider)
+    model_id = os.environ.get(f"ALLICE_LIVE_MODEL_{provider.upper()}", installed[0])
     settings = Settings.model_validate(
         {"models": {"chat": model_id, "providers": {"chat": provider}}}
     )

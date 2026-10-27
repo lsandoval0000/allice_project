@@ -50,3 +50,17 @@ onnxruntime split unchanged); mypy override for keyring removed. Gates unchanged
 
 Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 454 passed + 1 pre-existing ·
 `-m live` 8 skipped (no keys here).
+
+## 2026-10-27 — PRP 004 local providers
+
+- `adapters/ollama.py` (OllamaModel over its `/v1` route; listing via `/api/tags` + `/api/show`
+  capabilities, max 4 concurrent, embeddings dropped, a failed show ⇒ text model) and
+  `adapters/lmstudio.py` (`/api/v0/models` types llm/vlm/embeddings, fallback `/v1/models`).
+- `_local.py`: `TURN_TIMEOUT` (connect 2 s, read 300 s for cold models), `checked_root` (http/https
+  only, tolerates a pasted `/v1`).
+- `catalog_fetch`: local `ConnectError` ⇒ "X is not running at <url> …"; bad base URL ⇒ 400.
+- Every provider now has an adapter; the "no adapter" guard tests remove one via monkeypatch.
+- Live: local tests skip with the real "not running" message (no Ollama/LM Studio on this Mac).
+
+Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 466 passed + 1 pre-existing ·
+`-m live` 10 skipped.
