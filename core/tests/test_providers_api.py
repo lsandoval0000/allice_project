@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 
 import pytest
@@ -145,3 +146,36 @@ def test_a_local_chat_provider_is_ready_without_any_key(keychain: MemoryKeychain
     settings = Settings.model_validate({"models": {"providers": {"chat": "lmstudio"}}})
 
     assert _status_snapshot(settings)[0] == "ready"
+
+
+async def test_switching_the_chat_provider_republishes_the_status_without_a_restart(
+    keychain: MemoryKeychain,
+) -> None:
+    """The Settings window writes the document directly; the watcher must notice."""
+    keychain.set_password(keys.KEYRING_SERVICE, "gemini", "gm-secret-value")
+    current = [Settings()]
+    bus = EventBus()
+    app = create_app(
+        settings_provider=lambda: current[0],
+        bus=bus,
+        enable_voice=False,
+        status_poll_seconds=0.01,
+    )
+
+    with bus.subscribe() as queue:
+        async with app.router.lifespan_context(app):
+            first = await asyncio.wait_for(queue.get(), timeout=1)
+            assert first.payload["state"] == "error"
+            assert "ALLICE_OPEN_CODE_SUBSCRIPTION_KEY" in str(first.payload["detail"])
+
+            current[0] = Settings.model_validate(
+                {"models": {"chat": "gemini-3.8-flash", "providers": {"chat": "gemini"}}}
+            )
+            second = await asyncio.wait_for(queue.get(), timeout=1)
+            assert second.name == BACKEND_STATUS
+            assert second.payload["state"] == "ready"
+            assert "gm-secret-value" not in str(second.payload)
+
+            # Unchanged settings publish nothing more.
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(queue.get(), timeout=0.1)

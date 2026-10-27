@@ -430,6 +430,10 @@ def _latency_response(stats: LatencyStats) -> VoiceLatencyResponse:
     )
 
 
+# How often the core re-derives ``backend.status`` (settings and keychain change outside it).
+STATUS_POLL_SECONDS: Final = 2.0
+
+
 def _status_snapshot(settings: Settings) -> tuple[BackendState, str]:
     """The ``backend.status`` a fresh subscriber receives immediately.
 
@@ -474,6 +478,7 @@ def create_app(
     bus: EventBus | None = None,
     voice: VoiceRuntime | None = None,
     enable_voice: bool = True,
+    status_poll_seconds: float | None = STATUS_POLL_SECONDS,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
 
@@ -484,6 +489,11 @@ def create_app(
     unit tests of the HTTP/chat surface do not want a supervisor task). The default runtime
     loads nothing at construction, and only starts loading if ``voice.enabled`` is set in the
     settings document.
+
+    ``status_poll_seconds`` paces the ``backend.status`` watcher: the settings document and the
+    keychain change outside the core (the Settings window writes the file directly), so the
+    status is re-derived on that interval and published only when it changes. ``None`` disables
+    the watcher (tests that assert exact event sequences).
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -497,6 +507,23 @@ def create_app(
     else:
         voice_runtime = None
     turns: set[asyncio.Task[None]] = set()
+    last_status: list[tuple[BackendState, str]] = []
+
+    async def _publish_status_if_changed() -> None:
+        snapshot = _status_snapshot(settings_provider())
+        if last_status and last_status[-1] == snapshot:
+            return
+        last_status[:] = [snapshot]
+        state, detail = snapshot
+        await event_bus.publish(BACKEND_STATUS, BackendStatus(state=state, detail=detail))
+
+    async def _watch_status(interval: float) -> None:
+        while True:
+            try:
+                await _publish_status_if_changed()
+            except Exception as error:  # a bad read must not kill the watcher
+                logger.warning("backend status refresh failed: %s", keys.redact(str(error)))
+            await asyncio.sleep(interval)
 
     def _turn_finished(task: asyncio.Task[None]) -> None:
         turns.discard(task)
@@ -511,9 +538,17 @@ def create_app(
         )
         if voice_runtime is not None:
             await voice_runtime.start()
+        watcher = (
+            asyncio.create_task(_watch_status(status_poll_seconds), name="backend-status-watch")
+            if status_poll_seconds is not None
+            else None
+        )
         try:
             yield
         finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             if voice_runtime is not None:
                 await voice_runtime.stop()
             pending = tuple(turns)
@@ -594,6 +629,7 @@ def create_app(
 
     async def _republish_status() -> None:
         state, detail = _status_snapshot(settings_provider())
+        last_status[:] = [(state, detail)]
         await event_bus.publish(BACKEND_STATUS, BackendStatus(state=state, detail=detail))
 
     def _known_provider(provider: str) -> ProviderId:
