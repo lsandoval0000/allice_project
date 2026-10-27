@@ -21,6 +21,10 @@ Three layers, deliberately separate:
   automatic language detection so Spanish and English work without a setting. ctranslate2
   sessions are not re-entrant, so calls are serialised with a lock — a partial and a final can
   legitimately overlap.
+
+On macOS there is no CUDA (and ctranslate2 has no Metal backend): the ladder is a single
+``cpu/int8`` rung sized to the performance cores, and that is the *intended* path there, so it is
+not reported as degraded (PRP 006).
 * :class:`PartialGate` is the **partial-transcript rule**, and it is pure: probabilities in,
   "worth a provisional transcription" out, driven by the VAD's own silence run and the audio
   clock. faster-whisper has no streaming API, so a partial is a re-transcription of everything
@@ -35,6 +39,7 @@ import contextlib
 import importlib.util
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -68,7 +73,9 @@ __all__ = [
     "SttSpeechPipeline",
     "Transcription",
     "WhisperStt",
+    "cpu_threads",
     "default_model_factory",
+    "load_attempts",
     "load_whisper",
     "register_cuda_libraries",
 ]
@@ -184,7 +191,9 @@ def register_cuda_libraries() -> tuple[Path, ...]:
         if _cuda_registered:
             return _cuda_dirs
         _cuda_registered = True
-        if sys.platform != "win32":
+        # A plain ``str``: compared against the literal, mypy would prune the rest off Windows.
+        platform: str = sys.platform
+        if platform != "win32":
             return ()
         try:
             spec = importlib.util.find_spec("nvidia")
@@ -200,7 +209,9 @@ def register_cuda_libraries() -> tuple[Path, ...]:
                     continue
                 with contextlib.suppress(OSError):
                     # The handle keeps the directory registered for the process lifetime.
-                    _dll_handles.append(os.add_dll_directory(str(directory)))
+                    # Looked up, not called by name: the attribute exists on Windows only.
+                    add_dll_directory = getattr(os, "add_dll_directory")  # noqa: B009
+                    _dll_handles.append(add_dll_directory(str(directory)))
                 os.environ["PATH"] = f"{directory}{os.pathsep}{os.environ.get('PATH', '')}"
                 added.append(directory)
         _cuda_dirs = tuple(added)
@@ -231,6 +242,32 @@ _cuda_dirs: tuple[Path, ...] = ()
 _dll_handles: list[Any] = []
 
 
+def _platform() -> str:
+    """``sys.platform`` behind a seam: the ladder tests pin it to exercise each platform's plan."""
+    return sys.platform
+
+
+def cpu_threads(platform: str | None = None) -> int:
+    """Encoder threads for a CPU run: the performance cores on Apple Silicon, else half the CPUs.
+
+    Efficiency cores slow a CTranslate2 encode down (the threads wait on the slowest core), and
+    hyper-threads add little to an int8 GEMM, so neither is counted.
+    """
+    current = _platform() if platform is None else platform
+    if current == "darwin":
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            output = subprocess.run(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=True,
+            ).stdout
+            if (cores := int(output.strip())) > 0:
+                return cores
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
 def default_model_factory(model_path: str, *, device: str, compute_type: str) -> TranscriberModel:
     """Build a ``faster_whisper.WhisperModel`` from a local directory (imported lazily).
 
@@ -239,7 +276,31 @@ def default_model_factory(model_path: str, *, device: str, compute_type: str) ->
     """
     from faster_whisper import WhisperModel
 
+    if device == CPU_DEVICE:
+        return WhisperModel(
+            model_path, device=device, compute_type=compute_type, cpu_threads=cpu_threads()
+        )
     return WhisperModel(model_path, device=device, compute_type=compute_type)
+
+
+def load_attempts(
+    compute_types: Sequence[str],
+    *,
+    allow_cpu_fallback: bool,
+    platform: str | None = None,
+) -> list[tuple[str, str]]:
+    """The ``(device, compute_type)`` rungs to try, best first, for this platform.
+
+    macOS gets the CPU rung alone: no CUDA build of ctranslate2 exists there, so the GPU rungs
+    could only fail (slowly, each one) before reaching it.
+    """
+    current = _platform() if platform is None else platform
+    if current == "darwin":
+        return [(CPU_DEVICE, CPU_COMPUTE_TYPE)]
+    attempts = [(GPU_DEVICE, compute) for compute in compute_types]
+    if allow_cpu_fallback:
+        attempts.append((CPU_DEVICE, CPU_COMPUTE_TYPE))
+    return attempts
 
 
 class WhisperStt:
@@ -347,9 +408,7 @@ def load_whisper(
     _require_weights(directory)
     register_cuda_libraries()
 
-    attempts: list[tuple[str, str]] = [(GPU_DEVICE, compute) for compute in compute_types]
-    if allow_cpu_fallback:
-        attempts.append((CPU_DEVICE, CPU_COMPUTE_TYPE))
+    attempts = load_attempts(compute_types, allow_cpu_fallback=allow_cpu_fallback)
     failures: list[str] = []
     preferred_device, preferred_compute = attempts[0]
 
@@ -360,7 +419,8 @@ def load_whisper(
                 model=model_size,
                 device=device,
                 compute_type=compute_type,
-                degraded=device != GPU_DEVICE,
+                # The CPU is degraded only where a GPU rung was the plan.
+                degraded=device != preferred_device,
                 fallback=(device, compute_type) != (preferred_device, preferred_compute),
             )
             stt = WhisperStt(model, backend=backend)
@@ -391,12 +451,13 @@ def load_whisper(
             )
         return stt
 
-    raise SttModelError(
-        "whisper could not start on any device ("
-        + "; ".join(failures)
-        + "). Check the NVIDIA driver and the cuBLAS/cuDNN wheels, or set "
+    hint = (
+        f"Re-fetch the weights with `{PREFETCH_COMMAND} --force`."
+        if preferred_device == CPU_DEVICE
+        else "Check the NVIDIA driver and the cuBLAS/cuDNN wheels, or set "
         "voice.stt to a CPU-friendly install."
     )
+    raise SttModelError(f"whisper could not start on any device ({'; '.join(failures)}). {hint}")
 
 
 class PartialGate:

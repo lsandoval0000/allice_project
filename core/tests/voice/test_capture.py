@@ -16,6 +16,7 @@ import pytest
 
 from allice_core.voice.audio import FRAME_SAMPLES, SAMPLE_RATE, FrameBuffer, read_wav
 from allice_core.voice.capture import (
+    DIGITAL_SILENCE_SECONDS,
     AudioUnavailable,
     DeviceNotFound,
     DeviceRecord,
@@ -26,6 +27,7 @@ from allice_core.voice.capture import (
     resolve_input_index,
     split_frames,
 )
+from allice_core.voice.runtime import microphone_silence_hint
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -179,3 +181,61 @@ def test_split_frames_restores_frame_boundaries() -> None:
 
     assert len(frames) == 3
     assert frames[2][0] == 2 * FRAME_SAMPLES
+
+
+class _ScriptedSource:
+    """Plays ``frames`` once, then ends the stream."""
+
+    sample_rate = SAMPLE_RATE
+
+    def __init__(self, frames: list[np.ndarray]) -> None:
+        self._frames = list(frames)
+
+    def read(self, frames: int) -> np.ndarray | None:
+        return self._frames.pop(0) if self._frames else None
+
+    def close(self) -> None:
+        return None
+
+
+def _capture_all(frames: list[np.ndarray]) -> MicCapture:
+    capture = MicCapture(
+        source=_ScriptedSource(frames),
+        buffer=FrameBuffer(capacity_frames=len(frames) + 1),
+        realtime=False,
+    )
+    capture.start()
+    deadline = time.monotonic() + 5.0
+    while capture.running and time.monotonic() < deadline:
+        time.sleep(0.005)
+    return capture
+
+
+def _frames_for(seconds: float) -> int:
+    return int(seconds * SAMPLE_RATE / FRAME_SAMPLES) + 1
+
+
+def test_two_seconds_of_exact_zeros_count_as_a_blocked_microphone() -> None:
+    zeros = [np.zeros(FRAME_SAMPLES, dtype=np.float32)] * _frames_for(DIGITAL_SILENCE_SECONDS)
+    assert _capture_all(zeros).digital_silence is True
+
+
+def test_a_real_noise_floor_is_never_digital_silence() -> None:
+    rng = np.random.default_rng(7)
+    quiet = [
+        (rng.standard_normal(FRAME_SAMPLES) * 1e-4).astype(np.float32)
+        for _ in range(_frames_for(DIGITAL_SILENCE_SECONDS) * 2)
+    ]
+    assert _capture_all(quiet).digital_silence is False
+
+
+def test_one_audible_frame_resets_the_silence_run() -> None:
+    zero = np.zeros(FRAME_SAMPLES, dtype=np.float32)
+    run = _frames_for(DIGITAL_SILENCE_SECONDS) - 3
+    blip = np.full(FRAME_SAMPLES, 0.01, dtype=np.float32)
+    assert _capture_all([zero] * run + [blip] + [zero] * run).digital_silence is False
+
+
+def test_the_silence_hint_names_the_macos_privacy_pane_only_on_macos() -> None:
+    assert "Privacy & Security → Microphone" in microphone_silence_hint("darwin")
+    assert "macOS" not in microphone_silence_hint("win32")

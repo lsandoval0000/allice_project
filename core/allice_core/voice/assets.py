@@ -31,6 +31,7 @@ cache.
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -49,6 +50,7 @@ __all__ = [
     "VAD_MODEL_FILE",
     "VoiceAssets",
     "asset_roots",
+    "default_stt_model_size",
     "discover_assets",
     "kokoro_model_dir",
     "models_root",
@@ -69,8 +71,20 @@ VAD_MODEL_FILE: Final = "silero_vad.onnx"
 #: ``faster-whisper`` model family directory under the models cache.
 STT_DIRNAME: Final = "faster-whisper"
 
-#: The size the sub-plan budgets for. The same literal as ``DEFAULT_MODEL_SIZE`` in ``stt.py``.
-DEFAULT_STT_MODEL_SIZE: Final = "medium"
+
+def default_stt_model_size(platform: str | None = None) -> str:
+    """The whisper size this platform runs by default.
+
+    ``medium`` is what the sub-plan budgets for on a CUDA GPU. macOS has no GPU path for
+    ctranslate2, and on the CPU (measured on an M4, 4 P-cores, int8) ``medium`` takes ~5.4 s per
+    short phrase while ``small`` takes ~1.6 s with the same es/en fixture text (PRP 006).
+    """
+    current: str = sys.platform if platform is None else platform
+    return "small" if current == "darwin" else "medium"
+
+
+#: The size this platform loads and prefetches. ``DEFAULT_MODEL_SIZE`` in ``stt.py`` re-exports it.
+DEFAULT_STT_MODEL_SIZE: Final = default_stt_model_size()
 
 #: The file whose presence means "the prefetch step has run".
 STT_WEIGHTS_FILE: Final = "model.bin"

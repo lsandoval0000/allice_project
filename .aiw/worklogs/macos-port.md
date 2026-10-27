@@ -36,3 +36,15 @@ HUMAN / pending:
   `main.watch_parent_pipe` triggers uvicorn's graceful shutdown on EOF. Works through `uv run`.
 - Verified: process-level test (close the pipe ⇒ exit 0, lifespan ran) and a manual `kill -9` of
   the parent ⇒ uv + python gone in ~1 s.
+
+## 2026-10-27 — PRP 006 voice on macOS
+
+- Whisper: `load_attempts` gives darwin a single `cpu/int8` rung (not degraded), `cpu_threads`
+  = `hw.perflevel0.physicalcpu`. Default size per platform (`default_stt_model_size`):
+  `small` on darwin after measuring medium 5.4 s / small 1.6 s / base 0.5 s per phrase (M4).
+- Kokoro: CPU vs CoreML measured (0.80 vs 0.84 s); stays CPU.
+- Digital-silence detector (2 s of exact zeros) ⇒ TCC hint in `/voice/status` detail.
+- `src-tauri/Info.plist` with `NSMicrophoneUsageDescription`.
+- mypy is now clean on macOS (the pre-existing `stt.py` unreachable branch is fixed).
+- Gates (macOS): ruff clean · mypy clean · pytest 498 passed · `-m gpu` 2 passed, 3 skipped (no CUDA).
+- HUMAN: TCC prompt in a bundled `.app`; a spoken turn end-to-end in `tauri dev`.

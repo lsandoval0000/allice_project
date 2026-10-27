@@ -417,16 +417,35 @@ fine). LM Studio: load a model and start its local server (default `http://127.0
 running. Turns connect within 2 s but wait up to 300 s for an answer, because the first turn
 on a cold model loads it into memory.
 
-### macOS port (in progress, PRP 001)
+### macOS port (in progress, PRPs 001 and 006)
 
 The shell compiles, `uv sync` installs the core, and the core answers `/health` on macOS 26
-(Apple Silicon). Settings live in `~/Library/Application Support/Allice/` on both sides, and
-the sidecar runs in its own process group so Quit stops `uv` and `python` together. Not yet
-ported: the caret hand-back and the overlay frame strip are no-ops off Windows, voice runs on
-the CPU (no CUDA), macOS permissions (microphone, Accessibility) are not requested, and there
-is no `.app` bundle. On a Mac, `uv run mypy .` reports one Windows-only branch in
-`voice/stt.py` as unreachable, and `test_the_prefetch_check_reports_presence_without_the_network`
-needs the Kokoro weights prefetched.
+(Apple Silicon). Settings live in `~/Library/Application Support/Allice/` on both sides. The
+sidecar runs in its own process group so Quit stops `uv` and `python` together, and it exits on
+its own when the shell dies (Ctrl+C on `tauri dev`), through a parent-liveness stdin pipe.
+
+**Voice on macOS.** There is no CUDA, and ctranslate2 has no Metal backend, so Whisper loads
+straight on the CPU (`int8`, one thread per performance core). That is the intended path there and
+is not reported as degraded. The default size is **`small`** on macOS (`medium` elsewhere).
+Measured on an M4 with the es/en fixtures:
+
+|                                | load  | ~3–4 s phrase             |
+| ------------------------------ | ----- | ------------------------- |
+| whisper `small` int8 (default) | 1.3 s | ~1.6 s                    |
+| whisper `medium` int8          | 17 s  | ~5.4 s                    |
+| whisper `base` int8            | —     | ~0.5 s                    |
+| Kokoro (CPU)                   | 0.8 s | 0.8 s for 3.9 s of speech |
+
+Kokoro stays on the CPU: the CoreML execution provider takes only 884 of 2,138 nodes and is not
+faster. Run `uv run python -m allice_core.voice.prefetch` once; on a Mac it fetches `small`.
+
+**Microphone permission.** `src-tauri/Info.plist` carries `NSMicrophoneUsageDescription`, which
+the bundler merges into `Allice.app`. Under `tauri dev`, macOS asks on behalf of the terminal.
+A blocked microphone delivers exact zeros, not an error, so after 2 s of digital silence
+`/voice/status` `detail` points to System Settings → Privacy & Security → Microphone.
+
+Not yet ported: the caret hand-back and the overlay frame strip are no-ops off Windows,
+Accessibility is not requested, and there is no signed `.app`.
 
 ## Regenerating icons
 

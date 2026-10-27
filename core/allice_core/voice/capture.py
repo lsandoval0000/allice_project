@@ -56,6 +56,11 @@ __all__ = [
 #: How long :meth:`MicCapture.stop` waits for the audio thread before giving up on it.
 STOP_TIMEOUT_SECONDS: Final = 2.0
 
+#: How long a running capture may deliver nothing but exact zeros before it counts as blocked.
+#: A real microphone always carries some noise floor; *digital* silence is what macOS hands an
+#: app that was denied microphone access (TCC), and what a muted/disabled device gives elsewhere.
+DIGITAL_SILENCE_SECONDS: Final = 2.0
+
 #: Idle sleep for the capture thread while it has nothing to do.
 IDLE_SLEEP_SECONDS: Final = 0.005
 
@@ -450,6 +455,7 @@ class MicCapture:
         self._stop = threading.Event()
         self._error: str | None = None
         self._frames_captured = 0
+        self._zero_frames = 0
 
     @property
     def device(self) -> str | None:
@@ -468,6 +474,11 @@ class MicCapture:
         return self._error
 
     @property
+    def digital_silence(self) -> bool:
+        """True after :data:`DIGITAL_SILENCE_SECONDS` of exact zeros: access blocked or muted."""
+        return self._zero_frames * self._buffer.frame_seconds >= DIGITAL_SILENCE_SECONDS
+
+    @property
     def frames_captured(self) -> int:
         """Frames pushed into the buffer by this capture session."""
         return self._frames_captured
@@ -478,6 +489,7 @@ class MicCapture:
             return
         self._stop.clear()
         self._error = None
+        self._zero_frames = 0
         self._thread = threading.Thread(target=self._run, name="allice-audio-capture", daemon=True)
         self._thread.start()
 
@@ -499,6 +511,7 @@ class MicCapture:
                     return
                 self._buffer.push(frame)
                 self._frames_captured += 1
+                self._zero_frames = 0 if np.any(frame) else self._zero_frames + 1
                 if self._realtime:
                     target = started + self._frames_captured * self._buffer.frame_seconds
                     delay = target - self._clock()

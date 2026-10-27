@@ -29,7 +29,13 @@ import pytest
 from allice_core.config import load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import TRANSCRIPT_FINAL, TRANSCRIPT_PARTIAL, Event
-from allice_core.voice.assets import STT_DIRNAME, VoiceAssets, discover_assets
+from allice_core.voice import stt as stt_module
+from allice_core.voice.assets import (
+    DEFAULT_STT_MODEL_SIZE,
+    STT_DIRNAME,
+    VoiceAssets,
+    discover_assets,
+)
 from allice_core.voice.audio import (
     FRAME_SAMPLES,
     SAMPLE_RATE,
@@ -203,6 +209,12 @@ class PartialPipeline:
 
     async def stop_speaking(self) -> None:
         return None
+
+
+@pytest.fixture(autouse=True)
+def _cuda_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ladder tests describe the CUDA plan; darwin's single CPU rung has its own tests."""
+    monkeypatch.setattr(stt_module, "_platform", lambda: "win32")
 
 
 def _frame(value: float = 0.0) -> Float32Array:
@@ -492,7 +504,7 @@ def test_the_ladder_loads_int8_on_cuda_first(tmp_path: Path) -> None:
     assert stt.backend.compute_type == "int8"
     assert stt.backend.degraded is False
     assert stt.backend.fallback is False
-    assert stt.backend.detail == "whisper medium int8 on cuda"
+    assert stt.backend.detail == f"whisper {DEFAULT_STT_MODEL_SIZE} int8 on cuda"
 
 
 def test_the_ladder_moves_down_to_float16_and_says_so(
@@ -566,7 +578,7 @@ def test_the_assets_report_recognition_separately_from_the_vad(tmp_path: Path) -
     assert without.stt is None
     assert without.stt_present is False
 
-    created = tmp_path / "models" / STT_DIRNAME / "medium"
+    created = tmp_path / "models" / STT_DIRNAME / DEFAULT_STT_MODEL_SIZE
     created.mkdir(parents=True)
     (created / "model.bin").write_bytes(b"stub")
     with_stt = discover_assets(roots=(tmp_path / "assets",), stt_root=tmp_path / "models")
@@ -631,7 +643,7 @@ def test_the_models_signature_is_stable_while_nothing_changes(tmp_path: Path) ->
     vad = tmp_path / "assets" / "vad" / "silero_vad.onnx"
     vad.parent.mkdir(parents=True)
     vad.write_bytes(b"stub")
-    stt = _weights(tmp_path / "models" / STT_DIRNAME / "medium")
+    stt = _weights(tmp_path / "models" / STT_DIRNAME / DEFAULT_STT_MODEL_SIZE)
 
     first = discover_assets(roots=(tmp_path / "assets",), stt_root=tmp_path / "models")
     second = discover_assets(roots=(tmp_path / "assets",), stt_root=tmp_path / "models")
@@ -862,7 +874,7 @@ async def test_a_missing_model_is_reported_and_the_loop_keeps_running(tmp_path: 
     assert status.mode == "error", "a missing model is reported, never silent"
     assert status.detail is not None and PREFETCH_COMMAND in status.detail
     assert status.stt_ready is False
-    assert status.stt_model == "medium"
+    assert status.stt_model == DEFAULT_STT_MODEL_SIZE
     assert status.stt_device is None
     assert status.vad_ready is True
     assert status.capture_running is True, "the microphone and the VAD keep working"
@@ -901,7 +913,7 @@ async def test_a_loaded_model_shows_up_in_the_status_and_the_ready_detail(tmp_pa
     assert status.mode == "ready"
     assert status.stt_ready is True
     assert (status.stt_model, status.stt_device, status.stt_compute_type) == (
-        "medium",
+        DEFAULT_STT_MODEL_SIZE,
         "cuda",
         "int8",
     )
@@ -909,4 +921,55 @@ async def test_a_loaded_model_shows_up_in_the_status_and_the_ready_detail(tmp_pa
     # The compute type that won is announced, not just stored: it is the first thing to look at
     # when the GPU path degrades on a driver update.
     details = [str(event.payload["detail"]) for event in events if event.name == "backend.status"]
-    assert any("whisper medium int8 on cuda" in detail for detail in details)
+    assert any(f"whisper {DEFAULT_STT_MODEL_SIZE} int8 on cuda" in detail for detail in details)
+
+
+def test_macos_loads_whisper_straight_on_the_cpu_and_calls_it_intended(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(stt_module, "_platform", lambda: "darwin")
+    calls: list[tuple[str, str]] = []
+
+    class Model:
+        def transcribe(self, *_args: object, **_kwargs: object) -> tuple[list[object], object]:
+            return [], type("Info", (), {"language": "en", "language_probability": 1.0})()
+
+    def factory(_path: str, *, device: str, compute_type: str) -> Model:
+        calls.append((device, compute_type))
+        return Model()
+
+    stt = load_whisper(_weights(tmp_path / "w"), factory=factory)
+
+    assert calls == [("cpu", "int8")]
+    assert stt.backend.degraded is False
+    assert stt.backend.fallback is False
+    assert "degraded" not in stt.backend.detail
+
+
+def test_the_rung_plan_per_platform() -> None:
+    assert stt_module.load_attempts(("int8",), allow_cpu_fallback=True, platform="darwin") == [
+        ("cpu", "int8")
+    ]
+    assert stt_module.load_attempts(
+        ("int8", "float16"), allow_cpu_fallback=True, platform="win32"
+    ) == [
+        ("cuda", "int8"),
+        ("cuda", "float16"),
+        ("cpu", "int8"),
+    ]
+    assert stt_module.load_attempts(("int8",), allow_cpu_fallback=False, platform="linux") == [
+        ("cuda", "int8")
+    ]
+
+
+def test_cpu_threads_is_at_least_one_everywhere() -> None:
+    assert stt_module.cpu_threads("linux") >= 1
+    assert stt_module.cpu_threads("darwin") >= 1
+
+
+def test_macos_defaults_to_the_small_model_everyone_else_to_medium() -> None:
+    from allice_core.voice.assets import default_stt_model_size
+
+    assert default_stt_model_size("darwin") == "small"
+    assert default_stt_model_size("win32") == "medium"
+    assert default_stt_model_size("linux") == "medium"

@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -290,6 +291,21 @@ class _AudioProcessor(threading.Thread):
         self._stop.set()
         if self.is_alive():
             self.join(timeout)
+
+
+def microphone_silence_hint(platform: str | None = None) -> str:
+    """What to do when the microphone delivers exact zeros (see ``DIGITAL_SILENCE_SECONDS``)."""
+    current: str = sys.platform if platform is None else platform
+    if current == "darwin":
+        return (
+            "voice: the microphone delivers only silence — macOS is probably blocking it. Allow "
+            "Allice (or, under `tauri dev`, your terminal) in System Settings → Privacy & "
+            "Security → Microphone, then restart Allice."
+        )
+    return (
+        "voice: the microphone delivers only silence — check that it is not muted or disabled, "
+        "and that apps may use it in the system privacy settings."
+    )
 
 
 class VoiceRuntime:
@@ -684,6 +700,13 @@ class VoiceRuntime:
 
     # ------------------------------------------------------------------ app-facing API
 
+    def _silence_hint(self) -> str | None:
+        """The blocked-microphone explanation while the capture hears only digital silence."""
+        capture = self._capture
+        if capture is None or not capture.running or not capture.digital_silence:
+            return None
+        return microphone_silence_hint()
+
     def status(self) -> VoiceStatus:
         """Snapshot for ``GET /voice/status`` (settings re-read, never cached)."""
         settings = self._settings_provider().voice
@@ -700,7 +723,7 @@ class VoiceRuntime:
             enabled=settings.enabled,
             mode=self._mode,
             state=driver.state if driver is not None else "idle",
-            detail=self._detail or self._capture_error,
+            detail=self._detail or self._capture_error or self._silence_hint(),
             push_to_talk=settings.push_to_talk,
             hotkey=settings.hotkey,
             trigger_mode="push-to-talk" if settings.push_to_talk else "open-mic",

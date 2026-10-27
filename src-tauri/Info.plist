@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into Allice.app's Info.plist by the Tauri bundler (macOS only). Without this key macOS
+     cannot ask for microphone access, and the capture silently delivers zeros. -->
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Allice listens to you for voice conversations. Audio is transcribed on this Mac and never leaves it.</string>
+</dict>
+</plist>
