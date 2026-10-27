@@ -390,9 +390,8 @@ Keys are read from `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`, `ALLICE_OPENROUTER_API_K
 `ALLICE_OPENAI_API_KEY`, `ALLICE_ANTHROPIC_API_KEY` or `ALLICE_GEMINI_API_KEY` first, then from
 the system keychain (service `Allice`). Ollama and LM Studio need no key. Only opencode-go can
 answer a turn today: the other adapters land in PRPs 003/004 and the Settings UI in 005; until
-then another provider fails the turn with a readable error. The keychain needs the `keyring`
-package, which is not in the lock yet — without it keys come from the environment only and
-`PUT /providers/{id}/key` answers `503`.
+then another provider fails the turn with a readable error. If the keychain is unusable keys
+come from the environment only and `PUT /providers/{id}/key` answers `503`.
 
 ### macOS port (in progress, PRP 001)
 

@@ -2,7 +2,7 @@
 
 > **Version:** 1.0
 > **Created:** 2026-10-27
-> **Status:** In Progress — código hecho; falta añadir `keyring` al lock (sin red). Ver `.aiw/worklogs/providers.md`
+> **Status:** Completed (keychain write on a real Keychain/Credential Manager = HUMAN check)
 > **Sub-plan:** none — nueva regla GR-007 (multi-proveedor con selector). Serie: 002 → 003 → 004 → 005
 > **Layers touched:** [x] Frontend (TS, solo schema) · [ ] Rust shell · [x] Python core (`core/`)
 

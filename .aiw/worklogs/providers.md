@@ -26,3 +26,6 @@ Gates (macOS): ruff clean · mypy 1 pre-existing (stt.py:189) · pytest 431 pass
 (Kokoro prefetch) · pnpm lint/typecheck clean · pnpm test 19 files / 286 tests.
 Smoke: real core with `ALLICE_OPENROUTER_API_KEY` → `/providers` shows `env`, key absent from body;
 `PUT` → 503 (no keyring), as designed.
+
+2026-10-27 (later): network back — `keyring>=25` added and locked (windows pulls pywin32-ctypes;
+onnxruntime split unchanged); mypy override for keyring removed. Gates unchanged.

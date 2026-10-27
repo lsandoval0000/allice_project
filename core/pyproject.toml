@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
+    # Provider keys in Windows Credential Manager / macOS Keychain (llm/keys.py imports it lazily).
+    "keyring>=25",
     # faster-whisper's WhisperModel; ctranslate2 does the inference (CUDA 12 on Windows/Linux).
     "faster-whisper>=1.2",
     "kokoro-onnx>=0.6.1",
@@ -90,9 +92,6 @@ module = [
     "faster_whisper.*",
     "ctranslate2",
     "ctranslate2.*",
-    # Optional until it is in the lock (llm/keys.py imports it lazily).
-    "keyring",
-    "keyring.*",
     "misaki",
     "misaki.*",
     "phonemizer",
