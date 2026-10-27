@@ -8,17 +8,27 @@ next turn with no sync protocol. There is no cache to invalidate — by design.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from allice_core.config import MODEL_DEFAULTS, Modality, Settings, SettingsProvider, load_settings
 from allice_core.llm.catalog import ModelInfo, active_catalog, bundled_model
+from allice_core.llm.providers import ProviderId
 
-__all__ = ["DEFAULT_MODEL", "ModelResolver"]
+__all__ = ["DEFAULT_MODEL", "ModelResolver", "ResolvedModel"]
 
 logger = logging.getLogger(__name__)
 
 #: The openai-completions chat model the provider factory falls back to when a route is
 #: unsupported (see :func:`allice_core.llm.opencode.build_model`).
 DEFAULT_MODEL: str = MODEL_DEFAULTS["chat"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedModel:
+    """A slot's provider plus the catalog entry to call on it."""
+
+    provider: ProviderId
+    info: ModelInfo
 
 
 class ModelResolver:
@@ -66,3 +76,22 @@ class ModelResolver:
         if fallback is None:  # pragma: no cover - the bundled seed always contains the default
             return ModelInfo(id=fallback_id, modality="text", endpoint_style="openai-completions")
         return fallback
+
+    def resolve_slot(self, modality: Modality, settings: Settings | None = None) -> ResolvedModel:
+        """Return the provider and model for ``modality`` (GR-007).
+
+        opencode-go resolves exactly as :meth:`resolve` always has. Any other provider looks the
+        id up in its own synced catalog and otherwise takes it as typed: remote catalogs are
+        not exhaustive, and an id the provider does not know fails the turn with that
+        provider's own error instead of being swapped for a different model.
+        """
+        current = settings if settings is not None else self._settings_provider()
+        provider = getattr(current.models.providers, modality)
+        if provider == "opencode":
+            return ResolvedModel(provider, self.resolve(modality, current))
+
+        requested = getattr(current.models, modality)
+        for model in getattr(current.providers, provider).catalog.models:
+            if model.id == requested:
+                return ResolvedModel(provider, model)
+        return ResolvedModel(provider, ModelInfo(id=requested))

@@ -66,6 +66,8 @@ describe("settings defaults", () => {
       "skills",
       "permissions",
       "opencode",
+      // GR-007: every provider other than opencode-go.
+      "providers",
     ]);
     expect(Object.keys(settingsDocument(defaultSettings()))).toEqual([...SETTINGS_SECTIONS]);
   });
@@ -213,6 +215,7 @@ describe("defensive loading", () => {
       chat: "glm-5.3",
       vision: MODEL_DEFAULTS.vision,
       utility: MODEL_DEFAULTS.utility,
+      providers: { chat: "opencode", vision: "opencode", utility: "opencode" },
     });
     expect(settings).not.toHaveProperty("schemaVersion");
     expect(settings).not.toHaveProperty("somethingElse");

@@ -22,6 +22,13 @@
  */
 
 import type { EndpointStyle, ModelInfo, ModelModality } from "./catalog";
+import {
+  DEFAULT_PROVIDER,
+  EXTRA_PROVIDER_IDS,
+  type ExtraProviderId,
+  isProviderId,
+  type ProviderId,
+} from "./providers";
 
 /** File name inside the data home. Exported for tests and for the Rust-side contract. */
 export const SETTINGS_FILE_NAME = "settings.json";
@@ -42,11 +49,19 @@ export const VOICE_HOTKEY_MAX_LENGTH = 64;
 /** Default TTS voice; mirrors `DEFAULT_VOICE` in `allice_core/voice/tts.py`. */
 export const VOICE_TTS_DEFAULT = "af_heart";
 
+/** Which provider serves each slot (GR-007); absent in older documents ⇒ all opencode-go. */
+export interface SlotProviders {
+  chat: ProviderId;
+  vision: ProviderId;
+  utility: ProviderId;
+}
+
 /** Model ids per modality slot; keys are plan-mandated (`models.chat`, …). */
 export interface ModelSelection {
   chat: string;
   vision: string;
   utility: string;
+  providers: SlotProviders;
 }
 
 export interface VoiceSettings {
@@ -119,6 +134,16 @@ export interface OpenCodeSettings {
   catalog: CatalogCache;
 }
 
+/** `providers.<id>` — one non-opencode provider's switch, endpoint override and model list. */
+export interface ProviderSettings {
+  enabled: boolean;
+  /** Optional endpoint override; absent means the provider's documented default. */
+  baseUrl?: string;
+  catalog: CatalogCache;
+}
+
+export type ProvidersSettings = Record<ExtraProviderId, ProviderSettings>;
+
 export interface Settings {
   models: ModelSelection;
   voice: VoiceSettings;
@@ -127,6 +152,7 @@ export interface Settings {
   skills: SkillSettings;
   permissions: PermissionSettings;
   opencode: OpenCodeSettings;
+  providers: ProvidersSettings;
 }
 
 /** Sections persisted as top-level keys, in document order. */
@@ -138,6 +164,7 @@ export const SETTINGS_SECTIONS = [
   "skills",
   "permissions",
   "opencode",
+  "providers",
 ] as const;
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
@@ -145,7 +172,7 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 /** A fresh default document. Always returns new objects so callers may mutate their copy. */
 export function defaultSettings(): Settings {
   return {
-    models: { ...MODEL_DEFAULTS },
+    models: { ...MODEL_DEFAULTS, providers: defaultSlotProviders() },
     voice: {
       enabled: false,
       stt: "auto",
@@ -169,9 +196,24 @@ export function defaultSettings(): Settings {
       destructiveAlwaysConfirm: true,
     },
     opencode: {
-      catalog: { models: [], syncedAt: null, autoSync: false, autoSyncIntervalHours: 24 },
+      catalog: defaultCatalog(),
     },
+    providers: defaultProviders(),
   };
+}
+
+function defaultCatalog(): CatalogCache {
+  return { models: [], syncedAt: null, autoSync: false, autoSyncIntervalHours: 24 };
+}
+
+function defaultSlotProviders(): SlotProviders {
+  return { chat: DEFAULT_PROVIDER, vision: DEFAULT_PROVIDER, utility: DEFAULT_PROVIDER };
+}
+
+function defaultProviders(): ProvidersSettings {
+  return Object.fromEntries(
+    EXTRA_PROVIDER_IDS.map((id) => [id, { enabled: false, catalog: defaultCatalog() }]),
+  ) as ProvidersSettings;
 }
 
 const ENDPOINT_STYLES: readonly EndpointStyle[] = [
@@ -275,6 +317,51 @@ function modelListOr(value: unknown): ModelInfo[] {
   return models;
 }
 
+function catalogOr(value: unknown): CatalogCache {
+  const catalog = record(value);
+  return {
+    models: modelListOr(catalog.models),
+    syncedAt: isoDateOrNull(catalog.syncedAt),
+    autoSync: booleanOr(catalog.autoSync, false),
+    autoSyncIntervalHours: numberOr(catalog.autoSyncIntervalHours, 24, 1, 720),
+  };
+}
+
+function trimmedOrEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function providerOr(value: unknown): ProviderId {
+  return isProviderId(value) ? value : DEFAULT_PROVIDER;
+}
+
+function providersOr(value: unknown): ProvidersSettings {
+  const providers = record(value);
+  return Object.fromEntries(
+    EXTRA_PROVIDER_IDS.map((id) => {
+      const section = record(providers[id]);
+      const baseUrl = trimmedOrEmpty(section.baseUrl);
+      return [
+        id,
+        {
+          enabled: booleanOr(section.enabled, false),
+          ...(baseUrl.length > 0 ? { baseUrl } : {}),
+          catalog: catalogOr(section.catalog),
+        },
+      ];
+    }),
+  ) as ProvidersSettings;
+}
+
+function catalogDocument(catalog: CatalogCache): CatalogCache {
+  return {
+    models: catalog.models.map((model) => ({ ...model })),
+    syncedAt: catalog.syncedAt,
+    autoSync: catalog.autoSync,
+    autoSyncIntervalHours: catalog.autoSyncIntervalHours,
+  };
+}
+
 /** Merges an arbitrary value with the defaults, field by field. Never throws. */
 export function normaliseSettings(value: unknown): Settings {
   const settings = record(value);
@@ -285,14 +372,19 @@ export function normaliseSettings(value: unknown): Settings {
   const skills = record(settings.skills);
   const permissions = record(settings.permissions);
   const opencode = record(settings.opencode);
-  const catalog = record(opencode.catalog);
-  const baseUrl = typeof opencode.baseUrl === "string" ? opencode.baseUrl.trim() : "";
+  const baseUrl = trimmedOrEmpty(opencode.baseUrl);
+  const slotProviders = record(models.providers);
 
   return {
     models: {
       chat: stringOr(models.chat, MODEL_DEFAULTS.chat),
       vision: stringOr(models.vision, MODEL_DEFAULTS.vision),
       utility: stringOr(models.utility, MODEL_DEFAULTS.utility),
+      providers: {
+        chat: providerOr(slotProviders.chat),
+        vision: providerOr(slotProviders.vision),
+        utility: providerOr(slotProviders.utility),
+      },
     },
     voice: {
       enabled: booleanOr(voice.enabled, false),
@@ -323,20 +415,16 @@ export function normaliseSettings(value: unknown): Settings {
     },
     opencode: {
       ...(baseUrl.length > 0 ? { baseUrl } : {}),
-      catalog: {
-        models: modelListOr(catalog.models),
-        syncedAt: isoDateOrNull(catalog.syncedAt),
-        autoSync: booleanOr(catalog.autoSync, false),
-        autoSyncIntervalHours: numberOr(catalog.autoSyncIntervalHours, 24, 1, 720),
-      },
+      catalog: catalogOr(opencode.catalog),
     },
+    providers: providersOr(settings.providers),
   };
 }
 
 /** The exact object written to `settings.json` (already JSON-safe: no `undefined` values). */
 export function settingsDocument(settings: Settings): Record<SettingsSection, unknown> {
   return {
-    models: { ...settings.models },
+    models: { ...settings.models, providers: { ...settings.models.providers } },
     voice: { ...settings.voice },
     avatar: { ...settings.avatar },
     memory: { ...settings.memory },
@@ -344,13 +432,21 @@ export function settingsDocument(settings: Settings): Record<SettingsSection, un
     permissions: { ...settings.permissions },
     opencode: {
       ...(settings.opencode.baseUrl ? { baseUrl: settings.opencode.baseUrl } : {}),
-      catalog: {
-        models: settings.opencode.catalog.models.map((model) => ({ ...model })),
-        syncedAt: settings.opencode.catalog.syncedAt,
-        autoSync: settings.opencode.catalog.autoSync,
-        autoSyncIntervalHours: settings.opencode.catalog.autoSyncIntervalHours,
-      },
+      catalog: catalogDocument(settings.opencode.catalog),
     },
+    providers: Object.fromEntries(
+      EXTRA_PROVIDER_IDS.map((id) => {
+        const section = settings.providers[id];
+        return [
+          id,
+          {
+            enabled: section.enabled,
+            ...(section.baseUrl ? { baseUrl: section.baseUrl } : {}),
+            catalog: catalogDocument(section.catalog),
+          },
+        ];
+      }),
+    ),
   };
 }
 

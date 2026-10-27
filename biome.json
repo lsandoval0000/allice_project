@@ -12,6 +12,7 @@
       "!core",
       "!assets",
       "!.aiw",
+      "!PRPs",
       "!public/live2d/live2dcubismcore.min.js",
       "!public/models/allice/*.json",
       "!public/models/allice/exp"

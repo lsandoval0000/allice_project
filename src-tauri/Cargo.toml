@@ -37,6 +37,11 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+# `killpg` for the sidecar's process group (the Unix counterpart of the job object). Already in
+# the tree through Tauri, so this adds no new crate.
+libc = "0.2"
+
 [dev-dependencies]
 # Nothing test-only today: `serde_json` is a real dependency (settings + command payloads).
 

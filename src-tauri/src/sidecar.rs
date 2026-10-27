@@ -15,7 +15,8 @@
 //! The child is placed in a Windows *job object* before it can spawn its own interpreter
 //! (`uv` starts `python.exe` as a grandchild). Terminating the job — or closing its handle when
 //! Allice dies, because of `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` — takes the whole tree down,
-//! which plain `Child::kill()` cannot do.
+//! which plain `Child::kill()` cannot do. On Unix the child leads its own *process group*
+//! instead, and stopping it signals the whole group (`killpg`).
 //!
 //! Windows note: a clean uvicorn shutdown exits with code **3** (it re-raises the captured
 //! `SIGBREAK`), so an exit code is never used as a crash signal. Only "the process is gone
@@ -34,6 +35,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -468,6 +471,9 @@ fn spawn(core_dir: &Path) -> Result<Child, String> {
         .stderr(Stdio::piped());
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);
+    // Its own group, so `kill_tree_fallback` can reach `python` behind `uv` with one signal.
+    #[cfg(unix)]
+    command.process_group(0);
 
     command.spawn().map_err(|error| {
         format!(
@@ -764,11 +770,28 @@ fn kill_tree_fallback(pid: u32) {
             .creation_flags(CREATE_NO_WINDOW);
         let _ = command.status();
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = pid;
+        // `spawn` made the child a group leader, so its pid is the group id. SIGTERM first so
+        // `uv` and uvicorn shut down cleanly, then SIGKILL whatever is still there.
+        let group = pid as libc::pid_t;
+        // SAFETY: plain syscalls on a process group this module created; no memory involved.
+        unsafe { libc::killpg(group, libc::SIGTERM) };
+        for _ in 0..UNIX_GROUP_GRACE_POLLS {
+            if unsafe { libc::killpg(group, 0) } != 0 {
+                return;
+            }
+            thread::sleep(UNIX_GROUP_GRACE_STEP);
+        }
+        unsafe { libc::killpg(group, libc::SIGKILL) };
     }
 }
+
+/// How long [`kill_tree_fallback`] waits for a clean group exit before SIGKILL (10 × 50 ms).
+#[cfg(unix)]
+const UNIX_GROUP_GRACE_POLLS: u32 = 10;
+#[cfg(unix)]
+const UNIX_GROUP_GRACE_STEP: Duration = Duration::from_millis(50);
 
 #[cfg(windows)]
 mod job {
@@ -857,7 +880,7 @@ mod job {
 mod job {
     use std::process::Child;
 
-    /// No-op stand-in so the module stays portable (the app targets Windows only).
+    /// No job objects here: `kill_tree_fallback` stops the child's process group instead.
     pub struct Job;
 
     impl Job {
@@ -876,6 +899,36 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
+
+    /// `uv` → `python` is a two-level tree; killing only the direct child would orphan the
+    /// grandchild. `sh` stands in for `uv` and `sleep` for `python`.
+    #[cfg(unix)]
+    #[test]
+    fn the_group_kill_reaches_grandchildren() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh should start");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let grandchild: libc::pid_t = line.trim().parse().expect("sh prints the sleep pid");
+
+        kill_tree_fallback(child.id());
+        let _ = child.wait();
+
+        // Reaped by init once orphaned-and-killed; give it a moment.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(grandchild, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(grandchild, 0) },
+            0,
+            "the grandchild outlived the group kill"
+        );
+    }
 
     #[test]
     fn the_port_marker_is_the_documented_one() {

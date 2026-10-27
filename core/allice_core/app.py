@@ -39,7 +39,7 @@ from allice_core.agent import (
     ModelProvider,
     routing_model_provider,
 )
-from allice_core.config import SettingsProvider, load_settings
+from allice_core.config import Settings, SettingsProvider, load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
     BACKEND_STATUS,
@@ -48,7 +48,8 @@ from allice_core.ipc.events import (
     LatencyStatus,
 )
 from allice_core.ipc.sse import event_stream
-from allice_core.llm.opencode import KEY_ENV_VAR, has_subscription_key
+from allice_core.llm import keys
+from allice_core.llm.providers import PROVIDERS, ProviderId, ProviderKind
 from allice_core.voice.capture import AudioDevice, DeviceList
 from allice_core.voice.latency import (
     LATENCY_METRICS,
@@ -104,6 +105,29 @@ ALLOWED_ORIGINS: Final[tuple[str, ...]] = (
     "https://tauri.localhost",
     "tauri://localhost",
 )
+
+
+class ProviderStatusModel(BaseModel):
+    """One provider as the Settings window sees it. Never carries a key, not even a prefix."""
+
+    id: ProviderId
+    label: str
+    kind: ProviderKind
+    enabled: bool
+    needsKey: bool
+    configured: bool
+    keySource: keys.KeySource | None
+    baseUrl: str
+
+
+class ProvidersResponse(BaseModel):
+    providers: list[ProviderStatusModel]
+
+
+class ProviderKeyRequest(BaseModel):
+    # No length constraints here on purpose: a pydantic 422 echoes the rejected input, which
+    # would send the key back. ``keys.set_key`` validates it and its errors never quote it.
+    key: str
 
 
 class HealthModels(BaseModel):
@@ -389,13 +413,40 @@ def _latency_response(stats: LatencyStats) -> VoiceLatencyResponse:
     )
 
 
-def _status_snapshot() -> tuple[BackendState, str]:
-    """The ``backend.status`` a fresh subscriber receives immediately."""
-    if has_subscription_key():
+def _status_snapshot(settings: Settings) -> tuple[BackendState, str]:
+    """The ``backend.status`` a fresh subscriber receives immediately.
+
+    Only the chat slot's provider decides it: a missing key for a provider nobody selected is
+    not an error worth a header notice.
+    """
+    provider = settings.models.providers.chat
+    spec = PROVIDERS[provider]
+    if not spec.needs_key or keys.key_source(provider) is not None:
         return "ready", f"allice-core {__version__}"
     return (
         "error",
-        f"{KEY_ENV_VAR} is not set: chat is unavailable until the subscription key is configured.",
+        f"{spec.key_env} is not set: chat is unavailable until the {spec.label} key is configured.",
+    )
+
+
+def _provider_status(settings: Settings, provider: ProviderId) -> ProviderStatusModel:
+    spec = PROVIDERS[provider]
+    if provider == "opencode":
+        # opencode-go predates the switch: it is on whenever no other provider replaced it.
+        enabled, base_url = True, settings.opencode.base_url
+    else:
+        section = getattr(settings.providers, provider)
+        enabled, base_url = section.enabled, section.base_url
+    source = keys.key_source(provider)
+    return ProviderStatusModel(
+        id=provider,
+        label=spec.label,
+        kind=spec.kind,
+        enabled=enabled,
+        needsKey=spec.needs_key,
+        configured=not spec.needs_key or source is not None,
+        keySource=source,
+        baseUrl=base_url or spec.default_base_url,
     )
 
 
@@ -466,7 +517,8 @@ def create_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(ALLOWED_ORIGINS),
-        allow_methods=["GET", "POST", "OPTIONS"],
+        # PUT/DELETE are the provider key routes; the origin allow-list is unchanged.
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Accept", "Content-Type"],
         # Never combined with a wildcard origin, and the sidecar has no cookies/session.
         allow_credentials=False,
@@ -492,7 +544,7 @@ def create_app(
     @app.get("/events", tags=["system"])
     async def events() -> StreamingResponse:
         """SSE stream of every bus event, starting with the current backend status."""
-        state, detail = _status_snapshot()
+        state, detail = _status_snapshot(settings_provider())
         initial: Sequence[tuple[str, Mapping[str, object]]] = [
             (BACKEND_STATUS, BackendStatus(state=state, detail=detail))
         ]
@@ -522,6 +574,44 @@ def create_app(
         turns.add(task)
         task.add_done_callback(_turn_finished)
         return ChatAccepted(turnId=turn_id)
+
+    async def _republish_status() -> None:
+        state, detail = _status_snapshot(settings_provider())
+        await event_bus.publish(BACKEND_STATUS, BackendStatus(state=state, detail=detail))
+
+    def _known_provider(provider: str) -> ProviderId:
+        if provider not in PROVIDERS:
+            raise HTTPException(status_code=404, detail=f"unknown provider {provider!r}")
+        return provider  # type: ignore[return-value]  # membership checked above
+
+    @app.get("/providers", tags=["providers"])
+    async def providers() -> ProvidersResponse:
+        """Every provider with its key status (``configured``/``keySource``), never the key."""
+        settings = settings_provider()
+        return ProvidersResponse(
+            providers=[_provider_status(settings, provider) for provider in PROVIDERS]
+        )
+
+    @app.put("/providers/{provider}/key", tags=["providers"])
+    async def set_provider_key(provider: str, request: ProviderKeyRequest) -> ProviderStatusModel:
+        """Store a key in the system keychain. Write-only: no route ever returns it."""
+        known = _known_provider(provider)
+        try:
+            keys.set_key(known, request.key)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except keys.KeychainUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=keys.redact(str(exc))) from exc
+        await _republish_status()
+        return _provider_status(settings_provider(), known)
+
+    @app.delete("/providers/{provider}/key", tags=["providers"])
+    async def delete_provider_key(provider: str) -> ProviderStatusModel:
+        """Forget the stored key. An environment variable, if set, still applies."""
+        known = _known_provider(provider)
+        keys.delete_key(known)
+        await _republish_status()
+        return _provider_status(settings_provider(), known)
 
     @app.get("/audio/devices", tags=["voice"])
     async def audio_devices() -> AudioDevicesResponse:

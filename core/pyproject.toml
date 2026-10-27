@@ -20,7 +20,9 @@ dependencies = [
     # against CUDA 12 — 1.27+ on PyPI wants CUDA 13 — and it reuses the cuBLAS/cuDNN wheels
     # already pulled for ctranslate2. ``[cuda,cudnn]`` adds the cudart/cufft/curand wheels the
     # CUDA execution provider loads; ``voice/stt.py`` registers their ``bin`` dirs.
-    "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27",
+    # No macOS wheels exist for it: darwin takes plain ``onnxruntime`` (CPU/CoreML) through the
+    # override in ``[tool.uv]`` below.
+    "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27; sys_platform != 'darwin'",
     "pydantic>=2.10",
     "pydantic-ai-slim[openai,anthropic]==2.61.0",
     "sounddevice>=0.5.6",
@@ -45,10 +47,16 @@ packages = ["allice_core"]
 
 # kokoro-onnx hard-requires ``onnxruntime``, and two ONNX Runtime distributions in one venv leave
 # the CPU build's files in site-packages (the GPU package installs *inside* the ``onnxruntime``
-# namespace). Excluding the transitive requirement keeps the GPU build as the only one uv installs;
-# ``onnxruntime-gpu`` provides the ``onnxruntime`` import path.
+# namespace). The override narrows that transitive requirement to macOS, where it is the only
+# runtime; everywhere else ``onnxruntime-gpu`` is the one uv installs and provides the
+# ``onnxruntime`` import path. ``required-environments`` makes ``uv lock`` fail rather than
+# silently produce a lock with no wheel for one of the two shipping platforms.
 [tool.uv]
-exclude-dependencies = ["onnxruntime"]
+override-dependencies = ["onnxruntime>=1.26; sys_platform == 'darwin'"]
+required-environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
 
 [tool.ruff]
 target-version = "py311"
@@ -82,6 +90,9 @@ module = [
     "faster_whisper.*",
     "ctranslate2",
     "ctranslate2.*",
+    # Optional until it is in the lock (llm/keys.py imports it lazily).
+    "keyring",
+    "keyring.*",
     "misaki",
     "misaki.*",
     "phonemizer",

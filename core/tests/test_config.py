@@ -68,10 +68,16 @@ def _write(tmp_path: Path, contents: str) -> Path:
 def test_reads_the_real_document(tmp_path: Path) -> None:
     settings = load_settings(_write(tmp_path, REAL_DOCUMENT))
 
-    assert settings.models.model_dump() == {
+    assert settings.models.model_dump(exclude={"providers"}) == {
         "chat": "glm-5.3-flash",
         "vision": "gemini-4-argon-contributor",
         "utility": "glm-5.3-flash",
+    }
+    # Written before GR-007: no provider fields at all, so every slot stays on opencode-go.
+    assert settings.models.providers.model_dump() == {
+        "chat": "opencode",
+        "vision": "opencode",
+        "utility": "opencode",
     }
     assert settings.opencode.base_url is None
     assert settings.opencode.catalog.models == ()
@@ -140,7 +146,7 @@ def test_unreadable_documents_fall_back_to_defaults(tmp_path: Path, contents: st
 def test_missing_file_falls_back_to_defaults(tmp_path: Path) -> None:
     settings = load_settings(tmp_path / "does-not-exist.json")
 
-    assert settings.models.model_dump() == MODEL_DEFAULTS
+    assert settings.models.model_dump(exclude={"providers"}) == MODEL_DEFAULTS
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", 7, [], {"id": "glm-5.3"}])
@@ -164,7 +170,7 @@ def test_a_file_with_a_bom_is_still_readable(tmp_path: Path) -> None:
 
 
 def test_defaults_match_the_settings_module_contract() -> None:
-    assert Settings().models.model_dump() == {
+    assert Settings().models.model_dump(exclude={"providers"}) == {
         "chat": "glm-5.3-flash",
         "vision": "gemini-4-argon-contributor",
         "utility": "glm-5.3-flash",

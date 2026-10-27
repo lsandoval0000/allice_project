@@ -18,3 +18,14 @@ from pydantic_ai.models import override_allow_model_requests
 def _forbid_model_requests() -> Iterator[None]:
     with override_allow_model_requests(False):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_system_keychain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never read or write the developer's real keychain: keys come from the environment only.
+
+    Tests that exercise the keychain path install their own in-memory backend over this one.
+    """
+    from allice_core.llm import keys
+
+    monkeypatch.setattr(keys, "_backend", lambda: None)

@@ -47,6 +47,7 @@ class Sidecar:
         scratch = tempfile.mkdtemp(prefix="allice-entrypoint-")
         env["APPDATA"] = scratch
         env["XDG_CONFIG_HOME"] = scratch
+        env["ALLICE_CONFIG_DIR"] = scratch  # macOS ignores both of the above
         self._scratch = scratch
         self.process = subprocess.Popen(
             [sys.executable, "-m", "allice_core.main"],

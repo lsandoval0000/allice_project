@@ -12,7 +12,6 @@ tag never reaches ``reply.delta``; the resolved mood is published as ``reply.moo
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Callable, Sequence
 from typing import Literal, TypeAlias
 
@@ -36,8 +35,10 @@ from allice_core.ipc.events import (
     ReplyMood,
     ReplyStart,
 )
+from allice_core.llm import keys
+from allice_core.llm.factory import ProviderNotAvailableError, build_model
 from allice_core.llm.mood import MoodStreamFilter, parse_mood
-from allice_core.llm.opencode import KEY_ENV_VAR, NoKeyError, RoutedModel, build_model
+from allice_core.llm.opencode import NoKeyError, RoutedModel
 from allice_core.llm.resolver import ModelResolver
 
 __all__ = [
@@ -97,9 +98,8 @@ def to_model_messages(history: Sequence[ChatMessage]) -> list[ModelMessage]:
 
 
 def _redact(text: str) -> str:
-    """Keep the subscription key out of anything user-visible or logged."""
-    key = os.environ.get(KEY_ENV_VAR, "").strip()
-    return text.replace(key, "***") if key else text
+    """Keep every provider key out of anything user-visible or logged."""
+    return keys.redact(text)
 
 
 def _describe_failure(exc: BaseException) -> str:
@@ -123,7 +123,7 @@ class ChatAgent:
         """Stream one reply for ``message``; never raises."""
         try:
             routed = self._model_provider("chat")
-        except NoKeyError as exc:
+        except (NoKeyError, ProviderNotAvailableError) as exc:
             await self._fail(turn_id, _describe_failure(exc))
             return
         except Exception as exc:
@@ -188,7 +188,6 @@ def routing_model_provider(
 
     def provide(modality: Modality) -> RoutedModel:
         settings: Settings = settings_provider()
-        info = active_resolver.resolve(modality, settings)
-        return build_model(info, base_url=settings.opencode.base_url)
+        return build_model(active_resolver.resolve_slot(modality, settings), settings)
 
     return provide

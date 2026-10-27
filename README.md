@@ -129,11 +129,14 @@ same stream later without a protocol change.
 
 ## IPC contract
 
-| Endpoint      | Behaviour                                                                                                                                                                                                                 |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health` | `{ok, version, models: {chat, vision, utility}}`. `ok` is liveness only — it stays `true` when the subscription key is missing. `models` reports the ids **selected** in settings, not the resolved/fallback ones.        |
-| `GET /events` | SSE. Each frame is `event: <name>` plus one JSON `data:` line carrying the same `"event"` name; comments (`: keep-alive`, every 15 s) keep the stream open. Replays the current `backend.status` to every new subscriber. |
-| `POST /chat`  | `{message, history: [{role, content}]}` → `{turnId}` immediately. The reply itself is not returned here; it streams on `/events`.                                                                                         |
+| Endpoint                     | Behaviour                                                                                                                                                                                                                 |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /health`                | `{ok, version, models: {chat, vision, utility}}`. `ok` is liveness only — it stays `true` when the subscription key is missing. `models` reports the ids **selected** in settings, not the resolved/fallback ones.        |
+| `GET /events`                | SSE. Each frame is `event: <name>` plus one JSON `data:` line carrying the same `"event"` name; comments (`: keep-alive`, every 15 s) keep the stream open. Replays the current `backend.status` to every new subscriber. |
+| `POST /chat`                 | `{message, history: [{role, content}]}` → `{turnId}` immediately. The reply itself is not returned here; it streams on `/events`.                                                                                         |
+| `GET /providers`             | Every provider with `{id, label, kind, enabled, needsKey, configured, keySource, baseUrl}`. Never returns a key, not even a prefix.                                                                                       |
+| `PUT /providers/{id}/key`    | `{key}` → stores it in the system keychain; responds with the provider status (no key). `422` blank/keyless provider, `404` unknown id, `503` no keychain.                                                                |
+| `DELETE /providers/{id}/key` | Forgets the stored key; an `ALLICE_*` environment variable still applies.                                                                                                                                                 |
 
 | Event            | Payload                               | Meaning                                                                   |
 | ---------------- | ------------------------------------- | ------------------------------------------------------------------------- |
@@ -378,6 +381,29 @@ Debugging notes:
 - **No installer bundling.** `pnpm tauri build --no-bundle` is the verified path.
 - The bundle identifier `com.allice.app` triggers a macOS-only naming warning during
   build; it is noise on Windows.
+
+### Model providers (in progress, GR-007)
+
+Each slot (`chat`, `vision`, `utility`) picks a provider in `models.providers` (default
+`opencode` — documents written before this change keep working unchanged) and a model id.
+Keys are read from `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`, `ALLICE_OPENROUTER_API_KEY`,
+`ALLICE_OPENAI_API_KEY`, `ALLICE_ANTHROPIC_API_KEY` or `ALLICE_GEMINI_API_KEY` first, then from
+the system keychain (service `Allice`). Ollama and LM Studio need no key. Only opencode-go can
+answer a turn today: the other adapters land in PRPs 003/004 and the Settings UI in 005; until
+then another provider fails the turn with a readable error. The keychain needs the `keyring`
+package, which is not in the lock yet — without it keys come from the environment only and
+`PUT /providers/{id}/key` answers `503`.
+
+### macOS port (in progress, PRP 001)
+
+The shell compiles, `uv sync` installs the core, and the core answers `/health` on macOS 26
+(Apple Silicon). Settings live in `~/Library/Application Support/Allice/` on both sides, and
+the sidecar runs in its own process group so Quit stops `uv` and `python` together. Not yet
+ported: the caret hand-back and the overlay frame strip are no-ops off Windows, voice runs on
+the CPU (no CUDA), macOS permissions (microphone, Accessibility) are not requested, and there
+is no `.app` bundle. On a Mac, `uv run mypy .` reports one Windows-only branch in
+`voice/stt.py` as unreachable, and `test_the_prefetch_check_reports_presence_without_the_network`
+needs the Kokoro weights prefetched.
 
 ## Regenerating icons
 

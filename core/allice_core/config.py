@@ -1,7 +1,8 @@
 """Reads the settings document written by ``tauri-plugin-store``.
 
-The sidecar and the frontend share one file — ``%APPDATA%\\Allice\\settings.json`` — with the
-schema in ``src/shared/settings.ts``. The document is a *flat* object of sections
+The sidecar and the frontend share one file — ``%APPDATA%\\Allice\\settings.json`` on Windows,
+``~/Library/Application Support/Allice/settings.json`` on macOS (see :mod:`allice_core.paths`) —
+with the schema in ``src/shared/settings.ts``. The document is a *flat* object of sections
 (``models``, ``voice``, ``avatar``, ``memory``, ``skills``, ``permissions``, ``opencode``),
 never nested under a wrapper key, and the keys are camelCased.
 
@@ -17,8 +18,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
@@ -26,6 +25,8 @@ from typing import Final, Literal, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 from allice_core.llm.catalog import ModelInfo
+from allice_core.llm.providers import DEFAULT_PROVIDER, ProviderId, is_provider_id
+from allice_core.paths import app_base
 
 __all__ = [
     "MODEL_DEFAULTS",
@@ -35,8 +36,11 @@ __all__ = [
     "VOICE_TTS_DEFAULT",
     "CatalogCache",
     "Modality",
+    "ModelProviders",
     "ModelSelection",
     "OpenCodeSettings",
+    "ProviderSettings",
+    "ProvidersSettings",
     "Settings",
     "SettingsProvider",
     "VoiceSettings",
@@ -73,14 +77,53 @@ VOICE_HOTKEY_MAX_LENGTH: Final = 64
 VOICE_TTS_DEFAULT: Final = "af_heart"
 
 
+def _section(value: object) -> object:
+    """A mistyped section (``"providers": 5``) reads as empty instead of failing the document."""
+    return value if isinstance(value, dict) else {}
+
+
+class ModelProviders(BaseModel):
+    """``models.providers`` — which provider serves each slot (GR-007).
+
+    Absent in documents written before providers existed, so every slot defaults to opencode-go
+    and those documents resolve exactly as they did.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    chat: ProviderId = DEFAULT_PROVIDER
+    vision: ProviderId = DEFAULT_PROVIDER
+    utility: ProviderId = DEFAULT_PROVIDER
+
+    @field_validator("chat", "vision", "utility", mode="before")
+    @classmethod
+    def _known_or_default(cls, value: object, info: ValidationInfo) -> object:
+        if is_provider_id(value):
+            return value
+        if value is not None:
+            logger.warning(
+                "unknown provider %r for models.providers.%s; using %s",
+                value,
+                info.field_name,
+                DEFAULT_PROVIDER,
+            )
+        return DEFAULT_PROVIDER
+
+
 class ModelSelection(BaseModel):
-    """``models`` — the model id chosen for each of the three modality slots."""
+    """``models`` — the model id (and its provider) chosen for each of the three slots."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
 
     chat: str = MODEL_DEFAULTS["chat"]
     vision: str = MODEL_DEFAULTS["vision"]
     utility: str = MODEL_DEFAULTS["utility"]
+    providers: ModelProviders = ModelProviders()
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _providers_section(cls, value: object) -> object:
+        return _section(value)
 
     @field_validator("chat", "vision", "utility", mode="before")
     @classmethod
@@ -133,6 +176,54 @@ class OpenCodeSettings(BaseModel):
         if isinstance(value, str) and value.strip():
             return value.strip()
         return None
+
+
+class ProviderSettings(BaseModel):
+    """``providers.<id>`` — one non-opencode provider's switch, endpoint and model list.
+
+    opencode-go keeps its own ``opencode`` section (unchanged since before GR-007).
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+    enabled: bool = False
+    base_url: str | None = Field(default=None, alias="baseUrl")
+    catalog: CatalogCache = CatalogCache()
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _flag(cls, value: object) -> bool:
+        return value if isinstance(value, bool) else False
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _blank_is_absent(cls, value: object) -> str | None:
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return None
+
+    @field_validator("catalog", mode="before")
+    @classmethod
+    def _catalog_section(cls, value: object) -> object:
+        return _section(value)
+
+
+class ProvidersSettings(BaseModel):
+    """``providers`` — every provider other than opencode-go."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    openrouter: ProviderSettings = ProviderSettings()
+    openai: ProviderSettings = ProviderSettings()
+    anthropic: ProviderSettings = ProviderSettings()
+    gemini: ProviderSettings = ProviderSettings()
+    ollama: ProviderSettings = ProviderSettings()
+    lmstudio: ProviderSettings = ProviderSettings()
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _provider_section(cls, value: object) -> object:
+        return _section(value)
 
 
 class VoiceSettings(BaseModel):
@@ -214,16 +305,17 @@ class Settings(BaseModel):
     models: ModelSelection = ModelSelection()
     voice: VoiceSettings = VoiceSettings()
     opencode: OpenCodeSettings = OpenCodeSettings()
+    providers: ProvidersSettings = ProvidersSettings()
+
+    @field_validator("providers", mode="before")
+    @classmethod
+    def _providers_section(cls, value: object) -> object:
+        return _section(value)
 
 
 def settings_path() -> Path:
     """Location of the settings document shared with the Tauri shell."""
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    return base / "Allice" / SETTINGS_FILE_NAME
+    return app_base() / "Allice" / SETTINGS_FILE_NAME
 
 
 def load_settings(path: Path | None = None) -> Settings:

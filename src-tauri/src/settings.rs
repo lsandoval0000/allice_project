@@ -247,11 +247,13 @@ pub fn avatar_config(app: AppHandle) -> Result<AvatarConfig, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     fn roaming() -> PathBuf {
         PathBuf::from(r"C:\Users\Luis\AppData\Roaming")
     }
 
     #[test]
+    #[cfg(windows)]
     fn data_home_is_the_approved_directory() {
         let dir = data_dir_in(&roaming());
         assert_eq!(dir, PathBuf::from(r"C:\Users\Luis\AppData\Roaming\Allice"));
@@ -259,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn settings_file_sits_directly_in_the_data_home() {
         let file = settings_file_in(&roaming());
         assert_eq!(
@@ -274,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn corrupt_copies_keep_the_original_name() {
         let target = corrupt_file_in(&settings_file_in(&roaming()), 1_695_000_000_000);
         assert_eq!(
@@ -287,10 +291,54 @@ mod tests {
     /// The frontend hands an absolute path to `tauri-plugin-store`, which resolves it with
     /// `app_data_dir().push(path)`. `PathBuf::push` must replace the base instead of nesting.
     #[test]
+    #[cfg(windows)]
     fn absolute_store_paths_replace_the_plugin_base_directory() {
         let mut resolved = PathBuf::from(r"C:\Users\Luis\AppData\Roaming\com.allice.app");
         resolved.push(settings_file_in(&roaming()));
         assert_eq!(resolved, settings_file_in(&roaming()));
+    }
+
+    /// Same layout on macOS, where Tauri's `data_dir()` is `~/Library/Application Support`.
+    #[cfg(unix)]
+    mod unix {
+        use super::super::*;
+
+        fn data_root() -> PathBuf {
+            PathBuf::from("/Users/luis/Library/Application Support")
+        }
+
+        #[test]
+        fn data_home_is_the_approved_directory() {
+            let dir = data_dir_in(&data_root());
+            assert_eq!(dir, PathBuf::from("/Users/luis/Library/Application Support/Allice"));
+            assert!(!dir.to_string_lossy().contains("com.allice.app"));
+        }
+
+        #[test]
+        fn settings_file_sits_directly_in_the_data_home() {
+            let file = settings_file_in(&data_root());
+            assert_eq!(
+                file,
+                PathBuf::from("/Users/luis/Library/Application Support/Allice/settings.json")
+            );
+            assert_eq!(file.parent(), Some(data_dir_in(&data_root()).as_path()));
+        }
+
+        #[test]
+        fn corrupt_copies_keep_the_original_name() {
+            let target = corrupt_file_in(&settings_file_in(&data_root()), 1_695_000_000_000);
+            assert_eq!(
+                target,
+                data_dir_in(&data_root()).join("settings.json.1695000000000.corrupt")
+            );
+        }
+
+        #[test]
+        fn absolute_store_paths_replace_the_plugin_base_directory() {
+            let mut resolved = data_root().join("com.allice.app");
+            resolved.push(settings_file_in(&data_root()));
+            assert_eq!(resolved, settings_file_in(&data_root()));
+        }
     }
 
     /// `appDirectoriesOverride` is what makes `app_data_dir()` point at the approved home for

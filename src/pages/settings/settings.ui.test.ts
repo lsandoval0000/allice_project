@@ -330,7 +330,12 @@ describe("models tab pickers", () => {
 
   it("shows the persisted selection in each picker", async () => {
     const settings = defaultSettings();
-    settings.models = { chat: "kimi-k3.1-pro", vision: "grok-4.7", utility: "glm-5.3" };
+    settings.models = {
+      chat: "kimi-k3.1-pro",
+      vision: "grok-4.7",
+      utility: "glm-5.3",
+      providers: settings.models.providers,
+    };
     const { root } = await mount({ settings });
 
     expect(pickerValue(root, "chat")).toBe("kimi-k3.1-pro");
@@ -340,7 +345,12 @@ describe("models tab pickers", () => {
 
   it("lists the synced catalog when one is cached", async () => {
     const settings = defaultSettings();
-    settings.models = { chat: "glm-5.3", vision: "claude-haiku-5-5", utility: "glm-5.3" };
+    settings.models = {
+      chat: "glm-5.3",
+      vision: "claude-haiku-5-5",
+      utility: "glm-5.3",
+      providers: settings.models.providers,
+    };
     settings.opencode.catalog = {
       models: [
         { id: "glm-5.3", modality: "text", endpointStyle: "openai-completions" },
@@ -381,9 +391,10 @@ describe("model selection persistence", () => {
       chat: "grok-4.7",
       vision: "gemini-4-argon-contributor",
       utility: "glm-5.3-flash",
+      providers: { chat: "opencode", vision: "opencode", utility: "opencode" },
     });
     // Every section is written before the single save: one atomic document, not a patch.
-    expect(calls.filter((call) => call.cmd === "plugin:store|set")).toHaveLength(7);
+    expect(calls.filter((call) => call.cmd === "plugin:store|set")).toHaveLength(8);
   });
 
   it("reports a save failure and rolls the picker back", async () => {
