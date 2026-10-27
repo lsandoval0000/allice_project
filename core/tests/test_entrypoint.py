@@ -37,8 +37,10 @@ _CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 class Sidecar:
     """A spawned sidecar process plus the collectors for its two output streams."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, parent_pipe: bool = False) -> None:
         env = dict(os.environ)
+        if parent_pipe:
+            env["ALLICE_PARENT_PIPE"] = "1"
         # The supervisor may run without a key configured; the sidecar must still start.
         env.pop("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY", None)
         # Hermetic settings: point %APPDATA% at a scratch directory so the child reads no
@@ -52,6 +54,7 @@ class Sidecar:
         self.process = subprocess.Popen(
             [sys.executable, "-m", "allice_core.main"],
             cwd=str(CORE_ROOT),
+            stdin=subprocess.PIPE if parent_pipe else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -120,8 +123,8 @@ class Sidecar:
 
 
 @pytest.fixture
-def sidecar() -> Iterator[Sidecar]:
-    process = Sidecar()
+def sidecar(request: pytest.FixtureRequest) -> Iterator[Sidecar]:
+    process = Sidecar(parent_pipe=getattr(request, "param", False))
     try:
         yield process
     finally:
@@ -173,3 +176,20 @@ def _first_event(lines: Iterator[str]) -> dict[str, object]:
         if line.startswith("ALICE_PORT="):  # pragma: no cover - would mean a polluted stdout
             pytest.fail("the handshake line leaked onto the SSE stream")
     pytest.fail("the SSE stream ended before any event arrived")  # pragma: no cover
+
+
+@pytest.mark.parametrize("sidecar", [True], indirect=True)
+def test_the_core_exits_cleanly_when_the_parent_pipe_closes(sidecar: Sidecar) -> None:
+    """A shell that dies without stopping the core (Ctrl+C on ``tauri dev``) closes the pipe."""
+    port = sidecar.await_port()
+    assert httpx.get(f"http://127.0.0.1:{port}/health", timeout=5).status_code == 200
+
+    assert sidecar.process.stdin is not None
+    sidecar.process.stdin.close()
+
+    returncode = sidecar.process.wait(timeout=EXIT_TIMEOUT)
+    assert returncode == 0
+    for thread in sidecar._threads:
+        thread.join(timeout=5)
+    assert "the parent process is gone" in sidecar.stderr
+    assert "allice-core stopped" in sidecar.stderr  # the lifespan shutdown ran

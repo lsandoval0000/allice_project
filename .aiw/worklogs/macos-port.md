@@ -25,3 +25,14 @@ HUMAN / pending:
 - macOS: `pnpm tauri dev` end-to-end, Quit leaves no `allice_core` process, `kill -9` restart.
 - Windows: cargo fmt/clippy/test, `uv sync` (onnxruntime-gpu), overlay toggle / drag / caret
   hand-back unchanged, Quit leaves no python.exe.
+
+## 2026-10-27 — Orphaned cores after Ctrl+C on `tauri dev` (macOS)
+
+- Symptom: `allice_core.main` processes reparented to launchd (ppid 1, own pgid) piling up.
+- Cause: Ctrl+C sends SIGINT to the terminal's foreground group; the shell dies without
+  `RunEvent::Exit`, and the core — in its own process group since PRP 001 (`process_group(0)`
+  for `killpg`) — never gets the signal. Windows is covered by the job object.
+- Fix: the shell spawns the core with a piped stdin it never writes to (+ `ALLICE_PARENT_PIPE=1`);
+  `main.watch_parent_pipe` triggers uvicorn's graceful shutdown on EOF. Works through `uv run`.
+- Verified: process-level test (close the pipe ⇒ exit 0, lifespan ran) and a manual `kill -9` of
+  the parent ⇒ uv + python gone in ~1 s.

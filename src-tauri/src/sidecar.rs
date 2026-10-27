@@ -461,12 +461,20 @@ fn abandon(child: &mut Child, job: Option<&Job>) {
     let _ = child.wait();
 }
 
+/// Tells the core that stdin is the parent-liveness pipe (see [`spawn`]).
+const PARENT_PIPE_ENV: &str = "ALLICE_PARENT_PIPE";
+
 fn spawn(core_dir: &Path) -> Result<Child, String> {
     let mut command = Command::new("uv");
     command
         .args(ENTRY_ARGS)
         .current_dir(core_dir)
-        .stdin(Stdio::null())
+        // A pipe nobody writes to: it stays open exactly as long as this process (the write end
+        // lives in `Child` until it is dropped), so when the shell dies in any way — Ctrl+C on
+        // `tauri dev`, a crash, SIGKILL — the core reads EOF and shuts itself down. Covers the
+        // exits that skip `RunEvent::Exit`; on Windows the job object already does this.
+        .stdin(Stdio::piped())
+        .env(PARENT_PIPE_ENV, "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

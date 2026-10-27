@@ -15,11 +15,14 @@ by :mod:`allice_core` on import.
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import socket
 import sys
+import threading
+from collections.abc import Callable
 from types import FrameType
-from typing import Final
+from typing import BinaryIO, Final
 
 import uvicorn
 
@@ -69,6 +72,32 @@ def _install_extra_signal_handlers(server: uvicorn.Server) -> None:
     signal.signal(sighup, _request_exit)
 
 
+#: Set by the Rust shell: stdin is a pipe it never writes to and holds open while it lives.
+PARENT_PIPE_ENV = "ALLICE_PARENT_PIPE"
+
+
+def watch_parent_pipe(stream: BinaryIO, on_exit: Callable[[], None]) -> threading.Thread:
+    """Call ``on_exit`` once ``stream`` reaches EOF — i.e. the shell that owns it is gone.
+
+    This is how the core notices a parent that died without stopping it (Ctrl+C on
+    ``tauri dev``, a crash, SIGKILL): the kernel closes the pipe's write end with the process.
+    Anything written to the pipe is ignored.
+    """
+
+    def _drain() -> None:
+        try:
+            while stream.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass  # A closed or broken stdin means the same thing: the parent is gone.
+        logger.info("the parent process is gone; shutting down")
+        on_exit()
+
+    thread = threading.Thread(target=_drain, name="allice-parent-pipe", daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> int:
     """Run the sidecar until it is asked to stop."""
     # stderr only: stdout is the port-handshake channel.
@@ -89,6 +118,12 @@ def main() -> int:
         )
     )
     _install_extra_signal_handlers(server)
+    if os.environ.get(PARENT_PIPE_ENV) == "1":
+
+        def _request_exit() -> None:
+            server.should_exit = True
+
+        watch_parent_pipe(sys.stdin.buffer, _request_exit)
 
     print(f"{PORT_MARKER}{port}", flush=True)
     logger.info("allice-core listening on http://%s:%s", HOST, port)
