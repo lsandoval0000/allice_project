@@ -1,13 +1,23 @@
 /**
- * Models tab: the three per-modality pickers plus the catalog sync controls.
+ * Models tab: a provider and a model for each of the three slots, plus the opencode-go catalog
+ * sync controls (GR-007).
  *
  * Every control writes immediately — there is no Save button — and a failed write rolls the
- * widget back to the persisted value, so what the UI shows is always what is on disk.
+ * widget back to the persisted value, so what the UI shows is always what is on disk. A slot's
+ * provider and model are written together, in one save, so the document never pairs a provider
+ * with another provider's model.
  */
 
 import { activeCatalog, hasSyncedCatalog, type ModelInfo } from "../../../shared/catalog";
+import {
+  EXTRA_PROVIDER_IDS,
+  isProviderId,
+  PROVIDER_META,
+  type ProviderId,
+} from "../../../shared/providers";
 import type { Settings } from "../../../shared/settings";
 import { h, messageOf, toast } from "../dom";
+import { announceProvidersChanged } from "../keyStatus";
 import type { SettingsSession } from "../session";
 import { autoSyncIfDue, syncCatalog } from "./catalogSync";
 
@@ -64,12 +74,94 @@ export function catalogSummary(settings: Settings): string {
   return `Synced catalog · ${catalog.length} models · last sync ${formatSyncedAt(cache.syncedAt)}`;
 }
 
-/** `endpoint-style · modality` for the selected id, or an explicit warning when unknown. */
-export function describeModel(catalog: readonly ModelInfo[], id: string): string {
+/**
+ * `endpoint-style · modality` for the selected id, or an explicit note when it is unknown.
+ *
+ * opencode-go needs the id in its catalog to route it; every other provider takes an id as typed.
+ */
+export function describeModel(
+  catalog: readonly ModelInfo[],
+  id: string,
+  provider: ProviderId = "opencode",
+): string {
   const model = catalog.find((entry) => entry.id === id);
-  return model === undefined
+  if (model !== undefined) {
+    return `${model.endpointStyle} · ${model.modality}`;
+  }
+  return provider === "opencode"
     ? "Not in the active catalog — requests will fail until it is synced back."
-    : `${model.endpointStyle} · ${model.modality}`;
+    : `Not in the synced ${PROVIDER_META[provider].label} list — sent to the provider as typed.`;
+}
+
+/** The model list a slot shows for `provider`: opencode's active catalog, or the synced list. */
+export function catalogFor(settings: Settings, provider: ProviderId): readonly ModelInfo[] {
+  return provider === "opencode"
+    ? activeCatalog(settings)
+    : settings.providers[provider].catalog.models;
+}
+
+/**
+ * Providers a slot can pick: opencode-go, every enabled provider, and the current one even when
+ * it was switched off since — a saved choice is never silently hidden.
+ */
+export function providerOptions(settings: Settings, current: ProviderId): PickerOption[] {
+  const ids: ProviderId[] = [
+    "opencode",
+    ...EXTRA_PROVIDER_IDS.filter((id) => settings.providers[id].enabled || id === current),
+  ];
+  return ids.map((id) => ({
+    value: id,
+    label:
+      id !== "opencode" && !settings.providers[id].enabled
+        ? `${PROVIDER_META[id].label} (disabled)`
+        : PROVIDER_META[id].label,
+  }));
+}
+
+/**
+ * The model a slot falls to when its provider changes: the previous id if the new list has it,
+ * a vision model for the vision slot, otherwise the first entry. An empty list keeps `previous`
+ * (flagged in the picker) until the provider is synced or an id is typed.
+ */
+export function defaultModelFor(
+  catalog: readonly ModelInfo[],
+  role: ModelRole,
+  previous: string,
+): string {
+  if (catalog.some((model) => model.id === previous)) {
+    return previous;
+  }
+  const preferred =
+    role === "vision" ? catalog.find((model) => model.modality === "vision") : undefined;
+  return preferred?.id ?? catalog[0]?.id ?? previous;
+}
+
+export interface OptionGroup {
+  /** `""` for the ungrouped case. */
+  readonly label: string;
+  readonly options: readonly PickerOption[];
+}
+
+/** Lists longer than this are split into `<optgroup>`s by their `vendor/` prefix. */
+export const GROUP_THRESHOLD = 40;
+
+/**
+ * Groups a long list (OpenRouter publishes hundreds of `vendor/model` ids) by prefix so the
+ * picker stays scannable. Short lists, and ids without a prefix, are left as one flat group.
+ */
+export function groupOptions(options: readonly PickerOption[]): OptionGroup[] {
+  if (options.length <= GROUP_THRESHOLD) {
+    return [{ label: "", options }];
+  }
+  const groups = new Map<string, PickerOption[]>();
+  for (const option of options) {
+    const slash = option.value.indexOf("/");
+    const label = slash > 0 ? option.value.slice(0, slash) : "other";
+    const group = groups.get(label) ?? [];
+    group.push(option);
+    groups.set(label, group);
+  }
+  return Array.from(groups, ([label, grouped]) => ({ label, options: grouped }));
 }
 
 export interface ModelsTabOptions {
@@ -83,20 +175,24 @@ export function renderModelsTab(
   options: ModelsTabOptions = {},
 ): void {
   const settings = session.settings;
-  const catalog = activeCatalog(settings);
+  const rerender = (): void => {
+    if (panel.isConnected) {
+      renderModelsTab(panel, session);
+    }
+  };
 
   const header = h("header", { class: "panel__header" }, [
     h("h2", { class: "panel__title", text: "Models" }),
     h("p", {
       class: "panel__subtitle",
-      text: "Which opencode-go model answers for each modality. Changes are saved immediately.",
+      text: "Which provider and model answer for each modality. Enable more providers in the Providers tab. Changes are saved immediately.",
     }),
   ]);
 
   const pickers = h(
     "div",
     { class: "stack" },
-    MODEL_ROLES.map((role) => modelField(session, role, catalog)),
+    MODEL_ROLES.map((role) => modelField(session, role, rerender)),
   );
 
   const syncStatus = h("p", { class: "hint", text: catalogSummary(settings) });
@@ -155,10 +251,10 @@ export function renderModelsTab(
   });
 
   const catalogSection = h("section", { class: "card" }, [
-    h("h3", { class: "card__title", text: "Catalog" }),
+    h("h3", { class: "card__title", text: "opencode-go catalog" }),
     h("p", {
       class: "hint",
-      text: "The bundled 23-model list is the offline fallback. A sync caches the live opencode-go catalog and takes precedence until it is cleared.",
+      text: "The bundled 23-model list is the offline fallback. A sync caches the live opencode-go catalog and takes precedence until it is cleared. Other providers sync from the Providers tab.",
     }),
     syncStatus,
     h("div", { class: "row" }, [syncButton]),
@@ -187,22 +283,115 @@ export function renderModelsTab(
   }
 }
 
-function modelField(
-  session: SettingsSession,
-  role: ModelRole,
+function fillModelSelect(
+  select: HTMLSelectElement,
   catalog: readonly ModelInfo[],
-): HTMLElement {
-  const selected = session.settings.models[role];
-  const select = h("select", { class: "select", attrs: { id: `model-${role}` } });
-  for (const option of pickerOptions(catalog, selected)) {
-    select.append(h("option", { text: option.label, attrs: { value: option.value } }));
+  selected: string,
+): void {
+  for (const group of groupOptions(pickerOptions(catalog, selected))) {
+    const items = group.options.map((option) =>
+      h("option", { text: option.label, attrs: { value: option.value } }),
+    );
+    if (group.label === "") {
+      select.append(...items);
+    } else {
+      select.append(h("optgroup", { attrs: { label: group.label } }, items));
+    }
   }
   select.value = selected;
+}
 
-  const meta = h("p", { class: "hint", text: describeModel(catalog, selected) });
+function modelField(session: SettingsSession, role: ModelRole, rerender: () => void): HTMLElement {
+  const settings = session.settings;
+  const provider = settings.models.providers[role];
+  const selected = settings.models[role];
+  const catalog = catalogFor(settings, provider);
+
+  const providerSelect = h("select", {
+    class: "select",
+    attrs: { id: `provider-${role}`, "aria-label": `${MODEL_ROLE_LABELS[role]} provider` },
+  });
+  for (const option of providerOptions(settings, provider)) {
+    providerSelect.append(h("option", { text: option.label, attrs: { value: option.value } }));
+  }
+  providerSelect.value = provider;
+
+  const select = h("select", { class: "select", attrs: { id: `model-${role}` } });
+  fillModelSelect(select, catalog, selected);
+
+  const meta = h("p", { class: "hint", text: describeModel(catalog, selected, provider) });
+  if (provider !== "opencode" && catalog.length === 0) {
+    meta.textContent = `No ${PROVIDER_META[provider].label} models synced yet — sync them in the Providers tab, or enter an id.`;
+  }
+
+  providerSelect.addEventListener("change", () => {
+    const next = providerSelect.value;
+    if (!isProviderId(next)) {
+      providerSelect.value = provider;
+      return;
+    }
+    const model = defaultModelFor(catalogFor(session.settings, next), role, selected);
+    void chooseSlot(session, role, next, model).then((saved) => {
+      if (saved) {
+        rerender();
+      } else {
+        providerSelect.value = provider;
+      }
+    });
+  });
 
   select.addEventListener("change", () => {
-    void chooseModel(session, role, select, meta);
+    const previous = session.settings.models[role];
+    void chooseSlot(session, role, provider, select.value).then((saved) => {
+      if (saved) {
+        meta.textContent = describeModel(
+          catalogFor(session.settings, provider),
+          select.value,
+          provider,
+        );
+      } else {
+        select.value = previous;
+      }
+    });
+  });
+
+  // "Other id…": a model the list does not have (a new release, a local tag not yet synced).
+  const custom = h("input", {
+    class: "input",
+    attrs: {
+      type: "text",
+      id: `model-${role}-custom`,
+      placeholder: "model id, e.g. provider/model-name",
+      autocomplete: "off",
+      spellcheck: "false",
+      "aria-label": `${MODEL_ROLE_LABELS[role]} id`,
+    },
+  });
+  const customRow = h("div", { class: "row" }, [custom]);
+  customRow.hidden = true;
+  const otherButton = h("button", {
+    class: "button",
+    text: "Other id…",
+    attrs: { type: "button", "aria-controls": custom.id, "aria-expanded": "false" },
+  });
+  otherButton.addEventListener("click", () => {
+    customRow.hidden = !customRow.hidden;
+    otherButton.setAttribute("aria-expanded", customRow.hidden ? "false" : "true");
+    if (!customRow.hidden) {
+      custom.value = session.settings.models[role];
+      custom.focus();
+    }
+  });
+  custom.addEventListener("change", () => {
+    const id = custom.value.trim();
+    if (id.length === 0 || id === session.settings.models[role]) {
+      return;
+    }
+    void chooseSlot(session, role, provider, id).then((saved) => {
+      if (saved) {
+        rerender();
+      }
+    });
   });
 
   return h("div", { class: "field" }, [
@@ -211,33 +400,39 @@ function modelField(
       text: MODEL_ROLE_LABELS[role],
       attrs: { for: select.id },
     }),
-    select,
+    h("div", { class: "row row--picker" }, [providerSelect, select, otherButton]),
+    customRow,
     meta,
   ]);
 }
 
-async function chooseModel(
+/** Writes a slot's provider and model in one save; resolves `false` (and says why) on failure. */
+async function chooseSlot(
   session: SettingsSession,
   role: ModelRole,
-  select: HTMLSelectElement,
-  meta: HTMLElement,
-): Promise<void> {
-  const previous = session.settings.models[role];
+  provider: ProviderId,
+  model: string,
+): Promise<boolean> {
+  const current = session.settings.models;
   const next: Settings = {
     ...session.settings,
-    models: { ...session.settings.models, [role]: select.value },
+    models: { ...current, [role]: model, providers: { ...current.providers, [role]: provider } },
   };
   try {
     await session.persist(next);
-    meta.textContent = describeModel(activeCatalog(session.settings), select.value);
-    toast(`${MODEL_ROLE_LABELS[role]} set to ${select.value}.`, "success");
   } catch (error) {
-    select.value = previous;
     toast(
       `Could not save the ${MODEL_ROLE_LABELS[role].toLowerCase()} (${messageOf(error)}).`,
       "error",
     );
+    return false;
   }
+  const label = provider === "opencode" ? model : `${PROVIDER_META[provider].label} · ${model}`;
+  toast(`${MODEL_ROLE_LABELS[role]} set to ${label}.`, "success");
+  if (role === "chat" && provider !== current.providers.chat) {
+    announceProvidersChanged();
+  }
+  return true;
 }
 
 /** Writes a catalog option (auto-sync flag or interval) and reverts the widget on failure. */

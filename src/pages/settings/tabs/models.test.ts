@@ -2,7 +2,17 @@ import { describe, expect, it } from "vitest";
 
 import { DEFAULT_CATALOG } from "../../../shared/catalog";
 import { defaultSettings, type Settings } from "../../../shared/settings";
-import { catalogSummary, describeModel, formatSyncedAt, pickerOptions } from "./models";
+import {
+  catalogFor,
+  catalogSummary,
+  defaultModelFor,
+  describeModel,
+  formatSyncedAt,
+  GROUP_THRESHOLD,
+  groupOptions,
+  pickerOptions,
+  providerOptions,
+} from "./models";
 
 describe("pickerOptions", () => {
   it("offers the whole active catalog in catalog order", () => {
@@ -80,5 +90,83 @@ describe("formatSyncedAt", () => {
   it("labels the missing and broken cases", () => {
     expect(formatSyncedAt(null)).toBe("never");
     expect(formatSyncedAt("not a date")).toBe("unknown");
+  });
+});
+
+describe("provider-aware pickers", () => {
+  const synced = [
+    { id: "llama3.2:3b", modality: "text", endpointStyle: "openai-completions" },
+    { id: "llava:7b", modality: "vision", endpointStyle: "openai-completions" },
+  ] as const;
+
+  function withOllama(enabled: boolean): Settings {
+    const settings = defaultSettings();
+    settings.providers.ollama = {
+      enabled,
+      catalog: {
+        ...settings.providers.ollama.catalog,
+        models: [...synced],
+        syncedAt: "2026-10-27T10:00:00Z",
+      },
+    };
+    return settings;
+  }
+
+  it("reads opencode's active catalog and every other provider's synced list", () => {
+    const settings = withOllama(true);
+    expect(catalogFor(settings, "opencode")).toBe(DEFAULT_CATALOG);
+    expect(catalogFor(settings, "ollama").map((model) => model.id)).toEqual([
+      "llama3.2:3b",
+      "llava:7b",
+    ]);
+    expect(catalogFor(settings, "openai")).toEqual([]);
+  });
+
+  it("offers opencode plus the enabled providers", () => {
+    expect(providerOptions(withOllama(true), "opencode").map((option) => option.value)).toEqual([
+      "opencode",
+      "ollama",
+    ]);
+    expect(providerOptions(defaultSettings(), "opencode").map((option) => option.value)).toEqual([
+      "opencode",
+    ]);
+  });
+
+  it("keeps a disabled provider visible while a slot still uses it", () => {
+    const options = providerOptions(withOllama(false), "ollama");
+    expect(options.map((option) => option.value)).toEqual(["opencode", "ollama"]);
+    expect(options[1]?.label).toBe("Ollama (disabled)");
+  });
+
+  it("chooses a sensible model when the provider changes", () => {
+    expect(defaultModelFor(synced, "chat", "glm-5.3")).toBe("llama3.2:3b");
+    expect(defaultModelFor(synced, "vision", "glm-5.3")).toBe("llava:7b");
+    expect(defaultModelFor(synced, "chat", "llava:7b")).toBe("llava:7b");
+    expect(defaultModelFor([], "chat", "glm-5.3")).toBe("glm-5.3");
+  });
+
+  it("lets any provider but opencode take an id as typed", () => {
+    expect(describeModel([], "gpt-9", "openai")).toContain("sent to the provider as typed");
+    expect(describeModel([], "gpt-9")).toContain("Not in the active catalog");
+  });
+
+  it("groups long lists by vendor prefix and leaves short ones flat", () => {
+    const short = pickerOptions(DEFAULT_CATALOG, "");
+    expect(groupOptions(short)).toEqual([{ label: "", options: short }]);
+
+    const ids = Array.from({ length: GROUP_THRESHOLD + 1 }, (_, index) =>
+      index % 2 === 0 ? `anthropic/model-${index}` : `openai/model-${index}`,
+    );
+    const long = pickerOptions(
+      ids.map((id) => ({
+        id,
+        modality: "text" as const,
+        endpointStyle: "openai-completions" as const,
+      })),
+      "bare-id",
+    );
+    const groups = groupOptions(long);
+    expect(groups.map((group) => group.label)).toEqual(["anthropic", "openai", "other"]);
+    expect(groups.reduce((total, group) => total + group.options.length, 0)).toBe(long.length);
   });
 });

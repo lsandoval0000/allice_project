@@ -21,8 +21,8 @@ interface Invocation {
 interface StubOptions {
   readonly settings: Settings;
   readonly failHttp?: boolean;
-  /** Value the Rust `key_status` command reports; the real command reads the process env. */
-  readonly keyPresent?: boolean;
+  /** Where the opencode-go key comes from in `GET /providers` (`null` = not configured). */
+  readonly keySource?: "env" | "keychain" | null;
   /** Port the Rust `get_sidecar_port` command reports for the Voice tab. */
   readonly sidecarPort?: number | null;
   readonly audioDevices?: unknown;
@@ -117,8 +117,6 @@ function installTauriStub(options: StubOptions): Invocation[] {
           };
         case "settings_quarantine":
           return null;
-        case "key_status":
-          return options.keyPresent === true;
         case "get_sidecar_port":
           return options.sidecarPort === undefined ? 41234 : options.sidecarPort;
         case "apply_voice_hotkey":
@@ -147,12 +145,53 @@ function installTauriStub(options: StubOptions): Invocation[] {
   return calls;
 }
 
+const PROVIDER_LABELS: Record<string, string> = {
+  opencode: "opencode-go",
+  openrouter: "OpenRouter",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Google Gemini",
+  ollama: "Ollama",
+  lmstudio: "LM Studio",
+};
+
+/** `GET /providers` as the core answers it; only opencode-go's key state varies per test. */
+function providersPayload(keySource: "env" | "keychain" | null): unknown {
+  return {
+    providers: Object.entries(PROVIDER_LABELS).map(([id, label]) => {
+      const local = id === "ollama" || id === "lmstudio";
+      const source = id === "opencode" ? keySource : null;
+      return {
+        id,
+        label,
+        kind: local ? "local" : "cloud",
+        enabled: id === "opencode",
+        needsKey: !local,
+        configured: local || source !== null,
+        keySource: source,
+        baseUrl: "https://example.invalid",
+      };
+    }),
+  };
+}
+
 /** Mutable responses for the loopback stub; ``mount`` replaces them per test. */
-const fetchResponses: { devices: unknown; status: unknown; voices: unknown } = {
+const fetchResponses: {
+  devices: unknown;
+  status: unknown;
+  voices: unknown;
+  providers: unknown;
+  models: unknown;
+} = {
   devices: SAMPLE_DEVICES,
   status: SAMPLE_VOICE_STATUS,
   voices: SAMPLE_VOICES,
+  providers: providersPayload(null),
+  models: { models: [], fetchedAt: "2026-10-27T10:00:00.000Z" },
 };
+
+/** Every loopback request, so tests can assert what reached the core (and what did not). */
+const loopbackCalls: { url: string; method: string; body: string }[] = [];
 
 const realFetch = globalThis.fetch;
 
@@ -160,6 +199,9 @@ function installFetchStub(options: StubOptions): void {
   fetchResponses.devices = options.audioDevices ?? SAMPLE_DEVICES;
   fetchResponses.status = options.voiceStatus ?? SAMPLE_VOICE_STATUS;
   fetchResponses.voices = options.voiceCatalog ?? SAMPLE_VOICES;
+  fetchResponses.providers = providersPayload(options.keySource ?? null);
+  fetchResponses.models = { models: [], fetchedAt: "2026-10-27T10:00:00.000Z" };
+  loopbackCalls.length = 0;
 }
 
 function optionsOf(root: ParentNode, role: string): HTMLOptionElement[] {
@@ -203,6 +245,40 @@ async function mount(options: StubOptions = { settings: defaultSettings() }): Pr
 beforeAll(() => {
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = typeof input === "string" ? input : String(input);
+    const method = init?.method ?? "GET";
+    loopbackCalls.push({ url, method, body: String(init?.body ?? "") });
+    const keyRoute = /\/providers\/([a-z]+)\/key$/.exec(url);
+    if (keyRoute !== null) {
+      const id = keyRoute[1] ?? "";
+      const stored = method === "PUT";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id,
+          label: PROVIDER_LABELS[id],
+          kind: "cloud",
+          enabled: true,
+          needsKey: true,
+          configured: stored,
+          keySource: stored ? "keychain" : null,
+          baseUrl: "https://example.invalid",
+        }),
+      };
+    }
+    if (/\/providers\/[a-z]+\/models$/.test(url)) {
+      return { ok: true, status: 200, json: async () => fetchResponses.models };
+    }
+    if (/\/providers\/[a-z]+\/test$/.test(url)) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, detail: "answered with 2 models." }),
+      };
+    }
+    if (url.endsWith("/providers")) {
+      return { ok: true, status: 200, json: async () => fetchResponses.providers };
+    }
     if (url.endsWith("/voice/preview")) {
       const request = JSON.parse(String(init?.body ?? "{}")) as { voice?: string };
       return {
@@ -240,11 +316,12 @@ afterEach(() => {
 });
 
 describe("settings shell", () => {
-  it("renders the tab rail with the six planned sections", async () => {
+  it("renders the tab rail with the seven planned sections", async () => {
     const { root } = await mount();
     const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
     expect(tabs.map((tab) => tab.textContent)).toEqual([
       "Models",
+      "Providers",
       "Voice",
       "Avatar",
       "Memory",
@@ -253,7 +330,7 @@ describe("settings shell", () => {
     ]);
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
     expect(tabs[1]?.getAttribute("aria-selected")).toBe("false");
-    expect(TABS).toHaveLength(6);
+    expect(TABS).toHaveLength(7);
   });
 
   it("opens on the Models tab and names the settings file", async () => {
@@ -266,7 +343,7 @@ describe("settings shell", () => {
 
   it("renders the milestone placeholder on the remaining unimplemented tabs", async () => {
     const { root } = await mount();
-    const avatarTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[2];
+    const avatarTab = root.querySelector<HTMLElement>("#tab-avatar");
     avatarTab?.click();
     expect(root.querySelector("#settings-panel")?.textContent).toContain(
       "Configured in a later milestone.",
@@ -278,10 +355,10 @@ describe("settings shell", () => {
   });
 });
 
-describe("subscription key status", () => {
+describe("chat provider key status", () => {
   async function keyStatusNode(root: ParentNode): Promise<HTMLElement> {
     await waitFor(
-      () => root.querySelector(`#${KEY_STATUS_ID}`)?.textContent !== "checking subscription key…",
+      () => root.querySelector(`#${KEY_STATUS_ID}`)?.textContent !== "checking provider key…",
       "key status",
     );
     const node = root.querySelector<HTMLElement>(`#${KEY_STATUS_ID}`);
@@ -291,29 +368,38 @@ describe("subscription key status", () => {
     return node;
   }
 
-  it("warns in amber when the key is not configured", async () => {
-    const { root } = await mount({ settings: defaultSettings(), keyPresent: false });
+  it("warns in amber when the chat provider has no key", async () => {
+    const { root } = await mount({ settings: defaultSettings(), keySource: null });
     const node = await keyStatusNode(root);
 
     expect(node.className).toContain("key-status--missing");
-    expect(node.className).not.toContain("key-status--present");
-    expect(node.textContent).toContain("subscription key missing");
+    expect(node.textContent).toContain("opencode-go key missing");
     expect(node.textContent).toContain("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY");
   });
 
   it("confirms the key in green when it is present, without a value", async () => {
-    const { root } = await mount({ settings: defaultSettings(), keyPresent: true });
+    const { root } = await mount({ settings: defaultSettings(), keySource: "keychain" });
     const node = await keyStatusNode(root);
 
     expect(node.className).toContain("key-status--present");
-    expect(node.textContent).toBe("subscription key detected");
+    expect(node.textContent).toBe("opencode-go key detected");
   });
 
-  it("asks the backend once per settings window", async () => {
-    const { root, calls } = await mount({ settings: defaultSettings(), keyPresent: true });
-    await keyStatusNode(root);
+  it("follows the chat slot's provider", async () => {
+    const settings = defaultSettings();
+    settings.models.providers.chat = "ollama";
+    const { root } = await mount({ settings });
+    const node = await keyStatusNode(root);
 
-    expect(calls.filter((call) => call.cmd === "key_status")).toHaveLength(1);
+    expect(node.textContent).toBe("Ollama runs locally — no key needed");
+  });
+
+  it("says the core is down instead of guessing", async () => {
+    const { root } = await mount({ settings: defaultSettings(), sidecarPort: null });
+    const node = await keyStatusNode(root);
+
+    expect(node.className).toContain("key-status--unknown");
+    expect(node.textContent).toContain("not running");
   });
 });
 
@@ -397,6 +483,57 @@ describe("model selection persistence", () => {
     expect(calls.filter((call) => call.cmd === "plugin:store|set")).toHaveLength(8);
   });
 
+  it("switches a slot's provider and model in one write", async () => {
+    const settings = defaultSettings();
+    settings.providers.ollama = {
+      enabled: true,
+      catalog: {
+        ...settings.providers.ollama.catalog,
+        models: [{ id: "llama3.2:3b", modality: "text", endpointStyle: "openai-completions" }],
+        syncedAt: "2026-10-27T10:00:00.000Z",
+      },
+    };
+    const { root, calls } = await mount({ settings });
+
+    const provider = root.querySelector("#provider-chat") as HTMLSelectElement;
+    expect(Array.from(provider.options).map((option) => option.value)).toEqual([
+      "opencode",
+      "ollama",
+    ]);
+    provider.value = "ollama";
+    provider.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await waitFor(() => calls.some((call) => call.cmd === "plugin:store|save"), "store save");
+    const modelsWrite = calls.find(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "models",
+    );
+    expect(modelsWrite?.args.value).toMatchObject({
+      chat: "llama3.2:3b",
+      providers: { chat: "ollama", vision: "opencode", utility: "opencode" },
+    });
+    await waitFor(() => pickerValue(root, "chat") === "llama3.2:3b", "re-rendered picker");
+    expect(optionsOf(root, "chat").map((option) => option.value)).toEqual(["llama3.2:3b"]);
+  });
+
+  it("accepts a model id typed by hand", async () => {
+    const { root, calls } = await mount();
+    const other = Array.from(root.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.getAttribute("aria-controls") === "model-utility-custom",
+    );
+    other?.click();
+    const input = root.querySelector("#model-utility-custom") as HTMLInputElement;
+    input.value = "  brand-new-model  ";
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+
+    await waitFor(() => calls.some((call) => call.cmd === "plugin:store|save"), "store save");
+    const modelsWrite = calls.find(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "models",
+    );
+    expect((modelsWrite?.args.value as { utility: string } | undefined)?.utility).toBe(
+      "brand-new-model",
+    );
+  });
+
   it("reports a save failure and rolls the picker back", async () => {
     const { root } = await mount();
     const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: unknown } })
@@ -456,9 +593,160 @@ describe("catalog sync button", () => {
   });
 });
 
+describe("providers tab", () => {
+  const SECRET = "sk-or-v1-secret-value";
+
+  function openProvidersTab(root: ParentNode): void {
+    root.querySelector<HTMLElement>("#tab-providers")?.click();
+  }
+
+  it("renders a card per provider with its state from the core", async () => {
+    const { root } = await mount({ settings: defaultSettings(), keySource: "env" });
+    openProvidersTab(root);
+
+    const cards = Array.from(root.querySelectorAll<HTMLElement>(".provider-card"));
+    expect(cards.map((card) => card.id)).toEqual([
+      "provider-opencode",
+      "provider-openrouter",
+      "provider-openai",
+      "provider-anthropic",
+      "provider-gemini",
+      "provider-ollama",
+      "provider-lmstudio",
+    ]);
+    await waitFor(
+      () =>
+        root.querySelector("#provider-opencode .provider-state")?.textContent ===
+        "Key in environment",
+      "opencode state",
+    );
+    expect(root.querySelector("#provider-openrouter .provider-state")?.textContent).toBe("No key");
+    expect(root.querySelector("#provider-ollama .provider-state")?.textContent).toBe(
+      "Local · no key needed",
+    );
+    // Local providers take no key at all.
+    expect(root.querySelector("#provider-ollama-key")).toBeNull();
+    expect(root.querySelector("#provider-openai-key")?.getAttribute("type")).toBe("password");
+  });
+
+  it("sends a key to the core only, clears the field and never writes it to settings", async () => {
+    const { root, calls } = await mount();
+    openProvidersTab(root);
+
+    const input = root.querySelector("#provider-openrouter-key") as HTMLInputElement;
+    input.value = SECRET;
+    const save = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("#provider-openrouter button"),
+    ).find((button) => button.textContent === "Save key");
+    save?.click();
+
+    expect(input.value).toBe("");
+    await waitFor(
+      () =>
+        root.querySelector("#provider-openrouter .provider-state")?.textContent ===
+        "Key in keychain",
+      "keychain state",
+    );
+    const put = loopbackCalls.find((call) => call.method === "PUT");
+    expect(put?.url).toBe("http://127.0.0.1:41234/providers/openrouter/key");
+    expect(JSON.parse(put?.body ?? "{}")).toEqual({ key: SECRET });
+    expect(loopbackCalls.filter((call) => call.body.includes(SECRET))).toHaveLength(1);
+    expect(JSON.stringify(calls)).not.toContain(SECRET);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+  });
+
+  it("enables a provider and offers it in the model pickers", async () => {
+    const { root, calls } = await mount();
+    openProvidersTab(root);
+
+    const enabled = root.querySelector("#provider-gemini-enabled") as HTMLInputElement;
+    enabled.checked = true;
+    enabled.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => calls.some((call) => call.cmd === "plugin:store|save"), "store save");
+
+    const write = calls.find(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "providers",
+    );
+    expect(
+      (write?.args.value as Record<string, { enabled: boolean }> | undefined)?.gemini?.enabled,
+    ).toBe(true);
+
+    root.querySelector<HTMLElement>("#tab-models")?.click();
+    const provider = root.querySelector("#provider-chat") as HTMLSelectElement;
+    expect(Array.from(provider.options).map((option) => option.value)).toEqual([
+      "opencode",
+      "gemini",
+    ]);
+  });
+
+  it("stores a synced model list in the provider's section", async () => {
+    const { root, calls } = await mount();
+    openProvidersTab(root);
+    fetchResponses.models = {
+      models: [
+        { id: "llava:7b", modality: "vision" },
+        { id: "llama3.2:3b", modality: "text" },
+      ],
+      fetchedAt: "2026-10-27T10:00:00.000Z",
+    };
+
+    const sync = Array.from(
+      root.querySelectorAll<HTMLButtonElement>("#provider-ollama button"),
+    ).find((button) => button.textContent === "Sync models");
+    sync?.click();
+    await waitFor(() => calls.some((call) => call.cmd === "plugin:store|save"), "store save");
+
+    const write = calls.find(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "providers",
+    );
+    const ollama = (
+      write?.args.value as
+        | Record<string, { catalog: { models: unknown[]; syncedAt: string } }>
+        | undefined
+    )?.ollama;
+    expect(ollama?.catalog.models).toEqual([
+      { id: "llava:7b", modality: "vision", endpointStyle: "openai-completions" },
+      { id: "llama3.2:3b", modality: "text", endpointStyle: "openai-completions" },
+    ]);
+    expect(ollama?.catalog.syncedAt).toBe("2026-10-27T10:00:00.000Z");
+    await waitFor(
+      () => root.querySelector("#provider-ollama-result")?.textContent === "Synced 2 models.",
+      "sync result",
+    );
+  });
+
+  it("rejects a base URL that is not http(s) and keeps the saved one", async () => {
+    const { root, calls } = await mount();
+    openProvidersTab(root);
+
+    const url = root.querySelector("#provider-lmstudio-base-url") as HTMLInputElement;
+    url.value = "ftp://nas.local";
+    url.dispatchEvent(new Event("change", { bubbles: true }));
+
+    expect(url.value).toBe("");
+    expect(document.querySelector(".toast--error")?.textContent).toContain("http://");
+    expect(calls.some((call) => call.cmd === "plugin:store|save")).toBe(false);
+  });
+
+  it("stays usable when the core is not running", async () => {
+    const { root } = await mount({ settings: defaultSettings(), sidecarPort: null });
+    openProvidersTab(root);
+
+    await waitFor(
+      () => root.querySelector(".panel .banner--warning")?.hasAttribute("hidden") === false,
+      "notice",
+    );
+    expect(root.querySelector(".panel .banner--warning")?.textContent).toContain("not running");
+    expect(root.querySelector("#provider-openai .provider-state")?.textContent).toBe(
+      "Status unavailable",
+    );
+    expect(root.querySelector("#provider-gemini-enabled")).not.toBeNull();
+  });
+});
+
 describe("voice tab", () => {
   function openVoiceTab(root: ParentNode): void {
-    root.querySelectorAll<HTMLElement>('[role="tab"]')[1]?.click();
+    root.querySelector<HTMLElement>("#tab-voice")?.click();
   }
 
   function voiceWrite(calls: Invocation[]): Record<string, unknown> | undefined {

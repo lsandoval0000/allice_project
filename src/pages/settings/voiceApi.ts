@@ -252,7 +252,8 @@ export function parseVoiceCatalog(value: unknown): VoiceCatalog {
   };
 }
 
-async function defaultDiscoverPort(): Promise<number | null> {
+/** Asks the shell for the sidecar port; `null` while it is starting (or outside Tauri). */
+export async function discoverSidecarPort(): Promise<number | null> {
   try {
     const { invoke } = await import("@tauri-apps/api/core");
     const port = await invoke<number | null>(SIDECAR_PORT_COMMAND);
@@ -272,7 +273,7 @@ async function getJson(
 ): Promise<
   { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly detail: string }
 > {
-  const discover = deps.discoverPort ?? defaultDiscoverPort;
+  const discover = deps.discoverPort ?? discoverSidecarPort;
   const fetchImpl = deps.fetch ?? defaultFetch;
   const port = await discover();
   if (port === null) {
@@ -339,7 +340,7 @@ export interface PreviewDeps {
  * the reason and leaves the saved setting alone.
  */
 export async function previewVoice(voice: string, deps: PreviewDeps = {}): Promise<PreviewResult> {
-  const discover = deps.discoverPort ?? defaultDiscoverPort;
+  const discover = deps.discoverPort ?? discoverSidecarPort;
   const post =
     deps.post ??
     (async (url: string, body: unknown) =>

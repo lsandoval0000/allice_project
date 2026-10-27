@@ -64,3 +64,22 @@ Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 454 passed + 1 pre-ex
 
 Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 466 passed + 1 pre-existing ·
 `-m live` 10 skipped.
+
+## 2026-10-27 — PRP 005 providers Settings UI
+
+- `providersApi.ts`: loopback client for `/providers` (list, key PUT/DELETE, test, models) —
+  never throws, port asked per call, errors from the core's redacted `detail` or the status code.
+- `tabs/providers.ts`: a card per provider (state pill, enable switch, write-only key, base URL
+  with http(s) validation, test, sync → `providers.<id>.catalog` in one save; opencode keeps
+  `catalogSync`). The key field is cleared before the PUT resolves.
+- `tabs/models.ts`: provider select + model select per slot (written together), `<optgroup>` by
+  vendor over 40 entries, "Other id…" input, sensible default model on provider change.
+- `keyStatus.ts`: header pill follows the chat provider via `GET /providers`, refreshed on
+  `allice:providers-changed`. Rust `key_status` kept, unused by the UI.
+- Chat window unchanged: `backend.status` and the `provider:model` footer already came from core.
+- Tests: DOM proof that a key reaches only the PUT body (not the store, not the DOM), provider
+  switch writes both fields, core-down still usable.
+
+Gates (macOS): biome clean except pre-existing `SOURCE.md` · tsc clean · vitest 322 passed.
+HUMAN checks: card look on Mac/Windows; real keychain save → restart → still configured; sync +
+turn with OpenRouter and with a running Ollama.

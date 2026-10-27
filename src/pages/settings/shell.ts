@@ -1,8 +1,8 @@
 /**
  * Settings window shell: the header strip, the left tab rail and the panel host.
  *
- * The Models and Voice tabs are implemented; every other tab renders the shared placeholder. The
- * header carries the subscription-key state for the whole window. The tab rail follows the
+ * The Models, Providers and Voice tabs are implemented; every other tab renders the shared
+ * placeholder. The header carries the chat provider's key state for the whole window. The tab rail follows the
  * WAI-ARIA tabs pattern (vertical orientation, roving focus with the arrow keys) so it is usable
  * from the keyboard alone.
  */
@@ -12,10 +12,12 @@ import { createKeyStatus } from "./keyStatus";
 import type { SettingsSession } from "./session";
 import { renderModelsTab } from "./tabs/models";
 import { renderPlaceholderTab } from "./tabs/placeholder";
+import { renderProvidersTab } from "./tabs/providers";
 import { renderVoiceTab } from "./tabs/voice";
 
 export const TABS = [
   { id: "models", label: "Models" },
+  { id: "providers", label: "Providers" },
   { id: "voice", label: "Voice" },
   { id: "avatar", label: "Avatar" },
   { id: "memory", label: "Memory" },
@@ -59,6 +61,10 @@ export function renderSettingsShell(root: HTMLElement, session: SettingsSession)
     if (id === "models") {
       renderModelsTab(panel, session, { autoSync: !modelsRendered });
       modelsRendered = true;
+      return;
+    }
+    if (id === "providers") {
+      renderProvidersTab(panel, session);
       return;
     }
     if (id === "voice") {
@@ -114,9 +120,11 @@ export function renderSettingsShell(root: HTMLElement, session: SettingsSession)
     tablist,
   ]);
 
-  // Header strip first: the subscription-key state applies to the whole window, so it is
+  // Header strip first: the chat provider's key state applies to the whole window, so it is
   // rendered above every tab rather than inside one.
-  const children: (Node | string)[] = [createKeyStatus()];
+  const children: (Node | string)[] = [
+    createKeyStatus(() => session.settings.models.providers.chat),
+  ];
   if (session.problem !== null) {
     children.push(
       h("p", {

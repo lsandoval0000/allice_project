@@ -31,6 +31,8 @@ export interface ProviderMeta {
   readonly label: string;
   readonly kind: "cloud" | "local";
   readonly needsKey: boolean;
+  /** The environment variable that overrides the keychain; `null` for keyless providers. */
+  readonly keyEnv: string | null;
   readonly defaultBaseUrl: string;
 }
 
@@ -39,42 +41,49 @@ export const PROVIDER_META: Readonly<Record<ProviderId, ProviderMeta>> = Object.
     label: "opencode-go",
     kind: "cloud",
     needsKey: true,
+    keyEnv: "ALLICE_OPEN_CODE_SUBSCRIPTION_KEY",
     defaultBaseUrl: "https://opencode.ai/inference/go/openai/v1",
   },
   openrouter: {
     label: "OpenRouter",
     kind: "cloud",
     needsKey: true,
+    keyEnv: "ALLICE_OPENROUTER_API_KEY",
     defaultBaseUrl: "https://openrouter.ai/api/v1",
   },
   openai: {
     label: "OpenAI",
     kind: "cloud",
     needsKey: true,
+    keyEnv: "ALLICE_OPENAI_API_KEY",
     defaultBaseUrl: "https://api.openai.com/v1",
   },
   anthropic: {
     label: "Anthropic",
     kind: "cloud",
     needsKey: true,
+    keyEnv: "ALLICE_ANTHROPIC_API_KEY",
     defaultBaseUrl: "https://api.anthropic.com",
   },
   gemini: {
     label: "Google Gemini",
     kind: "cloud",
     needsKey: true,
+    keyEnv: "ALLICE_GEMINI_API_KEY",
     defaultBaseUrl: "https://generativelanguage.googleapis.com",
   },
   ollama: {
     label: "Ollama",
     kind: "local",
     needsKey: false,
+    keyEnv: null,
     defaultBaseUrl: "http://127.0.0.1:11434",
   },
   lmstudio: {
     label: "LM Studio",
     kind: "local",
     needsKey: false,
+    keyEnv: null,
     defaultBaseUrl: "http://127.0.0.1:1234/v1",
   },
 });

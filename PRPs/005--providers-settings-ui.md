@@ -2,7 +2,7 @@
 
 > **Version:** 1.0
 > **Created:** 2026-10-27
-> **Status:** Draft — requiere PRPs 002, 003 y 004
+> **Status:** Completed (visual check and real keychain round trip = HUMAN checks)
 > **Sub-plan:** GR-007. Serie: 002 → 003 → 004 → **005**
 > **Layers touched:** [x] Frontend (TS) · [x] Rust shell (mínimo) · [ ] Python core
 
@@ -167,5 +167,13 @@ Manual (Mac y Windows):
 - ❌ Duplicar la lista de proveedores fuera de src/shared/providers.ts
 
 ## Notes
+
+- Ejecución: `key_status` (Rust) se mantiene por compatibilidad pero la UI ya no lo llama; el
+  pill sigue al proveedor del chat vía `GET /providers` y se refresca con el evento
+  `allice:providers-changed`.
+- Tareas 4–5 del chat no requirieron código: el core ya publica `backend.status` por proveedor y
+  `reply.start.model` como `proveedor:modelo` (PRPs 002/003).
+- "Otro id…" es un botón que despliega un input (no una opción del select), para no mezclar
+  valores centinela con ids reales.
 
 - Confianza: **7/10** — el riesgo es de UX (catálogos grandes, estados intermedios), no técnico.

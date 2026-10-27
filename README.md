@@ -237,21 +237,31 @@ The settings window footer shows the resolved path and whether it is writable.
 
 ## Settings
 
-Six tabs: **Models, Voice, Avatar, Memory, Skills, Permissions**. Only Models is
-functional; the other five render "Configured in a later milestone."
+Seven tabs: **Models, Providers, Voice, Avatar, Memory, Skills, Permissions**. Models,
+Providers and Voice are functional; the rest render "Configured in a later milestone."
 
-**Models** has three pickers — chat, vision, utility — over the _active catalog_:
-the synced catalog if one is cached, otherwise the bundled default. Defaults are
-`models.chat = glm-5.3-flash`, `models.vision = gemini-4-argon-contributor`,
-`models.utility = glm-5.3-flash`. Changes persist and survive a restart, and the sidecar picks
-them up on the next turn.
+**Models** has, for each slot — chat, vision, utility — a provider picker (opencode-go plus every
+provider enabled in Providers) and a model picker over that provider's list: opencode-go's
+_active catalog_ (synced if cached, else the bundled default) or the provider's synced list.
+Lists over 40 entries are grouped by `vendor/` prefix; **Other id…** takes an id by hand. A
+slot's provider and model are saved together. Defaults are `models.chat = glm-5.3-flash`,
+`models.vision = gemini-4-argon-contributor`, `models.utility = glm-5.3-flash`, all on
+opencode-go. Changes persist and the sidecar picks them up on the next turn.
 
-**Subscribing.** The app only ever uses the opencode-go subscription; there are no
-direct Anthropic/OpenAI/Google API keys. The header pill reads
-`subscription key missing — set ALLICE_OPEN_CODE_SUBSCRIPTION_KEY and restart Allice`
-(amber) or `subscription key detected` (green). The key is reduced to a boolean when it crosses
-IPC: its value never reaches the frontend, is never logged, and is never rendered. The check
-happens when the settings page renders — there is no live watcher, hence "restart".
+**Providers** has one card per provider: its state (`No key`, `Key in environment`,
+`Key in keychain`, `Local · no key needed`, `Server not reachable`), an **Offer in the model
+pickers** switch, a write-only key field (cloud providers), a base URL override, **Test
+connection** and **Sync models**. A pasted key goes straight to `PUT /providers/{id}/key`, which
+stores it in the system keychain; the field is cleared at once and no key is ever written to
+the settings document, logged, or read back. An environment variable wins over the keychain,
+so **Delete key** only removes the stored copy. With the core down, switches and base URLs still
+save; keys, tests and syncs say the core is not running.
+
+**Key pill.** The header follows the chat slot's provider (`GET /providers`):
+`opencode-go key missing — add it in Providers or set ALLICE_OPEN_CODE_SUBSCRIPTION_KEY` (amber),
+`… key detected` (green) or `… runs locally — no key needed`. It refreshes after any key or
+provider change — no restart needed for keychain keys. (The Rust `key_status` command remains
+for compatibility; the window no longer calls it.)
 
 ## Model catalog
 
@@ -384,7 +394,7 @@ Debugging notes:
 - The bundle identifier `com.allice.app` triggers a macOS-only naming warning during
   build; it is noise on Windows.
 
-### Model providers (in progress, GR-007)
+### Model providers (GR-007)
 
 Each slot (`chat`, `vision`, `utility`) picks a provider in `models.providers` (default
 `opencode` — documents written before this change keep working unchanged) and a model id.
@@ -392,8 +402,8 @@ Keys are read from `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`, `ALLICE_OPENROUTER_API_K
 `ALLICE_OPENAI_API_KEY`, `ALLICE_ANTHROPIC_API_KEY` or `ALLICE_GEMINI_API_KEY` first, then from
 the system keychain (service `Allice`). Ollama and LM Studio need no key. opencode-go,
 OpenRouter, OpenAI, Anthropic, Gemini, Ollama and LM Studio answer turns (the reply footer
-shows `provider:model` for anything but opencode-go); the Settings UI lands in PRP 005 — until
-then pick a provider by editing `settings.json`. `uv run pytest -q -m live` runs real
+shows `provider:model` for anything but opencode-go); pick them in Settings → Providers and
+Models. `uv run pytest -q -m live` runs real
 round trips for each provider whose key is set (it spends tokens). If the keychain is unusable keys
 come from the environment only and `PUT /providers/{id}/key` answers `503`.
 

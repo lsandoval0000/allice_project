@@ -372,3 +372,53 @@ input[type="checkbox"] {
   margin: 0 0 8px;
   font-size: 18px;
 }
+
+/* --- providers ---------------------------------------------------------- */
+
+/* Provider + model pickers (and the key field) share one line; the selects take the room. */
+.row--picker {
+  align-items: center;
+}
+
+.row--picker > select,
+.row--picker > .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.row--picker > select:first-child {
+  flex: 0 0 34%;
+}
+
+.row--picker > .input:first-child {
+  flex: 1;
+}
+
+.provider-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Same shape as the header key pill, scaled down for a card. */
+.provider-state {
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.provider-state--ok {
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--success);
+}
+
+.provider-state--missing {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
+}
