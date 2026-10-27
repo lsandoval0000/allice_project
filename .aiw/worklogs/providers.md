@@ -83,3 +83,16 @@ Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 466 passed + 1 pre-ex
 Gates (macOS): biome clean except pre-existing `SOURCE.md` · tsc clean · vitest 322 passed.
 HUMAN checks: card look on Mac/Windows; real keychain save → restart → still configured; sync +
 turn with OpenRouter and with a running Ollama.
+
+## 2026-10-27 — Failed turns: timeout, one retry, plain errors
+
+- Live finding (Gemini free tier): `gemini-3.8-flash` answered 503 "high demand"; one UI turn
+  was left as an empty bubble. Cloud turns had no overall deadline.
+- `agent.py`: whole-turn deadline (cloud 120 s, local 330 s); one retry on
+  unavailable / rate-limit / server errors, only before any text was shown (honours
+  `Retry-After` up to 5 s); quota errors are not retried. Failures read as a sentence
+  ("Google Gemini is overloaded … pick another model in Settings → Models"), still redacted.
+- `chat.ts`: an error on a reply with no text fills that bubble (keeps the model footer); partial
+  text keeps the separate error bubble.
+
+Gates (macOS): ruff clean · mypy 1 pre-existing · pytest 486 + 1 pre-existing · vitest 324.

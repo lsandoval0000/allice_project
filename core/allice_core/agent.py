@@ -11,12 +11,22 @@ tag never reaches ``reply.delta``; the resolved mood is published as ``reply.moo
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic_ai import Agent
+from pydantic_ai.exceptions import (
+    ModelAPIError,
+    ModelConnectionError,
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelTimeoutError,
+    ModelUnavailableError,
+)
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from allice_core.config import Modality, Settings, SettingsProvider, load_settings
@@ -39,6 +49,7 @@ from allice_core.llm import keys
 from allice_core.llm.factory import ProviderNotAvailableError, build_model
 from allice_core.llm.mood import MoodStreamFilter, parse_mood
 from allice_core.llm.opencode import NoKeyError, RoutedModel
+from allice_core.llm.providers import PROVIDERS, ProviderSpec
 from allice_core.llm.resolver import ModelResolver
 
 __all__ = [
@@ -114,12 +125,95 @@ def _describe_failure(exc: BaseException) -> str:
     return _redact(f"{type(exc).__name__}: {detail}")[:_MAX_DETAIL]
 
 
+#: Busy/limited answers worth one more try (only before any text reached the user).
+_TRANSIENT: tuple[type[ModelAPIError], ...] = (
+    ModelUnavailableError,
+    ModelRateLimitError,
+    ModelServerError,
+)
+
+#: How long a whole turn may take before it fails visibly instead of hanging. Local servers
+#: get longer: the first turn may have to load a cold model into memory.
+CLOUD_TURN_TIMEOUT = 120.0
+LOCAL_TURN_TIMEOUT = 330.0
+
+#: Wait before the single retry; a provider's ``Retry-After`` is honoured up to the cap.
+RETRY_DELAY = 1.5
+MAX_RETRY_DELAY = 5.0
+
+
+#: ``RoutedModel.provider`` is a plain ``str``; look it up without narrowing.
+_SPECS: Mapping[str, ProviderSpec] = {key: spec for key, spec in PROVIDERS.items()}
+
+
+def _provider_label(routed: RoutedModel) -> str:
+    spec = _SPECS.get(routed.provider)
+    return spec.label if spec is not None else routed.provider
+
+
+def _turn_timeout(routed: RoutedModel) -> float:
+    spec = _SPECS.get(routed.provider)
+    return LOCAL_TURN_TIMEOUT if spec is not None and spec.kind == "local" else CLOUD_TURN_TIMEOUT
+
+
+def _explain_failure(exc: BaseException, routed: RoutedModel) -> str:
+    """What the user reads when a turn fails: the cause and what to do, then the raw detail.
+
+    Known provider conditions get a plain sentence; anything else keeps the technical text.
+    Everything goes through key redaction.
+    """
+    label = _provider_label(routed)
+    model = routed.info.id
+    status = getattr(exc, "status_code", None)
+    code = f" (HTTP {status})" if isinstance(status, int) else ""
+    if isinstance(exc, ModelQuotaExceededError):
+        text = (
+            f"{label} says the quota or credits for {model} are exhausted{code}. "
+            "Check the plan or billing, or pick another provider in Settings → Models."
+        )
+    elif isinstance(exc, ModelRateLimitError):
+        text = (
+            f"{label} rate limit reached for {model}{code}. "
+            "Wait a moment, or pick another model in Settings → Models."
+        )
+    elif isinstance(exc, ModelUnavailableError | ModelServerError):
+        text = (
+            f"{label} is overloaded or unavailable right now for {model}{code}. "
+            "Try again in a moment, or pick another model in Settings → Models."
+        )
+    elif isinstance(exc, ModelTimeoutError | TimeoutError):
+        text = (
+            f"{label} did not finish answering within {_turn_timeout(routed):.0f} s ({model}). "
+            "Try again, or pick a faster model."
+        )
+    elif isinstance(exc, ModelConnectionError):
+        text = f"Could not reach {label} ({_describe_failure(exc)})."
+    else:
+        return _describe_failure(exc)
+    return _redact(text)[:_MAX_DETAIL]
+
+
+def _retry_delay(exc: ModelAPIError, base: float) -> float:
+    after = exc.retry_after
+    return min(after, MAX_RETRY_DELAY) if after is not None and after > 0 else base
+
+
 class ChatAgent:
     """Runs chat turns and publishes their progress as bus events."""
 
-    def __init__(self, bus: EventBus, *, model_provider: ModelProvider) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        *,
+        model_provider: ModelProvider,
+        retry_delay: float = RETRY_DELAY,
+        turn_timeout: float | None = None,
+    ) -> None:
         self._bus = bus
         self._model_provider = model_provider
+        self._retry_delay = retry_delay
+        #: Overrides the per-provider-kind timeout (tests).
+        self._turn_timeout = turn_timeout
 
     async def run_turn(
         self,
@@ -145,19 +239,40 @@ class ChatAgent:
 
         agent: Agent[None, str] = Agent(routed.model, instructions=SYSTEM_PROMPT)
         stream = MoodStreamFilter()
-        try:
-            async with agent.run_stream(
-                message, message_history=to_model_messages(history)
-            ) as result:
-                async for delta in result.stream_text(delta=True, debounce_by=None):
-                    visible = stream.feed(delta)
-                    if visible:
-                        await self._publish_delta(turn_id, visible)
-                text = await result.get_output()
-        except Exception as exc:
-            logger.error("chat turn %s failed: %s", turn_id, _describe_failure(exc))
-            await self._fail(turn_id, _describe_failure(exc))
-            return
+        timeout = self._turn_timeout if self._turn_timeout is not None else _turn_timeout(routed)
+        streamed = False
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                async with asyncio.timeout(timeout):
+                    async with agent.run_stream(
+                        message, message_history=to_model_messages(history)
+                    ) as result:
+                        async for delta in result.stream_text(delta=True, debounce_by=None):
+                            visible = stream.feed(delta)
+                            if visible:
+                                streamed = True
+                                await self._publish_delta(turn_id, visible)
+                        text = await result.get_output()
+                break
+            except _TRANSIENT as exc:
+                # One more try, but only while nothing is on screen: a retry after text would
+                # show the start of a second, different answer.
+                if attempt == 1 and not streamed:
+                    logger.warning(
+                        "chat turn %s: %s; retrying once", turn_id, _describe_failure(exc)
+                    )
+                    await asyncio.sleep(_retry_delay(exc, self._retry_delay))
+                    stream = MoodStreamFilter()
+                    continue
+                logger.error("chat turn %s failed: %s", turn_id, _describe_failure(exc))
+                await self._fail(turn_id, _explain_failure(exc, routed))
+                return
+            except Exception as exc:
+                logger.error("chat turn %s failed: %s", turn_id, _describe_failure(exc))
+                await self._fail(turn_id, _explain_failure(exc, routed))
+                return
 
         tail = stream.finalize()
         if tail:

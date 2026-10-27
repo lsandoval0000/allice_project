@@ -229,6 +229,28 @@ describe("reply routing", () => {
     expect(document.getElementById("t1")?.dataset.state).toBe("error");
   });
 
+  it("turns an empty reply bubble into the error instead of leaving it blank", () => {
+    const backend = new FakeBackend();
+    mount(backend);
+
+    backend.emit("reply.start", { turnId: "t1", model: "gemini:gemini-3.8-flash" });
+    backend.emit("reply.error", {
+      turnId: "t1",
+      detail:
+        "Google Gemini is overloaded or unavailable right now for gemini-3.8-flash (HTTP 503).",
+    });
+    backend.emit("reply.done", { turnId: "t1" });
+
+    const bubble = document.getElementById("t1");
+    expect(document.getElementById("error-t1")).toBeNull();
+    expect(document.querySelectorAll(".message")).toHaveLength(1);
+    expect(bubble?.classList.contains("message--error")).toBe(true);
+    expect(bubble?.getAttribute("role")).toBe("alert");
+    expect(textOf("t1")).toContain("Google Gemini is overloaded");
+    // The model footer stays: the user sees which model failed.
+    expect(bubble?.querySelector(".message__model")?.textContent).toBe("gemini:gemini-3.8-flash");
+  });
+
   it("survives done for a turn that never produced a bubble", () => {
     const backend = new FakeBackend();
     mount(backend);

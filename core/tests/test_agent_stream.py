@@ -13,6 +13,11 @@ from dataclasses import replace
 
 import pytest
 from openai import AsyncOpenAI
+from pydantic_ai.exceptions import (
+    ModelQuotaExceededError,
+    ModelRateLimitError,
+    ModelUnavailableError,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -285,3 +290,103 @@ async def test_the_reply_names_a_non_opencode_provider() -> None:
 
     opencode = await _run(_scripted(["Hi."]), model_id="glm-5.3")
     assert opencode[0].payload["model"] == "glm-5.3"
+
+
+def _flaky(errors: Sequence[BaseException], chunks: Sequence[str]) -> tuple[Model, list[int]]:
+    """Raises ``errors`` on the first calls, then streams ``chunks``; counts the calls."""
+    calls = [0]
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        calls[0] += 1
+        if calls[0] <= len(errors):
+            raise errors[calls[0] - 1]
+        for chunk in chunks:
+            yield chunk
+
+    return FunctionModel(stream_function=stream), calls
+
+
+async def _run_agent(
+    agent_model: Model, routed: RoutedModel | None = None, **kwargs: float
+) -> list[Event]:
+    bus = EventBus()
+    route = routed if routed is not None else _routed(agent_model)
+    agent = ChatAgent(bus, model_provider=lambda _modality: route, retry_delay=0.0, **kwargs)
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "hola")
+        events: list[Event] = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+    return events
+
+
+async def test_a_busy_provider_is_retried_once_before_failing() -> None:
+    model, calls = _flaky(
+        [ModelUnavailableError("glm-5.3-flash", "high demand")], ["Hola. ", "[mood:happy:0.5]"]
+    )
+    events = await _run_agent(model)
+
+    assert calls[0] == 2
+    assert REPLY_ERROR not in _names(events)
+    assert "".join(str(e.payload["text"]) for e in events if e.name == REPLY_DELTA) == "Hola. "
+
+
+async def test_a_provider_still_busy_after_the_retry_gets_a_plain_explanation() -> None:
+    busy = ModelUnavailableError(
+        "gemini-3.8-flash", "This model is currently experiencing high demand."
+    )
+    model, calls = _flaky([busy, busy], ["never"])
+    routed = replace(_routed(model, "gemini-3.8-flash"), provider="gemini")
+    events = await _run_agent(model, routed)
+
+    assert calls[0] == 2
+    error = next(e for e in events if e.name == REPLY_ERROR)
+    detail = str(error.payload["detail"])
+    assert detail.startswith(
+        "Google Gemini is overloaded or unavailable right now for gemini-3.8-flash"
+    )
+    assert "pick another model" in detail
+    assert _names(events)[-1] == REPLY_DONE
+
+
+async def test_a_rate_limit_and_an_exhausted_quota_say_different_things() -> None:
+    limited, _ = _flaky([ModelRateLimitError("m", "429")] * 2, [])
+    quota, quota_calls = _flaky([ModelQuotaExceededError("m", "402")], [])
+
+    limited_detail = str(
+        next(e for e in await _run_agent(limited) if e.name == REPLY_ERROR).payload["detail"]
+    )
+    quota_detail = str(
+        next(e for e in await _run_agent(quota) if e.name == REPLY_ERROR).payload["detail"]
+    )
+
+    assert "rate limit" in limited_detail
+    assert "quota or credits" in quota_detail
+    # Waiting does not refill a quota: no retry.
+    assert quota_calls[0] == 1
+
+
+async def test_a_hung_provider_fails_visibly_instead_of_waiting_forever() -> None:
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        await asyncio.sleep(10)
+        yield "too late"
+
+    events = await _run_agent(FunctionModel(stream_function=stream), turn_timeout=0.05)
+
+    error = next(e for e in events if e.name == REPLY_ERROR)
+    assert "did not finish answering" in str(error.payload["detail"])
+    assert _names(events)[-1] == REPLY_DONE
+
+
+async def test_no_retry_once_text_is_on_screen() -> None:
+    calls = [0]
+
+    async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+        calls[0] += 1
+        yield "Hola, "
+        raise ModelUnavailableError("m", "dropped mid-stream")
+
+    events = await _run_agent(FunctionModel(stream_function=stream))
+
+    assert calls[0] == 1
+    assert REPLY_ERROR in _names(events)

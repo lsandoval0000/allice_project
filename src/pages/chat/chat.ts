@@ -362,8 +362,19 @@ function showMood(turnId: string, mood: string, intensity: number): void {
 }
 
 function showTurnError(turnId: string, detail: string): void {
-  renderErrorBubble(`error-${turnId}`, detail);
   const message = document.getElementById(turnId);
+  const body = message?.querySelector<HTMLElement>(`[${MESSAGE_TEXT_ATTR}]`);
+  if (message?.dataset.role === "assistant" && body != null && (body.textContent ?? "") === "") {
+    // Nothing was said yet: the reply bubble itself becomes the error, so a failed turn never
+    // leaves an empty bubble that looks like it is still thinking.
+    body.textContent = `Reply failed — ${detail}`;
+    message.classList.add("message--error");
+    message.setAttribute("role", "alert");
+    message.dataset.state = "error";
+    return;
+  }
+  // Partial text stays as it was; the error gets its own bubble below it.
+  renderErrorBubble(`error-${turnId}`, detail);
   if (message !== null) {
     message.dataset.state = "error";
   }
