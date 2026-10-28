@@ -182,6 +182,9 @@ export function statusLine(status: VoiceStatus | null): string {
   if (status.mode === "loading") {
     return "Voice is starting: loading the speech-detection model in the background.";
   }
+  if (status.microphoneHint !== null) {
+    return `Voice is ready, but ${status.microphoneHint.replace(/^voice: /, "")}`;
+  }
   const device = status.captureDevice ?? "the system default microphone";
   const state = status.captureRunning
     ? `listening on ${device}`

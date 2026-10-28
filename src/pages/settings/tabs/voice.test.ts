@@ -148,6 +148,7 @@ describe("statusLine", () => {
     vadReady: true,
     captureRunning: true,
     captureDevice: null,
+    microphoneHint: null,
     assetsComplete: true,
     ttsReady: true,
     ttsModel: "82m",
@@ -171,6 +172,18 @@ describe("statusLine", () => {
     expect(statusLine({ ...base, captureDevice: "USB Mic" })).toContain("listening on USB Mic");
     expect(statusLine({ ...base, captureRunning: false })).toContain("microphone not open");
   });
+
+  it("puts a blocked-microphone hint ahead of the listening line", () => {
+    const line = statusLine({
+      ...base,
+      microphoneHint: "voice: no audio arrives from the microphone — allow it in Privacy.",
+    });
+
+    expect(line).toBe(
+      "Voice is ready, but no audio arrives from the microphone — allow it in Privacy.",
+    );
+    expect(line).not.toContain("listening on");
+  });
 });
 
 describe("triggerLine", () => {
@@ -185,6 +198,7 @@ describe("triggerLine", () => {
     vadReady: true,
     captureRunning: true,
     captureDevice: null,
+    microphoneHint: null,
     assetsComplete: true,
     ttsReady: true,
     ttsModel: "82m",
@@ -417,6 +431,7 @@ describe("voice picker", () => {
       vadReady: true,
       captureRunning: true,
       captureDevice: null,
+      microphoneHint: null,
       assetsComplete: true,
       ttsReady: true,
       ttsModel: "82m",

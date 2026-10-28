@@ -56,6 +56,8 @@ export interface VoiceStatus {
   readonly vadReady: boolean;
   readonly captureRunning: boolean;
   readonly captureDevice: string | null;
+  /** Set while the microphone is blocked: what to do about it. */
+  readonly microphoneHint: string | null;
   readonly assetsComplete: boolean;
   /** Kokoro is loaded: a reply can be spoken. */
   readonly ttsReady: boolean;
@@ -195,6 +197,7 @@ export function parseVoiceStatus(value: unknown): VoiceStatus | null {
     vadReady: value.vadReady === true,
     captureRunning: value.captureRunning === true,
     captureDevice: typeof value.captureDevice === "string" ? value.captureDevice : null,
+    microphoneHint: typeof value.microphoneHint === "string" ? value.microphoneHint : null,
     assetsComplete: value.assetsComplete === true,
     ttsReady: value.ttsReady === true,
     ttsModel: typeof value.ttsModel === "string" ? value.ttsModel : "",

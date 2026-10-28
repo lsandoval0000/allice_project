@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -24,6 +25,7 @@ import pytest
 from allice_core.config import VOICE_HOTKEY_DEFAULT, load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import BACKEND_STATUS, Event
+from allice_core.voice import capture as capture_module
 from allice_core.voice.assets import VoiceAssets
 from allice_core.voice.audio import SAMPLE_RATE, Float32Array
 from allice_core.voice.latency import LatencyRecorder
@@ -441,6 +443,52 @@ async def test_a_retryable_capture_error_is_reported_and_recovers(tmp_path: Path
 
     assert runtime.status().mode == "error"
     assert any("microphone unavailable" in str(e.payload["detail"]) for e in events)
+    await runtime.stop()
+
+
+class StalledSource(RecordingSource):
+    """A stream whose blocking read never returns until it is closed (macOS AUHAL ``-50``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._released = threading.Event()
+
+    def read(self, frames: int) -> Float32Array:
+        self._released.wait(5.0)
+        return np.zeros(frames, dtype=np.float32)
+
+    def close(self) -> None:
+        super().close()
+        self._released.set()
+
+
+async def test_a_stalled_microphone_is_reopened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(capture_module, "CAPTURE_STALL_SECONDS", 0.05)
+    harness = _harness(tmp_path)
+    runtime = harness.runtime()
+    stalled = StalledSource()
+    opened: list[RecordingSource] = []
+
+    def factory(selector: str | None) -> RecordingSource:
+        source: RecordingSource = stalled if not opened else RecordingSource()
+        opened.append(source)
+        return source
+
+    runtime._source_factory = factory
+    harness.write_voice(enabled=True)
+    await runtime.reconcile()
+    await asyncio.sleep(0.1)
+    hint = runtime.status().microphone_hint
+    assert hint is not None and "no audio arrives" in hint
+
+    await runtime.reconcile()
+
+    assert len(opened) == 2
+    assert stalled.closed is True
+    await asyncio.sleep(0.05)
+    assert runtime.status().microphone_hint is None
     await runtime.stop()
 
 

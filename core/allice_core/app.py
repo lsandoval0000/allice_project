@@ -225,6 +225,7 @@ class VoiceStatusResponse(BaseModel):
     ttsVoice: str
     ttsDetail: str | None
     ttsPlaying: bool
+    microphoneHint: str | None = None
 
 
 class VoiceGroupModel(BaseModel):
@@ -362,6 +363,7 @@ def _voice_status_response(status: VoiceStatus) -> VoiceStatusResponse:
         sttDevice=status.stt_device,
         sttComputeType=status.stt_compute_type,
         captureRunning=status.capture_running,
+        microphoneHint=status.microphone_hint,
         captureDevice=status.capture_device,
         capturedFrames=status.captured_frames,
         droppedFrames=status.dropped_frames,

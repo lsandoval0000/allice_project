@@ -7,6 +7,7 @@ thread delivers 16 kHz mono float32 frames into the bounded ring buffer without 
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 
 from allice_core.voice.audio import FRAME_SAMPLES, SAMPLE_RATE, FrameBuffer, read_wav
 from allice_core.voice.capture import (
+    CAPTURE_STALL_SECONDS,
     DIGITAL_SILENCE_SECONDS,
     AudioUnavailable,
     DeviceNotFound,
@@ -239,3 +241,48 @@ def test_one_audible_frame_resets_the_silence_run() -> None:
 def test_the_silence_hint_names_the_macos_privacy_pane_only_on_macos() -> None:
     assert "Privacy & Security → Microphone" in microphone_silence_hint("darwin")
     assert "macOS" not in microphone_silence_hint("win32")
+
+
+class _BlockedSource:
+    """A stream whose blocking read never returns: what a withheld macOS microphone does."""
+
+    sample_rate = SAMPLE_RATE
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+
+    def read(self, frames: int) -> np.ndarray | None:
+        self.release.wait(5.0)
+        return None
+
+    def close(self) -> None:
+        self.release.set()
+
+
+def test_a_capture_that_receives_no_frames_counts_as_stalled() -> None:
+    now = [100.0]
+    source = _BlockedSource()
+    capture = MicCapture(source=source, buffer=FrameBuffer(capacity_frames=4), clock=lambda: now[0])
+    capture.start()
+    try:
+        before = capture.stalled
+        now[0] += CAPTURE_STALL_SECONDS
+        after = capture.stalled
+        assert (before, after) == (False, True)
+        assert capture.frames_captured == 0
+    finally:
+        capture.stop()
+    assert capture.stalled is False
+
+
+def test_a_flowing_capture_is_never_stalled() -> None:
+    frames = [np.full(FRAME_SAMPLES, 0.01, dtype=np.float32)] * 5
+    capture = _capture_all(frames)
+    assert capture.frames_captured == 5
+    assert capture.stalled is False
+
+
+def test_the_stall_hint_says_no_audio_arrives() -> None:
+    hint = microphone_silence_hint("darwin", stalled=True)
+    assert hint.startswith("voice: no audio arrives from the microphone")
+    assert "Privacy & Security → Microphone" in hint

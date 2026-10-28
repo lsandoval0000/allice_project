@@ -61,6 +61,11 @@ STOP_TIMEOUT_SECONDS: Final = 2.0
 #: app that was denied microphone access (TCC), and what a muted/disabled device gives elsewhere.
 DIGITAL_SILENCE_SECONDS: Final = 2.0
 
+#: How long a running capture may go without a single frame before it counts as stalled. On
+#: macOS a process whose microphone permission is pending or withheld can get *no* callbacks at
+#: all — the blocking read never returns — which looks like a healthy "listening" otherwise.
+CAPTURE_STALL_SECONDS: Final = 3.0
+
 #: Idle sleep for the capture thread while it has nothing to do.
 IDLE_SLEEP_SECONDS: Final = 0.005
 
@@ -456,6 +461,7 @@ class MicCapture:
         self._error: str | None = None
         self._frames_captured = 0
         self._zero_frames = 0
+        self._last_frame_at = clock()
 
     @property
     def device(self) -> str | None:
@@ -479,6 +485,11 @@ class MicCapture:
         return self._zero_frames * self._buffer.frame_seconds >= DIGITAL_SILENCE_SECONDS
 
     @property
+    def stalled(self) -> bool:
+        """True while running with no frame for :data:`CAPTURE_STALL_SECONDS`: no audio arrives."""
+        return self.running and self._clock() - self._last_frame_at >= CAPTURE_STALL_SECONDS
+
+    @property
     def frames_captured(self) -> int:
         """Frames pushed into the buffer by this capture session."""
         return self._frames_captured
@@ -490,6 +501,7 @@ class MicCapture:
         self._stop.clear()
         self._error = None
         self._zero_frames = 0
+        self._last_frame_at = self._clock()
         self._thread = threading.Thread(target=self._run, name="allice-audio-capture", daemon=True)
         self._thread.start()
 
@@ -511,6 +523,7 @@ class MicCapture:
                     return
                 self._buffer.push(frame)
                 self._frames_captured += 1
+                self._last_frame_at = self._clock()
                 self._zero_frames = 0 if np.any(frame) else self._zero_frames + 1
                 if self._realtime:
                     target = started + self._frames_captured * self._buffer.frame_seconds

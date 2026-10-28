@@ -55,6 +55,7 @@ from allice_core.voice.tts import (
     VoiceChoice,
     group_voices,
     load_kokoro,
+    output_blocksize,
     resolve_voice,
     voice_language,
 )
@@ -1053,6 +1054,7 @@ def test_the_sink_callback_fills_from_the_queue_and_meters_only_real_audio() -> 
     sink = SoundDeviceSink(block_seconds=RMS_INTERVAL_SECONDS)
     levels: list[float] = []
     sink._sample_rate = RATE
+    sink._block_frames = 1200
     sink._on_level = levels.append
 
     outdata = np.zeros((1200, 1), dtype=np.float32)
@@ -1069,6 +1071,33 @@ def test_the_sink_callback_fills_from_the_queue_and_meters_only_real_audio() -> 
     # Nothing queued: silence, and no meter reading (the tail must not fake activity).
     sink._callback(outdata, 1200, None, None)
     assert len(levels) == 2
+
+
+def test_small_device_blocks_still_meter_once_per_interval() -> None:
+    # macOS opens the stream with blocksize=0, so Core Audio may ask for 256-frame blocks.
+    sink = SoundDeviceSink(block_seconds=RMS_INTERVAL_SECONDS)
+    levels: list[float] = []
+    sink._sample_rate = RATE
+    sink._block_frames = 1200
+    sink._on_level = levels.append
+    sink.write(np.full(3000, 0.5, dtype=np.float32))
+
+    outdata = np.zeros((256, 1), dtype=np.float32)
+    for _ in range(4):
+        sink._callback(outdata, 256, None, None)
+    assert levels == []  # 1024 frames: still inside the first 50 ms window
+    sink._callback(outdata, 256, None, None)
+    assert levels == [pytest.approx(0.5, abs=1e-6)]
+    # Draining the queue flushes the partial window, so the mouth closes on the last syllable.
+    for _ in range(7):
+        sink._callback(outdata, 256, None, None)
+    assert len(levels) == 3
+
+
+def test_the_output_block_follows_the_device_only_on_macos() -> None:
+    assert output_blocksize(1200, "darwin") == 0
+    assert output_blocksize(1200, "win32") == 1200
+    assert output_blocksize(1200, "linux") == 1200
 
 
 def test_abort_empties_the_sink_queue() -> None:

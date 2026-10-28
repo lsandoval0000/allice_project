@@ -114,6 +114,11 @@ DEFAULT_TICK_SECONDS: Final = 1.0
 #: After a failed device open, wait this long before hammering the driver again.
 CAPTURE_RETRY_SECONDS: Final = 15.0
 
+#: Pause between re-opening a stalled microphone (see ``CAPTURE_STALL_SECONDS``). On macOS a
+#: stream on a device that is also the speaker can die when the output stream opens; once the
+#: output is up, re-opening the input works, so a stall is first treated as recoverable.
+CAPTURE_STALL_RESTART_SECONDS: Final = 5.0
+
 #: How many 32 ms frames the processor drains at a time.
 #:
 #: One, deliberately (node 5.4): a batch of 8 puts up to 224 ms between a frame arriving in the
@@ -256,6 +261,8 @@ class VoiceStatus:
     tts_voice: str
     tts_detail: str | None
     tts_playing: bool
+    #: Set while the microphone is blocked (digital silence or no audio): what the user must do.
+    microphone_hint: str | None = None
 
 
 class _AudioProcessor(threading.Thread):
@@ -293,17 +300,23 @@ class _AudioProcessor(threading.Thread):
             self.join(timeout)
 
 
-def microphone_silence_hint(platform: str | None = None) -> str:
-    """What to do when the microphone delivers exact zeros (see ``DIGITAL_SILENCE_SECONDS``)."""
+def microphone_silence_hint(platform: str | None = None, *, stalled: bool = False) -> str:
+    """What to do when the microphone delivers exact zeros (see ``DIGITAL_SILENCE_SECONDS``),
+    or — ``stalled`` — no audio at all (see ``CAPTURE_STALL_SECONDS``)."""
     current: str = sys.platform if platform is None else platform
+    symptom = (
+        "no audio arrives from the microphone"
+        if stalled
+        else ("the microphone delivers only silence")
+    )
     if current == "darwin":
         return (
-            "voice: the microphone delivers only silence — macOS is probably blocking it. Allow "
+            f"voice: {symptom} — macOS is probably blocking it. Allow "
             "Allice (or, under `tauri dev`, your terminal) in System Settings → Privacy & "
             "Security → Microphone, then restart Allice."
         )
     return (
-        "voice: the microphone delivers only silence — check that it is not muted or disabled, "
+        f"voice: {symptom} — check that it is not muted or disabled, "
         "and that apps may use it in the system privacy settings."
     )
 
@@ -356,6 +369,8 @@ class VoiceRuntime:
         self._processor: FrameProcessor | None = None
         self._processor_thread: _AudioProcessor | None = None
         self._capture: MicCapture | None = None
+        #: The current capture replaced a stalled one: keep the hint up until audio flows.
+        self._restarted_after_stall = False
         self._capture_error: str | None = None
         self._capture_retry_at = 0.0
 
@@ -593,11 +608,15 @@ class VoiceRuntime:
             and self._capture.running
             and self._capture.device == wanted
             and self._capture_error is None
+            and not self._capture.stalled
         ):
             return
         if time.monotonic() < self._capture_retry_at:
             return
 
+        stalled = self._capture is not None and self._capture.stalled
+        if stalled:
+            logger.warning("voice: no audio from %s; re-opening the microphone", wanted)
         await self._stop_audio()
         try:
             source = self._source_factory(wanted)
@@ -612,7 +631,10 @@ class VoiceRuntime:
         self._buffer.clear()
         self._buffer.reset_counters()
         self._capture_error = None
-        self._capture_retry_at = 0.0
+        self._capture_retry_at = (
+            time.monotonic() + CAPTURE_STALL_RESTART_SECONDS if stalled else 0.0
+        )
+        self._restarted_after_stall = stalled
         self._capture = MicCapture(
             source=source,
             buffer=self._buffer,
@@ -669,7 +691,8 @@ class VoiceRuntime:
         capture = self._capture
         self._capture = None
         if capture is not None:
-            capture.stop()
+            # A stalled stream can hold its blocking read until the stream closes: off the loop.
+            await asyncio.to_thread(capture.stop)
         thread = self._processor_thread
         self._processor_thread = None
         if thread is not None:
@@ -701,11 +724,15 @@ class VoiceRuntime:
     # ------------------------------------------------------------------ app-facing API
 
     def _silence_hint(self) -> str | None:
-        """The blocked-microphone explanation while the capture hears only digital silence."""
+        """The blocked-microphone explanation while the capture hears digital silence or nothing."""
         capture = self._capture
-        if capture is None or not capture.running or not capture.digital_silence:
+        if capture is None or not capture.running:
             return None
-        return microphone_silence_hint()
+        if capture.stalled or (self._restarted_after_stall and capture.frames_captured <= 1):
+            return microphone_silence_hint(stalled=True)
+        if capture.digital_silence:
+            return microphone_silence_hint()
+        return None
 
     def status(self) -> VoiceStatus:
         """Snapshot for ``GET /voice/status`` (settings re-read, never cached)."""
@@ -719,11 +746,13 @@ class VoiceRuntime:
         tts = models.tts if models is not None else None
         tts_backend = tts.backend if tts is not None else None
         player = self._player
+        hint = self._silence_hint()
         return VoiceStatus(
             enabled=settings.enabled,
             mode=self._mode,
             state=driver.state if driver is not None else "idle",
-            detail=self._detail or self._capture_error or self._silence_hint(),
+            detail=self._capture_error or hint or self._detail,
+            microphone_hint=hint,
             push_to_talk=settings.push_to_talk,
             hotkey=settings.hotkey,
             trigger_mode="push-to-talk" if settings.push_to_talk else "open-mic",

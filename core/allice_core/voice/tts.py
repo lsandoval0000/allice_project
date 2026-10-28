@@ -34,6 +34,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import sys
 import threading
 import time
 from collections import OrderedDict, deque
@@ -139,6 +140,20 @@ MAX_CHUNK_CHARS: Final = 220
 
 #: ``tts.rms`` cadence. 50 ms → 20 Hz, and it doubles as the device block size.
 RMS_INTERVAL_SECONDS: Final = 0.05
+
+
+def output_blocksize(block_frames: int, platform: str | None = None) -> int:
+    """The ``blocksize`` the output stream is opened with.
+
+    On macOS a fixed block larger than the device's current I/O buffer makes Core Audio resize
+    that buffer, and when the same device is also the microphone (a USB headset or podcast mic)
+    the input AUHAL fails with ``err=-50`` and never delivers another frame. ``0`` lets
+    PortAudio follow the device's buffer; the sink then meters per
+    :data:`RMS_INTERVAL_SECONDS` itself. Elsewhere the fixed 50 ms block is kept.
+    """
+    current: str = sys.platform if platform is None else platform
+    return 0 if current == "darwin" else block_frames
+
 
 #: How many synthesized chunks may wait for playback. Two is enough to hide a slow synthesis pass
 #: and small enough that barge-in never leaves more than a second of audio to discard.
@@ -823,6 +838,8 @@ class SoundDeviceSink:
         self._pending: deque[Float32Array] = deque()
         self._offset = 0
         self._on_level: Callable[[float], None] | None = None
+        self._meter_sum = 0.0
+        self._meter_frames = 0
         self._lock = threading.Lock()
         self._emptied = threading.Event()
         self._emptied.set()
@@ -855,7 +872,7 @@ class SoundDeviceSink:
         try:
             self._stream = self._sd.OutputStream(
                 samplerate=sample_rate,
-                blocksize=self._block_frames,
+                blocksize=output_blocksize(self._block_frames),
                 channels=1,
                 dtype="float32",
                 device=index,
@@ -913,6 +930,8 @@ class SoundDeviceSink:
         with self._lock:
             self._pending.clear()
             self._offset = 0
+            self._meter_sum = 0.0
+            self._meter_frames = 0
         self._emptied.set()
 
     def _callback(self, outdata: Any, frames: int, _time: Any, _status: Any) -> None:
@@ -934,15 +953,25 @@ class SoundDeviceSink:
                 if self._offset >= head.size:
                     self._pending.popleft()
                     self._offset = 0
-            if not self._pending:
+            drained = not self._pending
+            if drained:
                 self._emptied.set()
-        if filled:
-            played = flat[:filled]
-            on_level = self._on_level
-            if on_level is not None:
-                level = float(np.sqrt(np.mean(np.square(played, dtype=np.float32))))
-                with contextlib.suppress(Exception):  # a dead subscriber must not kill audio
-                    on_level(level)
+        if not filled:
+            return
+        # Device blocks may be smaller than the metering interval (see ``output_blocksize``):
+        # accumulate, and report one RMS per :data:`RMS_INTERVAL_SECONDS` of played audio.
+        played = flat[:filled]
+        self._meter_sum += float(np.sum(np.square(played, dtype=np.float32)))
+        self._meter_frames += filled
+        if self._meter_frames < self._block_frames and not drained:
+            return
+        level = float(np.sqrt(self._meter_sum / self._meter_frames))
+        self._meter_sum = 0.0
+        self._meter_frames = 0
+        on_level = self._on_level
+        if on_level is not None:
+            with contextlib.suppress(Exception):  # a dead subscriber must not kill audio
+                on_level(level)
 
 
 # --------------------------------------------------------------------------- the player

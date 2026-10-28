@@ -230,6 +230,7 @@ async def test_voice_status_reports_the_trigger_contract() -> None:
         "sttComputeType",
         "captureRunning",
         "captureDevice",
+        "microphoneHint",
         "capturedFrames",
         "droppedFrames",
         "assetsComplete",
