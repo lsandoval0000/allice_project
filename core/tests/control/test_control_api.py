@@ -340,7 +340,14 @@ async def test_status_reports_availability_and_the_pending_count() -> None:
         idle = await client.get("/control/status")
 
     assert idle.status_code == 200
-    assert idle.json() == {"available": True, "enabled": True, "detail": None, "pending": 0}
+    body = idle.json()
+    # The availability half node 2.1 shipped (node 3.6 extends this payload: see
+    # `tests/control/test_planner.py` for the `uia`/`grounding`/`planner`/`stepsInFlight` fields).
+    assert body["available"] is True
+    assert body["enabled"] is True
+    assert body["detail"] is None
+    assert body["pending"] == 0
+    assert body["stepsInFlight"] == 0
 
     waiting = asyncio.create_task(
         control.gate.request(_delete_spec(), task_id="task-status", summary="fs.delete hola.txt")

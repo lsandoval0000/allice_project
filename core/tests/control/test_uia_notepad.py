@@ -1,0 +1,167 @@
+"""Node 3.2 on the real app: Notepad, driven through the UIA layer, marked ``notepad``.
+
+Every test here launches its own ``notepad.exe`` and terminates exactly that process in teardown —
+nothing else on the desktop is touched, and no window is left behind. The module-level marker is
+what keeps the default ``addopts`` from running desktop automation in a headless check; here it is
+opted into with ``uv run pytest -q -m notepad``.
+
+The tests are the evidence for node 3.2's acceptance list: (a) a live window is listed with its
+pid, (b) the rendered tree contains the editor control in the compact format, (c) ``set_text`` and
+``get_text`` round-trip through the app, (d) a real click opens the File menu and a menu item
+appears.
+
+Waiting is asynchronous on purpose: the same primitives under test are used to notice the window, so
+no second event loop is needed and the wait exercises ``uia_windows`` once more.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+import time
+from collections.abc import Iterator
+from typing import Any, Final
+
+import pytest
+
+from allice_core.control import uia
+from allice_core.control.registry import Observation
+
+pytestmark = pytest.mark.notepad
+
+#: How long to wait for Notepad's window to appear before failing the test.
+WINDOW_TIMEOUT_SECONDS: Final = 20.0
+
+#: How often the wait re-reads the window list.
+_POLL_SECONDS: Final = 0.25
+
+
+@pytest.fixture
+def notepad() -> Iterator[subprocess.Popen[bytes]]:
+    """Launch one Notepad and terminate it afterwards, whatever the test does."""
+    process = subprocess.Popen(["notepad.exe"])
+    try:
+        yield process
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover - Notepad always terminates
+            process.kill()
+
+
+def _windows(outcome: Observation) -> list[dict[str, Any]]:
+    """``data["windows"]`` as a typed list (``Observation.data`` is ``Mapping[str, object]``)."""
+    value = outcome.data["windows"]
+    assert isinstance(value, list), value
+    return [window for window in value if isinstance(window, dict)]
+
+
+def _lines(outcome: Observation) -> list[str]:
+    """``data["lines"]`` as a typed list."""
+    value = outcome.data["lines"]
+    assert isinstance(value, list), value
+    return [str(line) for line in value]
+
+
+def _reported_title(outcome: Observation) -> str:
+    """``data["window"]`` as the title that was actually resolved."""
+    value = outcome.data["window"]
+    assert isinstance(value, str), value
+    return value
+
+
+async def _wait_for_notepad(pid: int) -> list[dict[str, Any]]:
+    """The windows of ``pid``, polled until UIA can see at least one."""
+    deadline = time.monotonic() + WINDOW_TIMEOUT_SECONDS
+    while True:
+        outcome = await uia.uia_windows()
+        assert outcome.status == "ok", outcome.detail
+        windows = [window for window in _windows(outcome) if window["pid"] == pid]
+        if windows:
+            return windows
+        if time.monotonic() >= deadline:  # pragma: no cover - a desktop session always shows it
+            pytest.fail(f"notepad.exe (pid {pid}) never appeared to UIA")
+        await asyncio.sleep(_POLL_SECONDS)
+
+
+async def test_a_live_notepad_is_listed_with_its_identity(notepad: subprocess.Popen[bytes]) -> None:
+    """Node 3.2 a: ``uia_windows`` reports a top-level window with title, pid, class and rect."""
+    windows = await _wait_for_notepad(notepad.pid)
+
+    assert len(windows) == 1, windows
+    window = windows[0]
+    assert set(window) == {"title", "pid", "class_name", "rect"}
+    assert str(window["title"]).endswith("Notepad"), window["title"]
+    assert window["class_name"] == "Notepad"
+    rect = window["rect"]
+    assert isinstance(rect, dict)
+    assert set(rect) == {"left", "top", "right", "bottom"}
+    assert rect["right"] > rect["left"] and rect["bottom"] > rect["top"]
+
+
+async def test_the_tree_contains_the_editor_control(notepad: subprocess.Popen[bytes]) -> None:
+    """Node 3.2 b: the rendered tree stays in the compact format and names the editor."""
+    await _wait_for_notepad(notepad.pid)
+    outcome = await uia.uia_tree("Notepad")
+
+    assert outcome.status == "ok", outcome.detail
+    assert outcome.tree_unusable is False
+    lines = _lines(outcome)
+    assert 3 <= len(lines) <= uia.MAX_TREE_LINES
+    assert _reported_title(outcome).endswith("Notepad")
+
+    editors = [line for line in lines if line.lstrip().startswith('Edit "')]
+    assert editors, "no Edit control in the tree:\n" + "\n".join(lines)
+    # `  Edit "Text Editor" [15] (755,553,884,618)` - the format node 3.2 b specifies.
+    editor = editors[0]
+    assert editor.startswith("  Edit "), editor
+    assert "[15]" in editor, editor
+    assert editor.rstrip().endswith(")"), editor
+
+
+async def test_set_text_and_get_text_round_trip(notepad: subprocess.Popen[bytes]) -> None:
+    """Node 3.2 c: the write lands in the app, reads back, and the path taken is recorded."""
+    await _wait_for_notepad(notepad.pid)
+    wrote = await uia.uia_set_text("Notepad", "Text Editor", "hola")
+
+    assert wrote.status == "ok", wrote.detail
+    assert wrote.data["path"] in {"set_edit_text", "type_keys"}
+    assert wrote.data["chars"] == 4
+
+    read = await uia.uia_get_text("Notepad", "Text Editor")
+    assert read.status == "ok", read.detail
+    text = read.data["text"]
+    assert isinstance(text, str)
+    # `set_edit_text` replaces; the `type_keys` fallback appends at the caret (documented).
+    if wrote.data["path"] == "set_edit_text":
+        assert text == "hola"
+    else:  # pragma: no cover - this machine's Notepad exposes the ValuePattern
+        assert text.endswith("hola")
+
+
+async def test_clicking_the_file_menu_opens_it(notepad: subprocess.Popen[bytes]) -> None:
+    """Node 3.2 d: a real ``click_input`` on the File menu item opens a menu with real items."""
+    await _wait_for_notepad(notepad.pid)
+    clicked = await uia.uia_click("Notepad", "File")
+
+    assert clicked.status == "ok", clicked.detail
+    rect = clicked.data["rect"]
+    assert isinstance(rect, dict)
+    assert rect["right"] > rect["left"] and rect["bottom"] > rect["top"]
+
+    # The popup is part of the window's UIA subtree once it is open, so the same read proves it.
+    outcome = await uia.uia_tree("Notepad")
+    menu_items = [line for line in _lines(outcome) if "MenuItem" in line]
+    assert any("Save" in line for line in menu_items), "\n".join(_lines(outcome))
+
+
+async def test_an_unknown_control_is_an_error_not_an_exception(
+    notepad: subprocess.Popen[bytes],
+) -> None:
+    """Node 3.2 f: a locator that matches nothing is an observation the planner can re-plan on."""
+    await _wait_for_notepad(notepad.pid)
+    outcome = await uia.uia_get_text("Notepad", "definitely-not-a-control")
+
+    assert outcome.status == "error"
+    assert "definitely-not-a-control" in outcome.summary

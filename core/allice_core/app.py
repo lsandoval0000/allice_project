@@ -20,7 +20,9 @@ The IPC contract (canonical for the whole app): REST for commands, SSE for event
 * ``POST /memory/facts/{id}/forget`` → soft-delete one fact
 * ``POST /memory/reset``  → erase everything, gated by ``{"confirm": "FORGET"}``
 * ``POST /memory/rebuild`` → re-embed every fact (the vector-index recovery path)
-* ``GET  /control/status`` → whether computer control can run, and how many confirmations wait
+* ``GET  /control/status`` → whether computer control can run, and what it would run with
+* ``POST /control/tasks``  → start a task (``{"text": "…"}``), return its ``taskId``
+* ``POST /control/tasks/{id}/cancel`` → stop a running task
 * ``GET  /control/pending`` → the confirmations waiting for an answer, oldest first
 * ``POST /control/requests/{id}`` → answer one of them (``{"decision": "approve"|"deny"}``)
 
@@ -99,11 +101,16 @@ __all__ = [
     "AudioDevicesResponse",
     "ChatAccepted",
     "ChatRequest",
+    "ControlCancelResponse",
     "ControlDecisionRequest",
     "ControlDecisionResponse",
+    "ControlGroundingStatus",
     "ControlPendingModel",
     "ControlPendingResponse",
+    "ControlPlannerStatus",
     "ControlStatusResponse",
+    "ControlTaskAccepted",
+    "ControlTaskRequest",
     "HealthResponse",
     "LatencyMetricModel",
     "LatencyTurnModel",
@@ -454,19 +461,42 @@ class MemoryRebuildResponse(BaseModel):
     facts: int
 
 
-class ControlStatusResponse(BaseModel):
-    """``GET /control/status``: whether control can run, and how many answers are waiting.
+class ControlGroundingStatus(BaseModel):
+    """The vision fallback: the switch, whether it can run, and why not."""
 
-    ``available`` is data, never an error — switched off, shutting down or simply idle are states
-    the confirm page and the task panel draw. ``enabled`` is the raw master switch, so a surface can
-    tell "the user switched this off" from "the process is going away". The task counters arrive
-    with the planner (node 3.6); this node answers the availability half of the surface.
+    enabled: bool
+    available: bool
+    detail: str | None
+
+
+class ControlPlannerStatus(BaseModel):
+    """Which slot and which model run a task (``chat`` — R-012)."""
+
+    slot: Literal["chat"]
+    model: str
+
+
+class ControlStatusResponse(BaseModel):
+    """``GET /control/status``: whether control can run, and what it would run with.
+
+    Every field is read from the settings document on the request that asks, so a switch change is
+    visible without a restart (3.6 f). ``available`` is data, never an error — switched off,
+    shutting down or simply idle are states the confirm page and the task panel draw. ``enabled`` is
+    the raw master switch, so a surface can tell "the user switched this off" from "the process is
+    going away". ``uia`` says whether this process can drive the accessibility tree at all,
+    ``grounding`` reports the vision fallback (switched on but not built in this branch), and
+    ``planner`` names the slot and the model tasks actually use — the ``chat`` slot, because there
+    is no ``control`` settings section (R-012).
     """
 
     available: bool
     enabled: bool
     detail: str | None
     pending: int
+    uia: bool
+    grounding: ControlGroundingStatus
+    planner: ControlPlannerStatus
+    stepsInFlight: int
 
 
 class ControlPendingModel(BaseModel):
@@ -505,6 +535,35 @@ class ControlDecisionResponse(BaseModel):
     requestId: str
     decision: Confirmation
     resolved: bool
+
+
+class ControlTaskRequest(BaseModel):
+    """``POST /control/tasks`` body: the task, in the user's own words.
+
+    Bounded at 2000 characters because the text becomes the planner's prompt: a pasted document is
+    not a task, and an unbounded body would spend the task's context before the first step.
+    """
+
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class ControlTaskAccepted(BaseModel):
+    """``POST /control/tasks``: the new task's id, or why it did not start.
+
+    A refused start is a 200 with ``available: false`` and the reason, exactly like ``/memory/*``:
+    control switched off, shutting down, or no planner model wired are states the caller draws
+    rather than errors.
+    """
+
+    taskId: str | None
+    available: bool
+    detail: str | None
+
+
+class ControlCancelResponse(BaseModel):
+    """``POST /control/tasks/{id}/cancel``: whether a running task was stopped."""
+
+    cancelled: bool
 
 
 def _fact_model(fact: Fact) -> MemoryFactModel:
@@ -747,7 +806,9 @@ def create_app(
         )
     agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
     control_service = (
-        control if control is not None else ControlService(settings_provider, bus=event_bus)
+        control
+        if control is not None
+        else ControlService(settings_provider, bus=event_bus, model_provider=provider)
     )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
@@ -781,8 +842,9 @@ def create_app(
             yield
         finally:
             # Control first: a task parked on a confirmation is resolved as ``cancelled`` (and
-            # announced) while the process — and its SSE subscribers — still exist. Quitting must
-            # never leave a person's confirm window open on a request nobody can answer.
+            # announced) while the process — and its SSE subscribers — still exist, and a running
+            # task is cancelled before its subscribers disappear. Quitting must never leave a
+            # person's confirm window open on a request nobody can answer.
             await control_service.aclose()
             if voice_runtime is not None:
                 await voice_runtime.stop()
@@ -817,6 +879,8 @@ def create_app(
     )
     # Exposed so shutdown and tests can await in-flight turns.
     app.state.pending_turns = turns
+    # Exposed so shutdown and tests can await in-flight control tasks (the service's live set).
+    app.state.pending_tasks = control_service.pending_tasks
     # Exposed so the tests can drive the scheduler and assert what the app wired up.
     app.state.memory = memory_service
     # Exposed so the confirm window's routes, branch 3's planner and the tests share one object.
@@ -1122,12 +1186,13 @@ def create_app(
 
     # ------------------------------------------------------------------ control
     #
-    # The confirmation channel. The bus announces that a request exists (``permission.request``)
-    # and the answer comes back over HTTP — the bus is fan-out with no reply channel — so these
-    # three routes are the only way a person's click reaches the gate. The reads degrade as data
-    # exactly like ``/memory/*`` (200 + ``available: false`` + ``detail``, an empty queue); only the
-    # decision refuses, because once control is off or the process is shutting down there is nobody
-    # left to decide for. Nothing here blocks: the gate's pending map is loop-only state.
+    # The confirmation channel and the task loop. The bus announces that a request exists
+    # (``permission.request``) and the answer comes back over HTTP — the bus is fan-out with no
+    # reply channel — so the decision route is the only way a person's click reaches the gate. The
+    # reads degrade as data exactly like ``/memory/*`` (200 + ``available: false`` + ``detail``, an
+    # empty queue); the decision and the cancel refuse with a status code, because once control is
+    # off or the process is shutting down there is nobody left to decide or stop anything. Nothing
+    # here blocks: the gate's pending map and the task registry are loop-only state.
 
     def _control_unavailable() -> str:
         """Why there is nothing to control right now (for the ``available: false`` answers)."""
@@ -1135,13 +1200,59 @@ def create_app(
 
     @app.get("/control/status", tags=["control"])
     async def control_status() -> ControlStatusResponse:
-        """Availability plus the number of confirmations still waiting for an answer."""
+        """Availability, the UIA backend, the vision switch, the planner model and live steps.
+
+        Read from the settings document on this request (never captured at boot), so a switch the
+        user flips applies to the next task without a restart.
+        """
+        status = control_service.status()
         return ControlStatusResponse(
-            available=control_service.available,
-            enabled=settings_provider().permissions.computer_control,
-            detail=control_service.detail,
-            pending=len(control_service.pending),
+            available=status.available,
+            enabled=status.enabled,
+            detail=status.detail,
+            pending=status.pending,
+            uia=status.uia,
+            grounding=ControlGroundingStatus(
+                enabled=status.grounding.enabled,
+                available=status.grounding.available,
+                detail=status.grounding.detail,
+            ),
+            planner=ControlPlannerStatus(
+                slot=status.planner.slot,
+                model=status.planner.model,
+            ),
+            stepsInFlight=status.steps_in_flight,
         )
+
+    @app.post("/control/tasks", tags=["control"])
+    async def control_start_task(request: ControlTaskRequest) -> ControlTaskAccepted:
+        """Start one task from a natural-language request; the progress flows on ``/events``.
+
+        The route does not run the task: it announces ``task.started`` and returns the id, exactly
+        like ``POST /chat`` returns a ``turnId``. A task that cannot start (control off, no model,
+        no bus) still answers 200 with ``available: false`` and the reason.
+        """
+        accepted = await control_service.start_task(request.text)
+        return ControlTaskAccepted(
+            taskId=accepted.task_id,
+            available=accepted.task_id is not None,
+            detail=accepted.detail,
+        )
+
+    @app.post("/control/tasks/{task_id}/cancel", tags=["control"])
+    async def control_cancel_task(task_id: str) -> ControlCancelResponse:
+        """Stop a running task: the next step is refused and the current await is cancelled.
+
+        The terminal ``task.done {ok: false}`` is published by the planner itself, so there is one
+        writer per ending and the panel cannot be told twice. An unknown id — or a task that already
+        ended — is a 404: there is nothing to cancel, and pretending otherwise would make the
+        button lie.
+        """
+        if not control_service.available:
+            raise HTTPException(status_code=409, detail=_control_unavailable())
+        if not await control_service.cancel(task_id):
+            raise HTTPException(status_code=404, detail=f"task {task_id} is not running")
+        return ControlCancelResponse(cancelled=True)
 
     @app.get("/control/pending", tags=["control"])
     async def control_pending() -> ControlPendingResponse:

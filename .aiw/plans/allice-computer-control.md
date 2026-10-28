@@ -533,8 +533,8 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - e) Manual, honest note: the window's *live* appearance is first exercised in branch 3 (it needs a real gated action). Until then the channel is proven by the ASGI round trip (2.1e), the page's vitest and the Rust unit tests — state that split in the worklog instead of claiming a visual proof.
 - how: run the gates; record counts and the `dist/` listing. Do not claim the window was seen before branch 3.
 
-## 3. Windows primitives and the observed planner–executor  [ ]  owner: builder
-### 3.1. Dependency viability spike + UIA backend decision + markers + mypy overrides  [ ]  owner: builder
+## 3. Windows primitives and the observed planner–executor  [x]  owner: builder
+### 3.1. Dependency viability spike + UIA backend decision + markers + mypy overrides  [x]  owner: builder
 - accept:
   - a) `uv add pywinauto pyautogui pyperclip mss` inside `core/` resolves on CPython 3.13; the resolved versions are pinned in `pyproject.toml` in the same change and `uv.lock` changes only for these additions (no existing pin moves — GR-010). `uv tree --invert pywinauto` output is pasted into the report (shows pywin32/comtypes, and whether Pillow arrives via pyscreeze); `[tool.uv] exclude-dependencies` is byte-identical.
   - b) **real import + one real UIA call (the primary path).** `cd core && uv run python -c "from pywinauto import Desktop; ws = Desktop(backend='uia').windows(); print('PYWINAUTO_OK windows=%d' % len(ws)); print('PYWINAUTO_TITLE=%r' % ws[0].window_text())"` prints `PYWINAUTO_OK windows=<n>` with `n >= 1` and a non-empty `PYWINAUTO_TITLE=`. Then a second probe drives one control call against a real app: launch `notepad.exe` via `subprocess.Popen`, resolve it with `Desktop(backend="uia").window(title_re=".*(Notepad|Bloc de notas).*")`, and print `PYWINAUTO_UIA_OK controls=<m>` where `m = len(win.descendants())` and `m >= 3`. Both probes exit 0. Paste both outputs verbatim.
@@ -552,7 +552,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) mypy overrides (`:77-98`) gain exactly the packages that were installed — `pywinauto`, `pywinauto.*`, `pyautogui`, `pyautogui.*`, `pyperclip`, `mss`, `mss.*`, plus `uiautomation`, `uiautomation.*` only if (c) ran; `uv run mypy .` clean; `uv run pytest -q` still 0 failed with the same deselected count.
 - how: MODIFY `core/pyproject.toml` at `:7-30` (deps), `:77-98` (overrides), `:108-112` (addopts + markers). Run `uv add pywinauto pyautogui pyperclip mss` and, only on failure of (b), `uv add uiautomation` — both write `uv.lock` and both are a capability change, explicitly not the deferred hygiene pass. Run each probe as its own command so a failure is attributable; capture stdout+stderr. Record every spike output verbatim in the node report, and state the `UIA_BACKEND=` decision explicitly before node 3.2 starts — the branch never proceeds on an assumed backend.
 
-### 3.2. UIA layer (serialized, timed out, compact tree)  [ ]  owner: builder
+### 3.2. UIA layer (serialized, timed out, compact tree)  [x]  owner: builder
 - accept:
   - a) `uia_windows()` returns `[{title, pid, class_name, rect}]` for every top-level window; a test asserts Notepad appears after launching it under `-m notepad`, and a non-GPU test asserts the function exists and is lazy (importing `control.uia` must not import pywinauto — proved with `sys.modules`).
   - b) `uia_tree(window, max_lines=200, max_depth=6)` renders ≤200 lines of `ControlType "name" [auto_id] (x,y,w,h)`, truncating values to 80 chars and collapsing anonymous containers; the Notepad tree contains the editor control.
@@ -562,7 +562,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) A UIA failure produces `Observation(status="error", detail=<redacted>)` and never raises into the planner.
 - how: CREATE `core/allice_core/control/uia.py` — lazy `from pywinauto import Desktop` inside `_desktop()`; `_WORKER: ThreadPoolExecutor`; `async def _call(fn, *args, timeout=...)` using `loop.run_in_executor` + `asyncio.wait_for`; tree walking over `element.descendants()` reading `element_info.control_type`, `.name`, `.automation_id`, `.rectangle`. MIRROR `memory/db.py`'s single-connection + lock discipline (one worker, one lock). CREATE `core/tests/control/test_uia_notepad.py` with `pytestmark = pytest.mark.notepad` and a `subprocess.Popen("notepad.exe")` + teardown `terminate()`.
 
-### 3.3. Input layer (SendInput via pyautogui, unicode via clipboard)  [ ]  owner: builder
+### 3.3. Input layer (SendInput via pyautogui, unicode via clipboard)  [x]  owner: builder
 - accept:
   - a) `click_at(x, y, button="left", clicks=1)`, `move_to`, `scroll(amount)`, `hotkey("ctrl","s")`, `type_text(text)` exist and validate arguments (negative coords allowed — multi-monitor, non-int rejected) in a table test with pyautogui monkeypatched.
   - b) `type_text("hola")` on ASCII goes through `pyautogui.write`; `type_text("ñandú")` goes through `pyperclip.copy` + `hotkey("ctrl","v")` — asserted by spies, not by looking at a screen.
@@ -570,7 +570,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - d) `input.py` is imported lazily (no pyautogui at `control/__init__` import) and every function is `async` at the tool boundary, with the blocking call in the UIA-style worker or `asyncio.to_thread` for fast primitives.
 - how: CREATE `core/allice_core/control/input.py` — module docstring states the failsafe policy and the ASCII/unicode rule; constants `FAILSAFE_ABORT_DETAIL`, `PYAUTOGUI_PAUSE = 0.02`. Do not add `pynput`: it is not needed (SendInput is under pyautogui) and the old plan's mention of it was an alternative, not a requirement.
 
-### 3.4. Screen capture (mss → PNG bytes, monitor-correct)  [ ]  owner: builder
+### 3.4. Screen capture (mss → PNG bytes, monitor-correct)  [x]  owner: builder
 - accept:
   - a) `capture(monitor=0)` returns `{png: bytes, width, height, monitor: {left, top, width, height}}`; `png` starts with the PNG signature and decodes with `struct`-level IHDR width/height equal to `width`/`height` (no Pillow needed).
   - b) `monitor=1..n` maps to `mss.monitors[1..n]`; a request for a monitor that does not exist raises `ScreenUnavailable` (a typed error) and the tool returns `available:false` + detail.
@@ -578,7 +578,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - d) A 1920×1080 capture returns in <500 ms and its size is logged in the Observation (so the grounding call's payload size is a measured number, not a guess).
 - how: CREATE `core/allice_core/control/screen.py` — `import mss` and `from mss.tools import to_png` lazily; `with mss.mss() as sct:` (the context manager closes the device context). MIRROR the "documented units" docstring style of `voice/capture.py` (physical pixels, monitor 0 = union).
 
-### 3.5. Shell layer (allowlisted PowerShell, injection-proof)  [ ]  owner: builder
+### 3.5. Shell layer (allowlisted PowerShell, injection-proof)  [x]  owner: builder
 - accept:
   - a) `run(cmdlet, *, timeout=20)` executes only when the first token matches a `ALLOWED_CMDLETS` prefix (`Get-`, `Test-Path`, `Resolve-Path`, `Get-ChildItem`, `Get-Process`, `Get-ItemProperty`) and contains no `;`, `|`, `&`, backtick or `$(`, returning `{stdout, stderr, exitCode, durationMs}`.
   - b) Anything else is dispatched only through `irreversible=True` (always confirm) — proven by a table test over `Remove-Item`, `Stop-Process`, `Set-ItemProperty`, `"Get-Process | Stop-Process"`, `` "Get-Date`; Remove-Item x" ``.
@@ -586,7 +586,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - d) A timeout kills the child (`proc.kill()`) and returns `status="timeout"`; stderr is captured and truncated to 2000 chars.
 - how: CREATE `core/allice_core/control/shell.py` — `asyncio.create_subprocess_exec` (never `shell=True`), `ALLOWED_CMDLETS: Final[tuple[str, ...]]`, `_encode(command) -> str` (utf-16-le + base64), `SHELL_TIMEOUT_SECONDS = 20`. Note in the docstring that COM automation (Excel/Word) would be a PowerShell script inside the allowlist's `Get-`/`Test-` shape or a new irreversible tool — out of scope here.
 
-### 3.6. Planner: one agent, real tools, step budget, cancel  [ ]  owner: builder
+### 3.6. Planner: one agent, real tools, step budget, cancel  [x]  owner: builder
 - accept:
   - a) `build_agent(routed, registry, gate, service)` returns `Agent[ControlDeps, TaskOutcome]` with `output_type=TaskOutcome`, `deps_type=ControlDeps`, `retries=2`, and one tool registered per `registry.specs()` in order, each with `name=spec.name`, `description=spec.description`, and the wrapped callable preserving the signature (JSON schema asserted for one tool: `{"properties":{"window","control"},...}`).
   - b) Each tool call performs: cancel check → `gate.allow(spec, summary)` → `audit.append` → `registry.dispatch` → `bus.publish("task.step", …)` → returns a compact observation dict (≤500 chars) to the model. A denial returns `{"denied": true, "reason": …}` to the model instead of raising, so the model can re-plan (and the audit records the denial).
@@ -598,7 +598,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - h) The chat turn is untouched: `agent.py` is not modified, `to_model_messages` stays text-only, and `test_agent_stream.py` passes unmodified.
 - how: CREATE `core/allice_core/control/planner.py` — `ControlDeps` dataclass (`task_id, registry, gate, audit, bus, settings, cancel, steps` — `settings` is the zero-arg provider so a switch change applies to the next decision, `steps` is the mutable counter), `TaskOutcome(summary: str, ok: bool)`, `PLANNER_PROMPT` (states: one tool per step, never invent a window title, prefer UIA over coordinates, stop when the goal is met, never repeat a failed step verbatim), `build_agent`, `run_task`. Registration: `agent.tool(_wrap(spec.func), name=spec.name, description=spec.description)` with `functools.wraps` (verified to preserve the schema). MODIFY `control/service.py` — `start_task`/`cancel`/`status`/`in_flight` and the observation policy (`uia_tree` first; if the tree is `None`/`unusable` and `grounding` is enabled, attach `grounding.describe(png)`). MODIFY `core/allice_core/app.py` — three closures (`POST /control/tasks`, `POST /control/tasks/{id}/cancel`, `GET /control/status`) before `return app`, plus the task set in `app.state.pending_tasks` and its cancellation in the lifespan.
 
-### 3.7. Branch-3 gates + the Notepad round trip  [ ]  owner: tester
+### 3.7. Branch-3 gates + the Notepad round trip  [x]  owner: tester
 - accept:
   - a) `cd core && uv run ruff check . && uv run mypy .` → clean (strict; the four Windows modules are fully annotated with the override list from 3.1).
   - b) `cd core && uv run pytest -q` → 0 failed, nothing deselected beyond the 7 + the `notepad`/`live` tests (report the exact numbers).
@@ -608,7 +608,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) Manual: start the app, ask for a 2-step task on Notepad, and confirm the panel shows both steps and `audit.jsonl` has two rows with the task id; state in the report that this is the FIRST live appearance of the confirm window only if a gated action was actually triggered (otherwise leave the note for 5.1).
 - how: run the gates; paste the audit excerpt (2 lines) and the panel screenshot path into the worklog. Never mark (c) on a skipped test.
 
-## 4. Vision grounding (vision-slot only, off by default)  [ ]  owner: builder
+## 4. Vision grounding (vision-slot only, off by default)  [~]  owner: builder
 > **Decided and authoritative (R-010, ESC-2/ESC-6 approved 2026-10-27).** The backend is the `vision` slot answering a structured bbox question — no weights, no download, no VRAM, no ONNX. The only gate is node 1.7's verdict: with `IMAGE_SUPPORTED=true` this branch runs as written; with `false` or `unknown` it is BLOCKED on that evidence — no node here runs, branches 3 and 5 ship UIA/SendInput-only, and `permissions.grounding` stays visible-but-inert with the honest detail from 4.1(c). There is no pending question left to answer; a `false` verdict is a measurement, not an escalation.
 ### 4.1. Grounding service: screenshot → ActionTarget list, one request, no local model  [ ]  owner: builder
 - accept:

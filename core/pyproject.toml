@@ -27,6 +27,16 @@ dependencies = [
     "sounddevice>=0.5.6",
     "sqlite-vec==0.1.9",
     "uvicorn>=0.34",
+    # Windows automation (SP-6 branch 3, node 3.1): UIA tree/read/act through pywinauto (which
+    # brings pywin32 and comtypes), SendInput + clipboard for typing through pyautogui/pyperclip
+    # (pyautogui pulls pyscreeze and therefore Pillow), and screen capture through mss. Pinned
+    # exactly: these speak COM to live windows, so a version bump is a behaviour change that has to
+    # be measured on a real app, not absorbed silently. ``exclude-dependencies`` below is unrelated
+    # and stays untouched (GR-010 defers every other dependency decision).
+    "mss==10.2.0",
+    "pyautogui==0.9.54",
+    "pyperclip==1.11.0",
+    "pywinauto==0.6.9",
 ]
 
 [dependency-groups]
@@ -94,6 +104,16 @@ module = [
     # fastembed is typed but drags onnxruntime's untyped session objects into the signatures.
     "fastembed",
     "fastembed.*",
+    # Windows automation (SP-6 node 3.1). UIA/COM and the input primitives ship no stubs, and every
+    # call site in ``control/`` is annotated by hand, so ignoring the missing stubs here is narrower
+    # than describing wrapper types for libraries that only exist on Windows.
+    "pywinauto",
+    "pywinauto.*",
+    "pyautogui",
+    "pyautogui.*",
+    "pyperclip",
+    "mss",
+    "mss.*",
 ]
 ignore_missing_imports = true
 
@@ -106,11 +126,15 @@ asyncio_mode = "auto"
 # real-model tests; `-m embedding` does the same for the one test that downloads fastembed's
 # bge-small ONNX model. `live` is deliberately in the default exclusion: it is the one test that
 # sends a real request to opencode-go, so it is collectible but never runs unasked
-# (`uv run pytest -q -m live tests/control/test_image_capability.py -s`). --strict-markers keeps
-# a typo from silently deselecting a whole module.
-addopts = "-ra -m \"not gpu and not embedding and not live\" --strict-markers"
+# (`uv run pytest -q -m live tests/control/test_image_capability.py -s`). `notepad` is excluded for
+# the same reason one level down: it drives the real Notepad over UIA, so it needs an interactive
+# desktop session and must never run in a headless check
+# (`uv run pytest -q -m notepad tests/control/test_uia_notepad.py`). --strict-markers keeps a typo
+# from silently deselecting a whole module.
+addopts = "-ra -m \"not gpu and not embedding and not live and not notepad\" --strict-markers"
 markers = [
     "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
     "embedding: needs the downloaded fastembed ONNX model (deselected by default)",
     "live: sends one real request to opencode-go (needs ALLICE_OPEN_CODE_SUBSCRIPTION_KEY and network; deselected by default)",
+    "notepad: drives the real Notepad through UIA (needs a desktop session; deselected by default)",
 ]

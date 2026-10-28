@@ -695,3 +695,589 @@ becoming deterministic, not by hiding it.
 - Files touched: `.aiw/worklogs/allice-computer-control.md` (appended this entry only).
 - Decisions: Committed the worklog path alone (`git add -- <path>`, never `-A`) after `git status --porcelain` showed exactly one modified path and nothing untracked; confirmed the diff was a pure addition (`git diff --numstat` = `10 0`, hunk header `-677,3 +677,13`) before committing, so no earlier entry could have been rewritten. This entry rides its own terminal bookkeeping commit so the tree ends clean -- the worklog-records-the-worklog regress stops here by explicit decision, not by omission.
 - Issues: none.
+
+## [2026-10-28 07:35] builder — 3.1 + 3.2: real Windows automation deps, `UIA_BACKEND=pywinauto`, the UIA layer
+- Sub-plan: SP-6 (allice-computer-control) — branch 3, nodes **3.1** and **3.2** only. 3.3 (input), 3.4 (screen), 3.5 (shell),
+  3.6 (planner) and every `app.py` wiring are untouched.
+- Status: DONE — 3.1 (a)–(f) and 3.2 (a)–(f) all met, each with a pasted evidence line below. **`UIA_BACKEND=pywinauto`**
+  (Phase A of 3.1(c) never ran: 3.1(b) passed on the first attempt, so `uiautomation` was **not** installed and no
+  `core/_spike_uia_phase_a.py` was ever created).
+- Summary: `pywinauto 0.6.9`, `pyautogui 0.9.54`, `pyperclip 1.11.0`, `mss 10.2.0` are installed, pinned exactly and in the
+  lock; a real `Desktop(backend="uia")` enumerated 6 windows and resolved a live Notepad with 26 descendants (exit 0); the
+  `notepad`/`live` markers and their `addopts` exclusions are registered; the four libraries are in the mypy override list; and
+  `control/uia.py` implements `uia_windows`, `uia_tree`, `uia_set_text`, `uia_get_text` and `uia_click` over one serialized
+  `ThreadPoolExecutor(max_workers=1)` with `UIA_TIMEOUT_SECONDS = 8`, a replaced worker on timeout, and every failure returned
+  as an `Observation`. The Notepad suite drives the real app: a 27-line tree containing the editor, a `set_edit_text` →
+  `get_value` round trip of `"hola"`, a real `click_input` that opens the File menu, and an unknown locator that returns
+  `status="error"`.
+
+**(a) dependencies — `uv add pywinauto pyautogui pyperclip mss` on CPython 3.13.16**
+```
+Resolved 111 packages in 8.79s
+ + comtypes==1.4.17   + mouseinfo==0.1.3    + mss==10.2.0        + pyautogui==0.9.54
+ + pygetwindow==0.0.9 + pymsgbox==2.0.1     + pyperclip==1.11.0  + pyrect==0.2.0
+ + pyscreeze==1.0.1   + pytweening==1.2.0   + pywin32==312       + pywinauto==0.6.9
+ + six==1.17.0
+```
+`core/uv.lock` diff is **additions only** — `git diff --numstat core/uv.lock` → `229  0`: no existing pin moved (GR-010).
+`core/pyproject.toml` gained exactly four dependency lines (`mss==10.2.0`, `pyautogui==0.9.54`, `pyperclip==1.11.0`,
+`pywinauto==0.6.9`) plus one explanatory comment; `[tool.uv] exclude-dependencies = ["onnxruntime"]` is byte-identical
+(`git diff` shows it only inside my comment's prose, never as a changed line; `git show HEAD:core/pyproject.toml` still has its
+one occurrence).
+
+`uv tree --invert pywinauto` — note: uv 0.13.1 rejects the plan's positional form (`error: unexpected argument 'pywinauto'
+found`); the equivalent invocation is `--invert --package`:
+```
+pywinauto v0.6.9
+└── allice-core v0.1.0
+```
+`uv tree --package pywinauto` (the transitive set the report is asked to show):
+```
+pywinauto v0.6.9
+├── comtypes v1.4.17
+├── pywin32 v312
+└── six v1.17.0
+```
+`uv tree --package pyautogui` → `mouseinfo 0.1.3 (→ pyperclip)`, `pygetwindow 0.0.9 (→ pyrect)`, `pymsgbox 2.0.1`,
+`pyscreeze 1.0.1`, `pytweening 1.2.0`. **Measured correction to the plan's gotcha:** `pyscreeze 1.0.1` declares *no*
+dependencies, so Pillow did **not** arrive through it — `uv tree --invert --package pillow` shows `pillow v13.0.0` was already
+present via `fastembed 0.9.1` at HEAD (`git show HEAD:core/uv.lock` contains `name = "pillow"`).
+
+**(b) real import + real UIA call — both exit 0**
+```
+=== probe b1 ===
+PYWINAUTO_OK windows=6
+PYWINAUTO_TITLE='Taskbar'
+exit=0
+=== probe b2 ===
+PYWINAUTO_UIA_OK controls=26
+PYWINAUTO_UIA_TITLE='Untitled - Notepad'
+PYWINAUTO_UIA_CLASS='Notepad'
+exit=0
+```
+`UIA_BACKEND=pywinauto`
+
+**(c) Phase A** — not run (3.1(b) passed). No `uiautomation` pin, no mypy override for it, no `_spike_uia_phase_a.py`.
+
+**(e)/(f) markers, addopts and overrides**
+```
+addopts = "-ra -m \"not gpu and not embedding and not live and not notepad\" --strict-markers"
+markers += notepad: drives the real Notepad through UIA (needs a desktop session; deselected by default)
+mypy overrides += pywinauto, pywinauto.*, pyautogui, pyautogui.*, pyperclip, mss, mss.*   (ignore_missing_imports = true)
+```
+```
+$ uv run pytest -q -m notepad --collect-only
+~~5/680 tests collected (675 deselected) in 5.70s~~ **5/688 tests collected (683 deselected) in 6.55s**
+$ uv run pytest -q -m live --collect-only
+tests/control/test_image_capability.py::test_the_vision_slot_accepts_an_image_part
+~~1/680 tests collected (679 deselected) in 5.72s~~ **1/688 tests collected (687 deselected) in 5.57s**
+```
+Neither run raises a marker error under `--strict-markers`. (The counts moved from 680 to 688 because the `escape_keys`
+table was added after the first collection run; the two marker runs were repeated on the final tree.)
+
+**3.2 evidence (real app, `-m notepad`)**
+- (a) `uia_windows` → `Observation(status="ok", data={"windows":[{title,pid,class_name,rect}, …]})`; the live test asserts the
+  launched pid, `title.endswith("Notepad")`, `class_name == "Notepad"` and a non-degenerate `{left,top,right,bottom}`.
+  Laziness is proved twice: a fresh `sys.executable -c "import sys, allice_core.control.uia; …"` prints `[]` for the
+  `{pywinauto, comtypes, pyautogui, pyperclip, mss}` intersection, and an AST check fails if any of them is imported at module
+  scope (the only import is inside `_desktop()`).
+- (b) a real tree, 27 lines, exact format, editor present:
+  ```
+  27 UIA lines from "Untitled - Notepad"   unusable: False
+  Window "Untitled - Notepad" [] (747,502,900,700)
+    Edit "Text Editor" [15] (755,553,884,618)
+      ScrollBar "Vertical" [NonClientVerticalScrollBar] (1622,553,17,601)
+      …
+    MenuBar "Application" [MenuBar] (755,533,884,19)
+      MenuItem "File" [] (755,533,32,19)
+  ```
+  Budgets are unit-tested on a fake tree: 80-char clip with `...`, quotes folded to `'`, newlines collapsed (one line per
+  control), `max_lines=5` → 5 lines + `truncated=True` + `"cut at 5 lines"`, `max_depth=3` → the walk stops at depth 3, and
+  anonymous `Pane`/`Group`/`Custom`/`Window` containers spend no line while their children inherit the depth.
+- (c) `uia_set_text` → `wrote 4 character(s) into "Text Editor" via set_edit_text {'path': 'set_edit_text', 'chars': 4}`;
+  `uia_get_text` → `'hola'`. The path is recorded in the Observation; `type_keys` remains the fallback branch (this machine's
+  Notepad exposes the ValuePattern, so that branch is `# pragma: no cover`-marked in the test, not claimed as exercised).
+- (d) `uia_click("Notepad", "File")` → `ok`, rect `(755,533,787,552)`, and the re-read tree contains `Menu "File"` with
+  `MenuItem "New Ctrl+N"`, `MenuItem "Save Ctrl+S"`, … — a **real click**, not the rect-only fallback the node allows.
+- (e) one `ThreadPoolExecutor(max_workers=1)`; `UIA_TIMEOUT_SECONDS = 8.0`; a sleeping fake (0.6 s, timeout 0.05) →
+  `Observation(status="timeout")` with `UIA_TIMEOUT_DETAIL`, `_worker.generation` +1, and the very next call on the replacement
+  pool answers `ok` while the abandoned job is still sleeping (unit test, no pywinauto).
+- (f) a job that raises → `status="error"` with `redact_text` applied (`password=hunter2` → `[redacted]`); a missing window →
+  `status="error"`, summary `no top-level window matches 'Nope'`, no traceback, never raised into the caller.
+- (c, fallback safety) `type_keys` parses `^ + % ~ ( ) { } [ ]` as modifiers/key names, so the fallback passes the text
+  through `uia.escape_keys` first (`"a+b"` → `"a{+}b"`, `"{}"` → `"{{}{}}"`); newlines/tabs are left to pywinauto. Table-tested.
+
+**Gates on the final tree (all from `core/`)**
+```
+uv run ruff check .         -> All checks passed!
+uv run mypy .               -> Success: no issues found in 84 source files
+uv run pytest -q            -> ~~667 passed, 13 deselected in 32.53s~~ **675 passed, 13 deselected in 32.63s**
+uv run pytest -q -m notepad -> 5 passed, 683 deselected, 1 warning in 21.02s
+```
+Baseline was `653 passed, 8 deselected` (GR-015): ~~+14 offline tests = 667~~ **+22 offline tests (14 + the 8-case
+`escape_keys` table) = 675**, and deselected 8 → 13 (+5 `notepad`). Nothing was skipped or deselected to get there.
+(Corrected 2026-10-28 07:52: the `type_keys` escaping helper and its table were added after the first gate run — same code
+otherwise — so both pytest lines above were re-measured on the final tree; ruff/mypy were re-run unchanged.)
+
+- Files touched: `core/pyproject.toml` (4 exact pins + comment, mypy overrides, `addopts`, `notepad` marker) ·
+  `core/uv.lock` (additions only) · `core/allice_core/control/uia.py` (**new**, primitives + worker + renderer) ·
+  `core/tests/control/test_uia.py` (**new**, ~~14~~ **22** offline tests — corrected 2026-10-28 07:52: the escaping table
+  added 8) · `core/tests/control/test_uia_notepad.py` (**new**, 5 live tests) ·
+  `.aiw/worklogs/allice-computer-control.md` (this entry). Nothing outside `core/` except this worklog; no commit.
+- Decisions:
+  - **Exact pins for the four new packages** (`==`, not `>=`) — the node says "the resolved versions are pinned", and these
+    speak COM to live windows, so a bump is a behaviour change that must be re-measured rather than absorbed. No existing pin
+    moved.
+  - **`UIA_BACKEND=pywinauto`, Phase A not run** — 3.1(b) passed on this machine on the first attempt, so 3.1(c) never triggers.
+  - **COM apartment per *thread*, not per job** (a measured deviation from the literal "around the work"): with
+    `CoInitializeEx … CoUninitialize` around each call, the **second** tree walk on the same worker returned a silently
+    truncated tree — Notepad's `TitleBar`/`MenuBar` and the editor's scroll bars vanished, `status="ok"`, 8 lines instead of
+    27. Cause: pywinauto caches its `CUIAutomation` client in a thread-local that survives `CoUninitialize`, so the next job
+    used a COM object from a torn-down apartment. Init-once-per-worker-thread fixed it (27 lines on every repeat); the single
+    `ThreadPoolExecutor(max_workers=1)`, the 8 s bound and replace-on-timeout are exactly as specified. Documented in the module
+    docstring and in `_in_apartment`.
+  - **All five primitives return `Observation`** (never a bare list): `uia_windows` puts the `[{title,pid,class_name,rect}]` list
+    in `data["windows"]`. That is the shape `Registry.dispatch` and node 3.6's tool wrapper consume unchanged, and it is the
+    only shape that can also satisfy 3.2(f) — a failure *is* an Observation.
+  - **Control functions take `(window, control)`** — locator = window title (exact, else substring) + automation id, exact name,
+    or name substring, with interactive control types preferred on a substring tie. Node 3.2(d) writes `uia_click(control)` as
+    shorthand; node 3.6's asserted schema is `{properties:{window,control}}`, so the pair is the faithful reading (3.1(c)
+    already rules that prose naming pywinauto is read through the chosen backend, not that a locator field disappears).
+  - **`tree_unusable` counts named *descendants* only** — a window that shows its own title and nothing inside is exactly the
+    custom-drawn case node 4.2 grounds on; counting the root title would have made every empty window look usable.
+  - **Two test modules**: `test_uia_notepad.py` carries the module-level `pytestmark = pytest.mark.notepad` the node mandates,
+    so the offline assertions 3.2(a)/(e) require (laziness, timeout, renderer) live in `test_uia.py` — a file the plan's desired
+    structure did not list but without which the acceptance list cannot be met, since a module-level marker deselects it by
+    default.
+  - Typed `Rect`/`WindowInfo` `TypedDict`s and `redact_text` on every `detail` — JSON-shaped data for the planner, reusing the
+    existing redaction rules rather than re-inventing them.
+- Issues: none blocking. Four notes for the tester: (1) importing pywinauto on our STA worker emits
+  `UserWarning: Revert to STA COM threading mode` once per process — that is pywinauto probing for MTA, finding our STA
+  apartment and adapting, i.e. the intended state, not a failure; (2) window resolution is title-based, so two windows with the
+  same title resolve to the first in Z-order (`uia_windows` exposes `pid` so a later tool can disambiguate — deliberately out of
+  3.2's scope); (3) `set_edit_text` is the path this machine exercises, so `type_keys` is covered by construction only, not by a
+  live run; (4) `uv tree --invert <pkg>` takes no positional package in uv 0.13.1 — use `--invert --package <pkg>`, as pasted
+  above.
+
+## [2026-10-28 07:49] builder — 3.3–3.5: input, screen capture, allowlisted shell
+- Sub-plan: SP-6 (allice-computer-control) · branch 3, nodes 3.3/3.4/3.5 only. `planner.py`, `service.py`, `app.py`, the
+  registry contents and branch 4 are untouched; nothing is registered as a control tool.
+- Status: DONE
+- Summary: Three lazy, async Windows primitive layers, each importing its library only inside the call that needs it and
+  returning `Observation`s instead of raising into the planner. `control/input.py` drives SendInput through pyautogui
+  (failsafe forced ON, ASCII typed, non-ASCII pasted via pyperclip) on `asyncio.to_thread` under one process-wide input lock.
+  `control/screen.py` grabs one monitor with `mss`/`to_png` into PNG bytes and nothing on disk, on its own single-worker
+  executor with a 5 s bound and replace-on-timeout. `control/shell.py` runs PowerShell through
+  `create_subprocess_exec` + `-EncodedCommand` (base64 UTF-16LE), with a read-only allowlist and a separate
+  always-confirmed path for everything else.
+
+**3.3 evidence (input)**
+- (a) `click_at(x, y, button="left", clicks=1)`, `move_to(x, y, duration=0.0)`, `scroll(amount)`, `hotkey(*keys)`,
+  `type_text(text)` — all `async`, all with the exact names the node lists. Table test (16 rows, pyautogui replaced by a
+  recorder) covers `"1"`, `1.5`, `True`, `None`, `button="primary"`, `clicks=0`, `clicks=True`, `duration=-1`,
+  `duration="fast"`, `hotkey()`, `hotkey("")`, `type_text(5)`: each is `status="error"` with a detail and the recorder stays
+  empty. Negative coordinates are accepted: `click_at(-1920, 40, button="right", clicks=2)` reaches
+  `gui.click(x=-1920, y=40, button="right", clicks=2)`.
+- (b) Spy proof, not a screenshot: `type_text("hola")` → one `write("hola")`, zero `pyperclip.copy`;
+  `type_text("ñandú")` → `copy("ñandú")` + `hotkey("ctrl", "v")`, zero `write`; `data["path"]` records `write`/`clipboard`.
+- (c) `FAILSAFE_ABORT_DETAIL = "mouse failsafe triggered (cursor in a screen corner)"` is exported; a fake child raises a
+  class named `FailSafeException` and the result is `status="aborted"` with exactly that detail and `data["failsafe"]=true`.
+  Honest wording: importing `control.input` does **not** import pyautogui (by design), so the guarantee is at first lazy
+  load — `_pyautogui()` re-asserts `FAILSAFE = True` and `PAUSE = 0.02`; a fake module seeded with `FAILSAFE=False`,
+  `PAUSE=0.1` is corrected to `True`/`0.02` (test with `sys.modules`).
+- (d) Laziness: a fresh `python -c "import sys, allice_core.control.input; …"` prints `[]` for the
+  `{pyautogui, pyperclip, mss, pywinauto}` intersection, and an AST check rejects any top-level import of them (the only
+  imports are inside `_pyautogui`/`_pyperclip`). Blocking calls run via `asyncio.to_thread` inside `_INPUT_LOCK`; `input.send`
+  is the exported capability and `policy_for` denies it with `computerControl` off.
+
+**3.4 evidence (screen)**
+- (a) `capture(monitor=0)` returns `{png: bytes, width, height, monitor: {left, top, width, height}}` (a `Capture`
+  `TypedDict`). **Pillow-free PNG-width proof:** the test checks `png[:8] == b"\x89PNG\r\n\x1a\n"`, reads the big-endian
+  chunk length and tag (`struct.unpack(">I", png[8:12])`, `png[12:16] == b"IHDR"`, length 13) and then
+  `struct.unpack(">II", png[16:24])`, asserting it equals `(shot["width"], shot["height"])`. No Pillow import exists in the
+  module or the test.
+- (b) `monitor=n` maps to `mss.monitors[n]`: a real test captures every index `0..len(monitors)-1` and compares the reported
+  rect to `{left, top, width, height}` from the same session. `capture(99)` raises `ScreenUnavailable`; `capture_screen(99)`
+  answers `status="unavailable"`, `data={"available": False, "monitor": 99}`, detail naming monitor 99.
+- (c) Gated by the capability: `ToolSpec(..., capabilities=screen.CAPABILITIES)` is `deny` with either `screenCapture` off or
+  `computerControl` off, `allow` with both on. No-file proof is two-sided: a real capture leaves the (isolated) data home
+  byte-identical by file set, and the source calls `to_png(shot.rgb, shot.size)` with no `output=` and contains no
+  `tempfile`/`write_bytes`/`NamedTemporaryFile`.
+- (d) **Measured on this machine** (mss 10.2, Python 3.13.16): five consecutive `capture()` runs on each 1920×1080 display —
+  monitor 1: 112.7 / 117.0 / 111.6 / 124.9 / 114.9 ms (**median 114.9 ms**, PNG 160,047 B); monitor 2:
+  234.6 / 232.0 / 235.8 / 232.2 / 235.9 ms (**median 234.6 ms**, PNG 1,345,224 B). The test re-times a cold 1920×1080 capture
+  and asserts `< 500 ms`; every success carries `byteSize` and `durationMs`, and the summary quotes the byte size.
+  A stuck capture (0.5 s job, 0.05 s bound) is `TimeoutError`, the worker generation increments, and the next call on the
+  replacement pool succeeds.
+
+**3.5 evidence (shell)**
+- Allowlist shipped exactly:
+  `ALLOWED_CMDLETS = ("Get-", "Test-Path", "Resolve-Path", "Get-ChildItem", "Get-Process", "Get-ItemProperty")`.
+- (a) `run(cmdlet, *, timeout=20)` executes only when the first token matches one of those prefixes (case-insensitive) and
+  the text contains none of `; | &` backtick `$(` — plus CR/LF, `>` and `<`, added because a line break is a statement
+  separator and redirection writes a file. Success data is `{stdout, stderr, exitCode, durationMs}` (+ `stderrTruncated`);
+  a non-zero exit stays `status="ok"` because the exit code is data the planner reads.
+- (b) Table over every named string — `Remove-Item …`, `Stop-Process -Name notepad`, `Set-ItemProperty …`,
+  `"Get-Process | Stop-Process"`, `` "Get-Date`; Remove-Item x" `` — plus `;`, `$(`, newline, `>`, `<` and `&` variants: each
+  is `is_allowlisted == False`, `run(...)` returns `status="denied"`, and the spawn recorder stays empty (nothing reached the
+  OS). A `ToolSpec(irreversible=True)` around `run_irreversible` is `policy_for == "confirm"` even with
+  `destructiveAlwaysConfirm=False`, while the allowlisted `run` spec is `allow`.
+- (c) The argv is exactly
+  `[powershell.exe, -NoProfile, -NonInteractive, -ExecutionPolicy, Bypass, -EncodedCommand, base64]`; a test asserts the joined
+  argv does not contain `"Get-Date"` and that `b64decode(argv[6]).decode("utf-16-le") == "Get-Date"`. No `shell` keyword
+  appears in any call (AST-checked), and the module contains one `create_subprocess_exec`.
+- (d) Timeout branch calls `process.kill()` then `await process.wait()` and returns `status="timeout"` with
+  `{"killed": True, "timeoutSeconds": …}`; proved hermetically with a hanging fake (kill+wait observed) and for real with
+  `run_irreversible("Start-Sleep -Seconds 5", timeout=0.3)` (returns in well under 3 s). stderr is decoded UTF-8 with a cp850
+  fallback and clipped to exactly 2000 chars; a 3000-char stderr yields `len == 2000`, `stderrTruncated == True`.
+
+**Gates on the final tree (all from `core/`)**
+```
+uv run ruff check .         -> All checks passed!
+uv run mypy .               -> Success: no issues found in 90 source files
+uv run pytest -q            -> 764 passed, 13 deselected in 40.25s   (baseline 675 passed / 13 deselected => +89)
+uv run pytest -q -m notepad -> 5 passed, 772 deselected, 1 warning in 20.85s
+```
+
+- Files touched: `core/allice_core/control/input.py` (new) · `core/allice_core/control/screen.py` (new) ·
+  `core/allice_core/control/shell.py` (new) · `core/tests/control/test_input.py` (new, ~~36~~ **27** tests) ·
+  `core/tests/control/test_screen.py` (new, 12 tests) · `core/tests/control/test_shell.py` (new, ~~41~~ **50** tests) ·
+  `.aiw/worklogs/allice-computer-control.md` (this entry). Nothing outside `core/` except this worklog; no commit; no
+  dependency or pin touched. — corrected 2026-10-28 07:56: the per-file counts were estimated before the first collection;
+  re-read with `uv run pytest -q --collect-only tests/control/<file>` (27 + 12 + 50 = the 89 that ran).
+- Decisions:
+  - **No `control_tool` decoration and no `Registry` instance** — the brief forbids registering in the tool registry, and
+    `control_tool`'s wrapper is a *sync* function, which would make `inspect.iscoroutinefunction` false on exactly the async
+    boundary 3.3(d) pins. Each module exports a `CAPABILITIES` frozenset so 3.6 can declare its `ToolSpec`s uniformly with
+    `uia.py`.
+  - **Input uses `asyncio.to_thread` + one `threading.Lock`, not the UIA executor** — 3.3(d) explicitly allows `to_thread`
+    for fast primitives, and a lock is what actually prevents two tasks' keystrokes from interleaving in pyautogui's
+    process-wide state. The failsafe is recognised by exception class *name*, because pyautogui is imported lazily and the
+    class is deliberately not a module-level symbol.
+  - **Screen uses its own single-worker executor** (same discipline as `uia._Worker`, not an import of that private class,
+    since `uia.py` is outside this brief) with a 5 s bound and replace-on-timeout: mss owns a device context per session and a
+    wedged driver must not park a task.
+  - **`mss.MSS` instead of the plan's `mss.mss()`** — the alias emits `DeprecationWarning: mss.mss is deprecated` on the
+    pinned 10.2.0 (measured); same session class, same `monitors`/`grab`, no pin change.
+  - **Blocking `capture()` + async `capture_screen()`** — 3.4(b) needs a typed `ScreenUnavailable` and 3.4's tool must answer
+    `available:false`; one function cannot both raise and return data, so the primitive raises and the async boundary maps.
+  - **Two shell entry points (`run` / `run_irreversible`)** — `ToolSpec` flags are static, so a single callable cannot be
+    "allowed when cheap, confirmed when not". 3.5(b)'s "anything else is dispatched only through irreversible=True" is
+    implemented as a separate callable whose spec must carry that flag, and the test pins `policy_for == "confirm"` with the
+    destructive switch off.
+  - **Rejection set is stricter than the five named markers**: CR/LF, `>` and `<` join them; documented in the module. The
+    allowlist is a command's first token, matched case-insensitively because PowerShell's verb matching is.
+  - Output decoding is UTF-8 with a cp850 fallback rather than a UTF-8 prologue in the command, because 3.5(c) requires the
+    encoded argv to decode back to the *original* command text verbatim.
+- Issues: none blocking. Notes for the tester: (1) **the display measured here is two 1920×1080 monitors (union
+  3840×1080, second display at x=1920), not the single display the brief assumed** — that is why 3.4(d) could be measured on
+  a real 1920×1080 display; mixed-DPI is still unit-tested only, as SP-4 R-008 says; (2) `pyautogui` is intentionally not
+  imported by `control.input`, so 3.3(c)'s "FAILSAFE at import" is proven at first lazy load (see the evidence above) rather
+  than reworded; (3) `screen.capture()` is sync and raises by design — 3.6's registry should wrap `capture_screen()`;
+  (4) the suite never moves the mouse or presses a key (all input tests use recorders); the only real desktop interaction is
+  the screen capture itself.
+
+
+## [2026-10-28 08:20] builder — 3.6 (a)-(h): the planner-executor, its step budget, its cancel and the three task routes
+- Sub-plan: SP-6 (allice-computer-control) — branch 3, node **3.6 only**. Nothing from branch 4 (no `grounding.py`, no
+  `click_target`, no `MAX_GROUNDING_CALLS`), no `control` settings section, no branch-5 work.
+- Status: DONE — (a)-(h) all met, each with the evidence line below. `agent.py` untouched (`git status --porcelain` lists no
+  `core/allice_core/agent.py`), `to_model_messages` still text-only, `tests/test_agent_stream.py` passes **unmodified**.
+- Summary: `control/planner.py` (new) builds one `Agent[ControlDeps, TaskOutcome]` (`output_type`, `deps_type`,
+  `retries=2`) with one dynamically registered tool per `registry.specs()` — the 11 primitives of 3.2-3.5, in declaration
+  order — and every call walks cancel → budget → gate → dispatch → audit → `task.step` → the model. `ControlService` gained
+  `start_task`/`cancel`/`status`/`in_flight`/`pending_tasks`/`observe`, and `create_app` gained `POST /control/tasks`,
+  `POST /control/tasks/{id}/cancel` and the extended `GET /control/status`, plus `app.state.pending_tasks` wired into the
+  lifespan's `finally`. Suite: **792 passed / 13 deselected** (+28: `tests/control/test_planner.py`).
+
+**`UIA_BACKEND` and the tool set.** `build_agent` registers, in this order (captured from `AgentInfo.function_tools` on a real
+run): `uia.list_windows`, `uia.read_tree`, `uia.click`, `uia.set_text`, `uia.get_text`, `input.type_text`, `input.hotkey`,
+`input.click_at`, `input.scroll`, `shell.run`, `shell.run_irreversible`. Capabilities: `uia.read` for the three readers,
+`uia.act` for click/set_text, `input.send` for the four input tools, `shell.run` for both shell tools. Only
+`shell.run_irreversible` is `irreversible=True`/`destructive=True` (R-011), so it is the one path that always confirms; the
+UIA/input primitives are non-destructive by the same reasoning node 4.2(b) uses for `click_target` (documented in the module).
+
+**(a) one agent, real tools, the schema 3.6(a) asserts.** Verbatim, `uia.click` as the model receives it:
+```
+{"additionalProperties": false, "properties": {"control": {"type": "string"}, "window": {"type": "string"}}, "required": ["window", "control"], "type": "object"}
+```
+`ctx` is injected and excluded from every tool schema (asserted for all 11), `output_tools == ["final_result"]`, and a run
+returns `TaskOutcome(summary=..., ok=...)`. **`functools.wraps` alone is not sufficient on pydantic-ai 2.61** — measured here:
+it copies the wrapped annotations and leaves `__wrapped__` in place, so registration fails with *"First parameter of tools
+that take context must be annotated with RunContext[...]"*. `planner._instrument` therefore sets `__signature__` (the
+original's parameters with `ctx` first) and `__annotations__` (the original's types plus `ctx` and `str`) explicitly; the plan's
+`_wrap` sketch is superseded by that, with the probe output recorded in the module docstring.
+
+**(b) the call path, and a denial that is data.** `test_a_tool_call_is_gated_dispatched_audited_announced_and_observed`
+asserts one dispatch, one `task.step` row (`{"taskId","index":1,"tool":"uia.click","target":"window=Notepad control=Save",
+"status":"ok"}`), two audit rows (`decision=allow/outcome=allowed` from the gate, written *before* the action, then
+`decision=allow/outcome=ok` from the planner with `durationMs`), and the model's JSON observation. A denial returns
+`{"denied": true, "reason": "this capability is switched off in Settings"}` (or "the user did not approve this action" after a
+refused confirmation), is audited, publishes a `task.step` with `status="denied"`, and **never dispatches** (`rig.calls == []`).
+The observation string is always valid JSON within `MAX_OBSERVATION_CHARS = 500`; a 200-line tree keeps its **head** plus a
+`"… (+N more)"` marker instead of vanishing (new test), because a renderer that dropped `data` would leave the UIA-first prompt
+with nothing to read.
+
+**Verbatim audit rows (real files, produced by `run_task` through a real `Gate` + `AuditLog`).** Denial (`computerControl`
+off, so the policy refuses before dispatch — 0 dispatches):
+```
+{"ts":"2026-10-28T13:19:09.236Z","taskId":"6f1c0e2b9d4a4d1e8b0f7c3a5e2d9b11","step":1,"tool":"uia.click","capabilities":["uia.act"],"decision":"denied","args":{"window":"Notepad","control":"Save"},"outcome":"denied","detail":"uia.click window=Notepad control=Save — refused: the capability is switched off in Settings","durationMs":null}
+```
+Budget stop (the model asks for a step forever; 12 dispatches, the 13th call refused):
+```
+{"ts":"2026-10-28T13:19:09.308Z","taskId":"6f1c0e2b9d4a4d1e8b0f7c3a5e2d9b11","step":13,"tool":"uia.click","capabilities":["uia.act"],"decision":"budget","args":{"window":"Notepad","control":"Save"},"outcome":"budget","detail":"step budget exhausted after 12 steps","durationMs":null}
+```
+
+**(c) the budget.** `MAX_TASK_STEPS = 12`; the 13th call writes the `decision="budget"` row above and raises
+`StepBudgetExceeded`, which unwinds the run into `task.error {"taskId","detail":"step budget exhausted after 12 steps"}`.
+`test_the_call_after_the_budget_stops_the_task_with_a_budget_row` asserts exactly 12 dispatches and that the budget row is the
+last row of the trail.
+
+**(d) starting a task.** `POST /control/tasks {"text": "abre el bloc de notas"}` → 200
+`{"taskId": "<hex>", "available": true, "detail": null}`; `task.started` is published **inside `start_task`, before the
+coroutine is created**, so the first model request cannot precede it — asserted by draining the subscriber queue from inside
+the model's first call (`published == [TASK_STARTED]`) and by the final `published == [TASK_STARTED, TASK_DONE]`. With
+`computerControl` off: `{"taskId": null, "available": false, "detail": "computer control is switched off in Settings"}` and
+**nothing** is published. A whitespace body and a missing model provider are the same shape with their own detail.
+
+**(e) cancel.** `POST /control/tasks/{id}/cancel` sets the flag **and** cancels the asyncio task, then waits (bounded, 2 s) for
+the coroutine to unwind before answering `{"cancelled": true}` — which is what puts the terminal `task.done {ok:false}` on the
+bus *before* the response (the plan's ordering), with the planner as the single writer of the ending (a second ending cannot
+follow). Second cancel → 404 (nothing left to stop). The between-two-calls property is proven with a 2-step `FunctionModel`
+script and a cancel fired *from the first tool*: `calls == ["first"]`, `task.step` index 1 only, `task.done {ok:false, steps:1}`.
+A second test sets the flag before the first call and asserts **no gate row and no dispatch at all** (the cancel check precedes
+the gate).
+
+**(f) `/control/status`, read per request.** Verbatim (grounding switched on, chat slot = `mimo-v2.6-flash`):
+```json
+{"available": true, "enabled": true, "detail": null, "pending": 0, "uia": true,
+ "grounding": {"enabled": true, "available": false,
+               "detail": "vision grounding is not available in this build: UIA is the only observation source"},
+ "planner": {"slot": "chat", "model": "mimo-v2.6-flash"}, "stepsInFlight": 0}
+```
+`uia` is `sys.platform == "win32" and importlib.util.find_spec("pywinauto") is not None` — a probe that never imports COM.
+`planner.model` follows `settings.models.chat` and `grounding.enabled` follows `permissions.grounding` on the next GET (test
+mutates the document between two requests: `mimo-v2.6-flash` → `otro-modelo`, `false` → `true`), and a task-level test proves
+the switch reaches the *next task's* observation with no restart (no note → the honest "not available" note).
+**`grounding.available` is `false` on purpose in this branch**: the module does not exist yet (branch 4), so reporting `true`
+would be a lie; 4.1(c)/4.3(b) replace this constant with the runtime verdict.
+
+**(g) offline failure modes.** A 3-step plan completes in order and all three observations are echoed in the 4th request
+(`read_tree:Notepad`, `click:Notepad/Save`, `read_tree:Save As`; steps 1,1,2,2,3,3 in the trail). A tool that raises becomes
+`status="error"` with a redacted detail (`"hunter2"` absent) and the model re-plans. A model that cannot fill `TaskOutcome`
+yields `task.error {"detail": "UnexpectedModelBehavior: Exceeded maximum output retries (2)"}` — the `(2)` is `retries=2`
+observed — with **zero dispatches and zero audit rows**: never a guessed action.
+
+**(h) the chat turn is untouched.** `git status --porcelain` lists no `agent.py`; `uv run pytest -q tests/test_agent_stream.py`
+→ `31 passed`; the whole suite is green.
+
+**Gates on the final tree (from `core/`)**
+```
+uv run ruff check .         -> All checks passed!
+uv run mypy .               -> Success: no issues found in 92 source files
+uv run pytest -q            -> 792 passed, 13 deselected in 37.52s   (branch-3 baseline 764/13 => +28)
+uv run pytest -q -m notepad -> 5 passed, 800 deselected, 1 warning in 20.87s
+```
+`pnpm`/`cargo` were not run: no `src/` or `src-tauri/` file was touched, and the six `task.*`/`permission.*` names were
+already present in all three places in `src/shared/api.ts` (lines 159-164, 182-187, 699-709), so nothing was added there.
+
+- Files touched: `core/allice_core/control/planner.py` (**new**, the agent, the declarations, the budget, `run_task`) ·
+  `core/allice_core/control/service.py` (tasks: `start_task`/`cancel`/`status`/`in_flight`/`pending_tasks`/`observe`, `aclose`
+  now stops tasks, `uia_available`) · `core/allice_core/app.py` (three routes + four response models + `pending_tasks` in the
+  lifespan) · `core/tests/control/test_planner.py` (**new**, 28 tests) · `core/tests/control/test_control_api.py` (one
+  assertion updated — see decisions) · `.aiw/worklogs/allice-computer-control.md` (this entry). No commit; no dependency, pin
+  or settings field touched.
+- Decisions:
+  - **`ControlDeps` carries the task, not the wiring** (`task_id, registry, audit, bus, settings, cancel, steps`). The plan's
+    sketch also listed `gate`; it is instead bound into the tool wrappers by `build_agent`, so every agent built from a service
+    asks *that* service's gate. A second `Gate` would have its own pending map, and an approval POSTed to the service could then
+    never wake the agent's wait — one field fewer, one impossible bug fewer.
+  - **`build_agent(routed, registry, gate, service)` keeps the signature 3.6(a) names**, and `service` is used for real: it is
+    the `ObservationPolicy` (`observe`) the wrapper calls after each dispatch, which is where branch 4 attaches grounded targets
+    without touching this module.
+  - **The gate writes the decision row before the action; the planner writes the outcome row after it.** 3.6(b) lists
+    `audit.append` before `registry.dispatch`, which `gate.allow` already does (and must: a decision must be on disk before the
+    machine is touched). The planner's row adds `outcome`/`durationMs`, exactly as `audit.py`'s docstring describes.
+  - **`functools.wraps` + explicit `__signature__`/`__annotations__`**, because the plan's `_wrap` form fails registration on
+    2.61 (measured; see (a)). This is the one place the plan's "how" was factually wrong.
+  - **A denied call counts as a step** (the counter increments before the gate): the budget bounds *attempts*, so a model that
+    loops on a denial cannot run forever, and every tool call has exactly one panel index.
+  - **`cancel` is `async` and bounded**: it waits up to `CANCEL_SETTLE_SECONDS = 2.0` for the coroutine to unwind so the route's
+    `{cancelled: true}` is truthful (the `task.done` is already published). A wedged COM call cannot be interrupted from
+    Python, so this is a bound, not a delay.
+  - **`/control/status` keeps branch 2's `available`/`enabled`/`detail`/`pending` and adds the four fields 3.6(f) names** — a
+    superset, so the confirm page's existing reads do not narrow. `test_control_api.py`'s exact-dict assertion for this route
+    was updated to the extended payload (the only edit to a branch-2 test, and it is the assertion 3.6(f) supersedes).
+  - **Observation rendering reduces rather than drops**: strings and list items are halved along a fixed ladder so a tree keeps
+    its head. Reported as a decision because "≤500 chars" plus a 200-line tree is otherwise a contradiction in the plan.
+  - **`uia` is probed with `find_spec`, never an import** — `/control/status` must not initialise COM in a session that may
+    never control anything.
+- Issues: none blocking. Notes for the tester: (1) `grounding.available` is `false` with a stated reason in this branch (branch 4
+  owns the real verdict) — 3.6(f) requires the field, not that it be true; (2) the *live* desktop behaviour (a real task on
+  Notepad through these tools) is 3.7(c)/(f) and 5.1; everything here is `FunctionModel` + fake tools by design, so no click or
+  keystroke happened in this run; (3) `POST /control/tasks/{id}/cancel` answers 404 for an id that already ended (not 409):
+  there is no ledger for tasks and "not running" is the honest answer; (4) a cancel while the gate is asking resolves the
+  confirmation as `cancelled` and writes one `cancelled` row — the branch-2 behaviour, now reachable from a task.
+- Note added 2026-10-28 08:27 (nothing above changed): **`POST /control/tasks` has no UI caller in the tree yet.** Node 2.4
+  built the task panel to *render* `task.*` and the confirm window to *answer* `permission.*`, and no node's `how` names a
+  control that starts a task, so the route is exercised by the tests and would be by hand (`curl`) only. Branch 5's scenarios
+  need one (a chat affordance or a dedicated "ask Allice to do it" control) — raising it here rather than inventing a
+  frontend change this brief does not authorise.
+
+## [2026-10-28 08:40] tester — 3.7 (a)–(f): branch-3 gates green, and the Notepad round trip witnessed in the real app
+- Sub-plan: SP-6 (allice-computer-control) — branch 3, node **3.7 only**. Nodes 3.1–3.6 were read, not re-verified: their
+  acceptance lists belong to their own nodes; what is verified here is 3.7's (a)–(f) on the tree as it stands.
+- Status: DONE — **(a)–(f) all PASS**. (c) passed on 5 tests that **ran**, none skipped; the write path and the click are
+  named below. (f) is a **live 2-step task on real Notepad**, driven by `mimo-v2.6-flash`, with the panel, the SSE frames and
+  the audit rows pasted verbatim.
+- Summary: `ruff` clean, `mypy` clean (92 files), `pytest -q` **792 passed / 13 deselected / 0 failed**, `-m notepad`
+  **5 passed / 800 deselected** (no skip), biome 83 files clean, `tsc` exit 0, vitest **417 tests / 26 files**, cargo
+  **75 passed**, `fmt`/`clippy` clean. Live: app launched with `pnpm tauri dev`, sidecar port discovered, two tasks POSTed over
+  HTTP; the second asked for exactly two tool calls and produced `uia.read_tree` → `uia.set_text` (`task.done {ok:true,
+  steps:2}`), the panel rendered both rows and `Done — 2 steps`, Notepad ended up containing `hola mundo`, and the audit file
+  holds the matching rows. The confirm window was **not** exercised (no gated action was triggered) — 5.1's to prove.
+- Files touched: **none** — this entry only. `%APPDATA%\Allice\settings.json` was patched for the live run and **restored
+  byte-for-byte** (see "settings document" below); the app's own launch migration also rewrote it and that rewrite was
+  reverted with the same restore. `git status --porcelain` after the run lists exactly the files builder had left uncommitted.
+
+**Verdict table (measured on this tree, all commands from the named directory)**
+
+| Item | Verdict | Evidence (exact output, trimmed) |
+|------|---------|-----------------------------------|
+| 3.7 (a) ruff + mypy | PASS | `cd core && uv run ruff check .` → `All checks passed!`, exit 0 · `uv run mypy .` → `Success: no issues found in 92 source files`, exit 0. Overrides (`core/pyproject.toml:110-116`) carry `pywinauto`, `pywinauto.*`, `pyautogui`, `pyautogui.*`, `pyperclip`, `mss`, `mss.*` — and **no** `uiautomation`, consistent with `UIA_BACKEND=pywinauto` (Phase A never ran). |
+| 3.7 (b) pytest 0 failed | PASS | `uv run pytest -q` → `792 passed, 13 deselected in 37.49s`, exit 0. Deselection reconciles exactly: 792 + 13 = 805 collected = 7 (`gpu`/`embedding`) + 5 (`notepad`) + 1 (`live`); nothing else is deselected and nothing was skipped. |
+| 3.7 (c) `-m notepad` | PASS, **not** on a skip | `uv run pytest -q -m notepad --durations=5` → `5 passed, 800 deselected, 1 warning in 21.61s`, exit 0 (the warning is pywinauto's `Revert to STA COM threading mode`, the intended STA state). **Write path: `set_edit_text`.** **Click: a real click** (`click_input`), evidenced by the popup appearing in the tree — not the rect-only fallback the node allows. See the probe block below. |
+| 3.7 (d) frontend | PASS | `pnpm biome check .` → `Checked 83 files in 600ms. No fixes applied.`, exit 0 · `pnpm exec tsc --noEmit` → no output, exit 0 · `pnpm test` → `Test Files 26 passed (26)` / `Tests 417 passed (417)`, exit 0. |
+| 3.7 (e) Rust | PASS | `cd src-tauri && cargo test` → single target, `running 75 tests` / `test result: ok. 75 passed; 0 failed; 0 ignored`, exit 0 (68 + 7) · `cargo fmt --check` exit 0 · `cargo clippy -- -D warnings` → `Finished dev profile`, exit 0. |
+| 3.7 (f) live 2-step task | PASS | Real app + real sidecar + real Notepad + `mimo-v2.6-flash`. `task.step` 1 `uia.read_tree window=Untitled - Notepad ok`, 2 `uia.set_text window=Untitled - Notepad control=Text Editor ok`, `task.done {"ok":true,"steps":2}`; panel tree + screenshot below; 4 audit rows for the task id (2 per step, verbatim below); `uia_get_text` in a separate process reads back `'hola mundo'`. |
+| 3.7 (f) confirm window | **NOT TRIGGERED — not claimed** | No gated action ran: every tool was allowed (`uia.read`/`uia.act`, `computerControl` on, no `destructive`/`irreversible` spec), `GET /control/status` stayed `pending: 0` and no `permission.*` frame appeared on `/events`. The window's first live appearance therefore stays **unproven** and is left to 5.1, exactly as 3.7 orders. |
+
+**(c) which write path, and whether the click was real** — my own probe (not the test module), python 3.13.16, pywinauto 0.6.9, fresh `notepad.exe` (pid 7384) terminated afterwards:
+
+```
+WINDOW {'title': 'Untitled - Notepad', 'pid': 7384, 'class_name': 'Notepad', 'rect': {'left': 747, 'top': 502, 'right': 1647, 'bottom': 1202}}
+SET_TEXT status=ok summary=wrote 4 character(s) into "Text Editor" via set_edit_text path='set_edit_text' chars=4
+GET_TEXT status=ok text='hola'
+CLICK status=ok rect={'left': 755, 'top': 533, 'right': 787, 'bottom': 552} clicked=True
+TREE lines=36 unusable=False
+   |   Menu "File" [] (755,552,229,196)
+   |     MenuItem "New Ctrl+N" [1] (758,555,223,22)
+   |     MenuItem "Open... Ctrl+O" [2] (758,599,223,22)
+   |     MenuItem "Save Ctrl+S" [3] (758,621,223,22)
+   |     MenuItem "Save As... Ctrl+Shift+S" [4] (758,643,223,22)
+   |     MenuItem "Exit" [7] (758,723,223,22)
+HAS_SAVE_MENUITEM True
+```
+
+Reading: the ValuePattern path took the write — `path='set_edit_text'`, `set_edit_text` reported in the summary, `get_value`
+read `'hola'` back, so the tree is the **real popup** that only exists while the File menu is open. `type_keys` is therefore
+the **unexercised** branch on this machine (it is `# pragma: no cover` in `test_uia_notepad.py:139-140`, honestly marked), and
+the click is a genuine `click_input`, not 3.2(d)'s rect-assertion fallback.
+
+**(f) how the task was started — exact, reproducible steps**
+
+1. `pnpm tauri dev` from the repo root. Vite 8.3.5 came up on `:1420`, cargo built in `52.45s`, `target\debug\allice.exe`
+   started (pid 17004, `MainWindowTitle` = `Allice`). **The app's own launch migration fired** and rewrote
+   `%APPDATA%\Allice\settings.json` to `models: mimo-v2.6-flash ×3` and added `permissions.grounding: false`, keeping my
+   `computerControl: true`. So the mandated model (GR-003/GR-009) was in place **without** any hand edit to `models`.
+2. Sidecar discovered as the only loopback listener owned by `python.exe`: **port 56358** (pid 5044, child of the app).
+   ```
+   GET /health        -> {"ok":true,"version":"0.1.0","models":{"chat":"mimo-v2.6-flash","vision":"mimo-v2.6-flash","utility":"mimo-v2.6-flash"}}
+   GET /control/status-> {"available":true,"enabled":true,"detail":null,"pending":0,"uia":true,
+                          "grounding":{"enabled":false,"available":false,"detail":"vision grounding is not available in this build: UIA is the only observation source"},
+                          "planner":{"slot":"chat","model":"mimo-v2.6-flash"},"stepsInFlight":0}
+   ```
+3. Notepad pre-opened by me (`notepad.exe`, pid 4276) — **required**, because no registered tool starts a process
+   (`shell.run`'s allowlist is `Get-*`/`Test-Path`/`Resolve-Path`/`Get-ChildItem`/`Get-Process`/`Get-ItemProperty`); see
+   issue 5.
+4. Event capture: `curl.exe -N -s http://127.0.0.1:56358/events > %TEMP%\sp6_sse.log`.
+5. `POST http://127.0.0.1:56358/control/tasks` with `{"text": …}` — body of the accepted run (JSON-escaped):
+   `En la ventana 'Untitled - Notepad' que ya esta abierta, escribe el texto 'hola mundo' en el control 'Text Editor'. Haz exactamente dos llamadas a herramientas, ni una mas: la primera uia.read_tree con window='Untitled - Notepad'; la segunda uia.set_text con window='Untitled - Notepad', control='Text Editor', text='hola mundo'. No llames a uia.list_windows ni a ninguna otra herramienta, y no verifiques el resultado con otra llamada.`
+   → `{"taskId":"f86ce457f716431ca7da6e8bbce3e98f","available":true,"detail":null}`.
+   (A first, freely-worded task — "haz exactamente dos acciones" — took **three** steps: `uia.list_windows`, `uia.read_tree`,
+   `uia.set_text`, `task.done {ok:true,steps:3}`; the model followed `PLANNER_PROMPT`'s "start from `uia.list_windows` or
+   `uia.read_tree`" rather than the count. Recorded, not a defect — see issue 3.)
+
+**SSE frames for the accepted task (verbatim from `/events`, the panel's own input)**
+```
+event: task.started
+data: {"event":"task.started","taskId":"f86ce457f716431ca7da6e8bbce3e98f","text":"En la ventana 'Untitled - Notepad' que ya esta abierta, escribe el texto 'hola mundo' en el control 'Text Editor'. Haz exactamente dos llamadas a herramientas, ni una mas: la primera uia.read_tree con window='Untitled - Notepad'; la segunda uia.set_text con window='Untitled - Notepad', control='Text Editor', text='hola mundo'. No llames a uia.list_windows ni a ninguna otra herramienta, y no verifiques el resultado con otra llamada."}
+
+event: task.step
+data: {"event":"task.step","taskId":"f86ce457f716431ca7da6e8bbce3e98f","index":1,"tool":"uia.read_tree","target":"window=Untitled - Notepad","status":"ok"}
+
+event: task.step
+data: {"event":"task.step","taskId":"f86ce457f716431ca7da6e8bbce3e98f","index":2,"tool":"uia.set_text","target":"window=Untitled - Notepad control=Text Editor","status":"ok"}
+
+event: task.done
+data: {"event":"task.done","taskId":"f86ce457f716431ca7da6e8bbce3e98f","ok":true,"steps":2}
+```
+
+**The panel, in the running app** — `uia_tree("Allice")` after expanding the panel (a real click at the panel's visual
+position; see issue 2), verbatim subtree:
+```
+Group "Computer-control task" [task-panel] (480,244,2445,135)
+  Button "En la ventana 'Untitled - Notepad' que ya esta abierta, escribe el texto 'hol..." [] (500,253,2405,19)
+    Text "2 steps" [] (2867,254,38,17)
+  List "Steps" [] (500,279,2405,64)
+    ListItem "1 · uia.read_tree · window=Untitled - Notepad · ok" [] (500,279,2390,30)
+    ListItem "2 · uia.set_text · window=Untitled - Notepad control=Text Editor · ok" [] (500,313,2390,30)
+  StatusBar "" [] (500,350,2405,18)
+    Text "Done · 2 steps" [] (500,351,81,16)
+```
+Screenshots (outside the repo, in `%TEMP%`): `C:\Users\Luis\AppData\Local\Temp\sp6_panel_expanded.png` (panel expanded, both
+rows + `Done — 2 steps`, seen with my own eyes) and `sp6_notepad_hola_mundo.png` (same frame with Notepad showing
+`hola mundo`); `sp6_panel_collapsed.png` is the collapsed state (`2 steps` only).
+
+**`audit.jsonl` — the four rows the 2-step task wrote (verbatim, `%APPDATA%\Allice\audit.jsonl`)**
+```
+{"ts":"2026-10-28T13:30:22.758Z","taskId":"f86ce457f716431ca7da6e8bbce3e98f","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"Untitled - Notepad"},"outcome":"allowed","detail":"uia.read_tree window=Untitled - Notepad","durationMs":null}
+{"ts":"2026-10-28T13:30:22.759Z","taskId":"f86ce457f716431ca7da6e8bbce3e98f","step":2,"tool":"uia.set_text","capabilities":["uia.act"],"decision":"allow","args":{"window":"Untitled - Notepad","control":"Text Editor","text":"hola mundo"},"outcome":"allowed","detail":"uia.set_text window=Untitled - Notepad control=Text Editor","durationMs":null}
+{"ts":"2026-10-28T13:30:23.586Z","taskId":"f86ce457f716431ca7da6e8bbce3e98f","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"Untitled - Notepad"},"outcome":"ok","detail":"27 UIA lines from \"Untitled - Notepad\"","durationMs":827.9}
+{"ts":"2026-10-28T13:30:24.453Z","taskId":"f86ce457f716431ca7da6e8bbce3e98f","step":2,"tool":"uia.set_text","capabilities":["uia.act"],"decision":"allow","args":{"window":"Untitled - Notepad","control":"Text Editor","text":"hola mundo"},"outcome":"ok","detail":"wrote 10 character(s) into \"Text Editor\" via set_edit_text","durationMs":1692.9}
+```
+(The first task's id `d0a1454fa4f24efcb4f923f6438511fa` owns the other 6 rows — 10 lines total in a file that did not exist
+before this run. Two rows per step is 3.6(b)'s design: the gate's decision row before the action, the planner's outcome row
+after it — see issue 4.)
+
+**Independent readback of what landed in Notepad** (separate process, `uia_get_text`, no tool path involved):
+```
+EDITOR_TEXT status=ok text='hola mundo'
+```
+That is also why the task is non-destructive and reversible: one unsaved Notepad buffer, closed by `Stop-Process` on the pid I
+launched; no file was created, overwritten or deleted.
+
+**Settings document (mutated for the run, restored byte-for-byte)** — backed up before touching it:
+`sha256_original = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13` (784 B) → patched only
+`permissions.computerControl = true` → the app's launch migration rewrote it to
+`sha256 = CC73551278C1A4F600FD2593B5EED637BB56CE1D79EDB6EF3E5AB2E5A32CAB70` (mimo ×3 + `grounding:false`) → after
+shutdown, restored from the backup: `restored_sha256 = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`,
+`bytes=784`. **The document is back to exactly the bytes it had before this run**, including the legacy model trio.
+Everything I started is shut down: `allice.exe` and both `python.exe` sidecar processes are gone, no listener on 56358 or
+1420, Notepad and `curl` stopped, the `tauri dev` chain (vite/cargo) exited — no unrelated process was touched.
+
+- Decisions: none beyond the verdicts. I did **not** re-run any node's acceptance list, did not modify code, tests or config,
+  and did not upgrade 3.7(f)'s confirm-window half (it was never triggered). I chose to satisfy "a 2-step task" with a task
+  that names its two calls after a freely-worded first attempt ran 3 steps, and I record both so the count is not a claim.
+- Issues: (1) **`ruff format --check` is red repo-wide, as flagged, and it is not a 3.7 gate** — `17 files would be
+  reformatted, 77 files already formatted`, exit 1. The **new** branch-3 files in that list are
+  `allice_core/control/planner.py:407`, `allice_core/control/screen.py:124`, `tests/control/test_planner.py:168` and
+  `tests/control/test_uia.py:260`; `allice_core/control/{input,shell,uia}.py` and `tests/control/test_{input,shell,uia_notepad}.py`
+  are formatted. `app.py:1117` is also in the list but that hunk is the pre-existing `memory_edit_fact` signature (SP-5 code),
+  not a branch-3 line. So the new Windows modules are *not* all formatter-clean — worth the one hygiene pass, not a node fail.
+  (2) **WebView2 reports its DOM children in coordinates that are off-screen** — the panel is `2445` wide inside a `976`-wide
+  window and `Text "2 steps"` sits at `x=2867` on a 1920-px display; `uia_click("Allice","2 steps")` therefore clicked at
+  `(2867,254)`, i.e. outside the screen, and did nothing, while a real click at the element's *visual* position `(700,264)`
+  expanded the panel immediately. Consequence for later work: a DOM element in the chat window cannot be driven through
+  `uia.click` by its reported rect — that affects branch 5's "Review" button and any scenario that clicks the panel. Not a
+  3.7 criterion (native controls like Notepad's File menu report sane rects and the click works), but it is why the panel had
+  to be expanded by a coordinate click rather than by the tool. (3) A free-form "do exactly two actions" task produced three
+  (`uia.list_windows` → `uia.read_tree` → `uia.set_text`); the planner prompt tells the model to start with `list_windows` or
+  `read_tree`, so a prose step count is a wish, not a constraint. Budget (12) is what actually bounds it. (4) The audit writes
+  **two** rows per step, so 3.7(f)'s "two rows" is satisfied as "a row per step exists" — a 2-step task yields 4 lines; the
+  plan's own 3.6(b) evidence shows the same shape. (5) **No registered tool can start a program**: the allowlist is read-only
+  `Get-*`/`Test-Path`/`Resolve-Path`/`Get-ChildItem`/`Get-Process`/`Get-ItemProperty`, and `shell.run_irreversible` always
+  confirms — so 5.1's "abre el Bloc de notas …" scenario can only run against an app the person opened, or by paying a
+  confirmation to launch one. Worth deciding before branch 5, not fixed here. (6) `POST /control/tasks` still has no UI
+  caller (builder's 08:27 note confirmed); this run drove it over HTTP and the exact calls are above, so the result is
+  reproducible, but a person cannot start a task from the app yet.
