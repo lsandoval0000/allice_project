@@ -677,3 +677,13 @@ becoming deterministic, not by hiding it.
   (2) Builder's "10/10 file runs / 3/3 suite" was not reproduced 1:1 (7 green file runs + 2 green suite runs here); direction
   and magnitude agree and no failure was observed, so the claim stands as *consistent*, not as an independently verified count.
   (3) 2.5(d)'s negative half, as in the previous entry, is still unproven by design.
+
+## [2026-10-27 22:10] builder - release: SP-6 branches 1-2 + GR-015 committed and pushed
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: Committed the SP-6 branch 1-2 deliverables plus the GR-015 test fix as one commit on `main` and pushed it.
+- Files touched: none beyond this entry (44 files were staged from the reviewed list and committed; no source edit in this step).
+- Decisions: Staged exactly the briefed paths (no `git add -A`) after `git status --porcelain -uall` showed nothing off-list, no lockfile and no `dist`/`target`/`node_modules`/`.venv` path; ignored output confirmed via `git check-ignore`.
+- Issues: none.
+- Commit: `6bce042` (full `6bce042a4f893011da8dfa667cccc08573d57cc2`) - `feat(control): permissions, tool registry, audit, gate and confirm channel (SP-6)`; pushed `main -> origin/main` (fast-forward `2b2e1eb..6bce042`).
+  (corrected 2026-10-27 22:14: a stray `- ^` separator introduced by the shell on the line above was removed -- no value changed, the sha and ref are as recorded.)
