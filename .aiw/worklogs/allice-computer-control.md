@@ -687,3 +687,11 @@ becoming deterministic, not by hiding it.
 - Issues: none.
 - Commit: `6bce042` (full `6bce042a4f893011da8dfa667cccc08573d57cc2`) - `feat(control): permissions, tool registry, audit, gate and confirm channel (SP-6)`; pushed `main -> origin/main` (fast-forward `2b2e1eb..6bce042`).
   (corrected 2026-10-27 22:14: a stray `- ^` separator introduced by the shell on the line above was removed -- no value changed, the sha and ref are as recorded.)
+
+## [2026-10-27 22:11] builder - release: pending worklog entry committed and pushed (clean tree)
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: Committed the one pending worklog entry above on `main` and pushed it, leaving the tree clean at the SP-6 release point.
+- Files touched: `.aiw/worklogs/allice-computer-control.md` (appended this entry only).
+- Decisions: Committed the worklog path alone (`git add -- <path>`, never `-A`) after `git status --porcelain` showed exactly one modified path and nothing untracked; confirmed the diff was a pure addition (`git diff --numstat` = `10 0`, hunk header `-677,3 +677,13`) before committing, so no earlier entry could have been rewritten. This entry rides its own terminal bookkeeping commit so the tree ends clean -- the worklog-records-the-worklog regress stops here by explicit decision, not by omission.
+- Issues: none.
