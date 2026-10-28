@@ -608,9 +608,9 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) Manual: start the app, ask for a 2-step task on Notepad, and confirm the panel shows both steps and `audit.jsonl` has two rows with the task id; state in the report that this is the FIRST live appearance of the confirm window only if a gated action was actually triggered (otherwise leave the note for 5.1).
 - how: run the gates; paste the audit excerpt (2 lines) and the panel screenshot path into the worklog. Never mark (c) on a skipped test.
 
-## 4. Vision grounding (vision-slot only, off by default)  [~]  owner: builder
+## 4. Vision grounding (vision-slot only, off by default)  [x]  owner: builder
 > **Decided and authoritative (R-010, ESC-2/ESC-6 approved 2026-10-27).** The backend is the `vision` slot answering a structured bbox question — no weights, no download, no VRAM, no ONNX. The only gate is node 1.7's verdict: with `IMAGE_SUPPORTED=true` this branch runs as written; with `false` or `unknown` it is BLOCKED on that evidence — no node here runs, branches 3 and 5 ship UIA/SendInput-only, and `permissions.grounding` stays visible-but-inert with the honest detail from 4.1(c). There is no pending question left to answer; a `false` verdict is a measurement, not an escalation.
-### 4.1. Grounding service: screenshot → ActionTarget list, one request, no local model  [ ]  owner: builder
+### 4.1. Grounding service: screenshot → ActionTarget list, one request, no local model  [x]  owner: builder
 - accept:
   - a) `describe(png, *, monitor_rect, hint) -> GroundingResult` performs exactly ONE model call on the **vision** slot (`ModelResolver().resolve("vision", settings)`) with `output_type=GroundingResult` and a prompt that asks for `[{label, x, y, w, h}]` in a 0..1000 normalised frame.
   - b) Targets are validated: 0..60 entries, each box non-degenerate after denormalising against `monitor_rect`, labels trimmed to 60 chars, ids assigned 1..n in reading order (top-to-bottom, left-to-right) so the model can say "target 3" and the executor maps it deterministically.
@@ -620,7 +620,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) Cost guard: at most one grounding call per task step, and at most `MAX_GROUNDING_CALLS = 6` per task (covered in 4.2).
 - how: CREATE `core/allice_core/control/grounding.py` — `ActionTarget`, `GroundingResult`, `GROUNDING_PROMPT` (explicitly: "return ONLY the interactive elements, one per button/field/menu item; normalise coordinates to a 0..1000 frame"), `describe(...)` using `Agent(model, output_type=GroundingResult).run([GROUNDING_PROMPT + hint, BinaryImage(data=png, media_type="image/png")])` (the exact multimodal form verified for 1.7). Never import onnxruntime here.
 
-### 4.2. Planner observation policy + the gate on grounding  [ ]  owner: builder
+### 4.2. Planner observation policy + the gate on grounding  [x]  owner: builder
 - accept:
   - a) When a UIA step returns an unusable tree (no text, <3 lines, or `status="error"`), the next observation offered to the model contains `targets:[{id,label,x,y,w,h}]` and the tool set includes `input.click_target(id)` which clicks the target's centre via `input.click_at`.
   - b) `input.click_target` is `destructive=False`, `capabilities={"input.send"}` and still goes through the gate (a click can be irreversible in practice but is not classified as such — documented).
@@ -629,7 +629,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - e) The three gates stay green (`ruff`, `mypy`, `pytest`), and a live run records the grounding request count from `/control/status`.
 - how: MODIFY `control/service.py` (observation policy + grounded-call counter) and `control/planner.py` (register `click_target` only when grounding is enabled, so the model cannot call a tool that does not exist). MODIFY `core/tests/control/test_planner.py` with the three cases.
 
-### 4.3. Branch-4 gates  [ ]  owner: tester
+### 4.3. Branch-4 gates  [x]  owner: tester
 - accept:
   - a) `cd core && uv run ruff check . && uv run mypy .` → clean; `uv run pytest -q` → 0 failed.
   - b) `cd core && uv run pytest -q -m live` → the image probe is `true` (the precondition for this branch) and, in the same report, `GET /control/status` shows `grounding:{enabled:true, available:true}` during a manual run.

@@ -27,9 +27,22 @@ the gate third because that is the only thing allowed to refuse a call. The *dec
 written by the gate before the action runs — that is what makes a decision accountable — and the
 *outcome* row is written here after dispatch, with the status and the duration.
 
-**Two hard stops, and only two.** :class:`StepBudgetExceeded` (the call after
-:data:`MAX_TASK_STEPS`) and cancellation. Everything else — a denial, a UIA timeout, a tool that
-raises, a window that does not exist — is an ``Observation`` or a denial the model reads.
+**Two hard stops, plus the two the observation policy decides.** :class:`StepBudgetExceeded` (the
+call after :data:`MAX_TASK_STEPS`), cancellation, and — from node 4.2 — the two endings that mean
+"the machine cannot be observed any more": :class:`GroundingBudgetExceeded` (the 7th grounding call
+of one task) and :class:`UiaUnusableError` (an unusable accessibility tree with no grounded targets
+to fall back on). Both are raised from
+:meth:`~allice_core.control.service.ControlService.observe`, caught here and published as
+``task.error``, because a task that cannot see has to stop rather than guess a coordinate.
+Everything else — a denial, a UIA timeout, a tool that raises, a window that does not exist — is an
+``Observation`` or a denial the model reads.
+
+**``input.click_target`` is not a declared tool.** It exists only for a task started with
+``permissions.grounding`` on, because it clicks *that task's* grounded targets:
+:func:`click_target_spec` binds the id→box map into the callable and the service registers the spec
+on a per-task copy of the registry, so "the model cannot call a tool that does not exist" is true by
+construction (4.2 a). It is a normal ``input.send`` tool once it exists: it asks the gate like every
+other call.
 """
 
 from __future__ import annotations
@@ -73,16 +86,21 @@ from allice_core.ipc.events import (
 from allice_core.llm.opencode import RoutedModel
 
 __all__ = [
+    "CLICK_TARGET_TOOL_NAME",
+    "GROUNDED_TARGETS_NOTE",
     "MAX_OBSERVATION_CHARS",
     "MAX_TASK_STEPS",
     "PLANNER_PROMPT",
     "ControlDeps",
+    "GroundingBudgetExceeded",
     "ObservationPolicy",
     "StepBudgetExceeded",
     "StepCounter",
     "TaskCancelled",
     "TaskOutcome",
+    "UiaUnusableError",
     "build_agent",
+    "click_target_spec",
     "default_registry",
     "describe_failure",
     "run_task",
@@ -149,6 +167,31 @@ class TaskCancelled(RuntimeError):
     """
 
 
+class GroundingBudgetExceeded(RuntimeError):
+    """The task asked for more than ``MAX_GROUNDING_CALLS`` vision requests (4.2 c).
+
+    A third hard stop, next to the step budget: each grounding call uploads a screenshot to the
+    vision slot, so a model that keeps asking for windows it cannot read must be stopped by a count
+    and not by the user's wallet. Raised by the observation policy *before* the 7th request, so the
+    seven never happens; the audit row (``decision="budget"``) is written there, where the counter
+    lives.
+    """
+
+    def __init__(self, detail: str = "grounding budget exhausted") -> None:
+        super().__init__(detail)
+
+
+class UiaUnusableError(RuntimeError):
+    """The accessibility tree could not be read and there was no grounded fallback.
+
+    Raised instead of handing the model an observation it cannot act on. With
+    ``permissions.grounding`` off that is the honest end of the task — ``detail`` names UIA as the
+    blocker (4.1 d) — and with it on but unusable (a rejected image, a dead capture, an empty
+    answer) the detail names both, because both are true. Either way the task ends with
+    ``task.error`` and nothing is clicked on a guess.
+    """
+
+
 class TaskOutcome(BaseModel):
     """What the model must report to finish a task.
 
@@ -199,10 +242,27 @@ class ObservationPolicy(Protocol):
 
     One method, implemented by :class:`allice_core.control.service.ControlService`. Keeping it a
     protocol is what lets the loop be tested with no service, no bus and no desktop — and what keeps
-    the branch-4 grounding policy out of this module.
+    the grounding policy (the capture, the vision call, the budget) out of this module.
+
+    It is ``async`` because the policy may have to do I/O for the same reason it may answer
+    instantly: node 4.2 attaches grounded targets to an unusable-tree observation, and that is a
+    screenshot plus one model request. The extra arguments say *which* step is being observed, so
+    the policy can tell a UIA observation from a shell one and bill the grounding budget to the
+    right task.
+
+    Raises:
+        GroundingBudgetExceeded: the task has spent ``MAX_GROUNDING_CALLS`` vision requests.
+        UiaUnusableError: the tree is unusable and no grounded fallback exists.
     """
 
-    def observe(self, observation: Observation) -> Mapping[str, object]: ...
+    async def observe(
+        self,
+        observation: Observation,
+        *,
+        task_id: str = "",
+        tool: str = "",
+        step: int = 0,
+    ) -> Mapping[str, object]: ...
 
 
 # --------------------------------------------------------------------------- the tool declarations
@@ -330,6 +390,60 @@ async def scroll(amount: int) -> Observation:
     return await input_layer.scroll(amount)
 
 
+#: The one tool that is **not** in :data:`_DEFAULT_TOOLS`: it acts on an observation that only
+#: exists when vision grounding is on (4.2 a).
+CLICK_TARGET_TOOL_NAME: Final = "input.click_target"
+
+CLICK_TARGET_DESCRIPTION: Final = (
+    "Click one element of a grounded observation, by its id, at the centre of its box. This tool "
+    "only exists when vision grounding is switched on; it is how you act on a window whose "
+    "accessibility tree could not be read."
+)
+
+#: Appended to :data:`PLANNER_PROMPT` for a task whose tool set includes ``input.click_target``.
+#: The model is told what a ``targets`` list means *before* it sees one, otherwise the first
+#: grounded observation is a puzzle rather than a plan.
+GROUNDED_TARGETS_NOTE: Final = """
+When an observation carries `targets`, the accessibility tree of that window could not be read and
+a screenshot was grounded instead: each row is `{id, label, x, y, w, h}` in physical screen pixels,
+and `input.click_target(id)` clicks the centre of that box. Never invent a coordinate of your own
+for a grounded window, and do not reuse an id after a later observation has replaced the list.
+"""
+
+
+async def _click_target_template(id: int) -> Observation:
+    """The signature ``input.click_target`` keeps; never registered without a task's targets."""
+    raise NotImplementedError("input.click_target is bound to one task's grounded targets")
+
+
+def click_target_spec(click: Callable[[int], Awaitable[Observation]]) -> ToolSpec:
+    """Build the ``input.click_target`` tool over one task's grounded target map.
+
+    A factory rather than a declaration, because the tool needs the *task's* ids: a ``ToolSpec``
+    callable is called with the model's arguments only, so the service closes over its own per-task
+    state here. That is also what makes "the tool exists only when grounding is enabled" a fact of
+    construction — an agent's tool set is ``deps.registry.specs()``, and only a grounded task's
+    registry copy carries this spec.
+
+    ``functools.wraps`` keeps ``{id}`` as the model-facing signature (the schema 4.2 works from) and
+    ``__wrapped__`` for the declaration invariant node 1.3 (e) pinned. The spec is **not**
+    destructive and **not** irreversible: a click is undoable except where the app makes it
+    otherwise, and the irreversible path is ``shell.run_irreversible`` (R-011). It still goes
+    through the gate — ``input.send`` is a capability, and a switched-off master switch refuses it.
+    """
+
+    @functools.wraps(_click_target_template)
+    async def bound(id: int) -> Observation:
+        return await click(id)
+
+    return ToolSpec(
+        name=CLICK_TARGET_TOOL_NAME,
+        description=CLICK_TARGET_DESCRIPTION,
+        capabilities=input_layer.CAPABILITIES,
+        callable=bound,
+    )
+
+
 @control_tool(
     name="shell.run",
     description=(
@@ -400,7 +514,11 @@ def build_agent(
         routed.model,
         deps_type=ControlDeps,
         output_type=TaskOutcome,
-        instructions=PLANNER_PROMPT,
+        instructions=(
+            f"{PLANNER_PROMPT}{GROUNDED_TARGETS_NOTE}"
+            if CLICK_TARGET_TOOL_NAME in registry
+            else PLANNER_PROMPT
+        ),
         retries=2,
     )
     for spec in registry.specs():
@@ -423,8 +541,9 @@ async def run_task(
     The caller announces ``task.started`` before this runs (the service does, before the first
     model request could happen); this function owns the two terminal events:
 
-    * ``task.error`` — the step budget ran out, the model produced unusable output twice, or the
-      run failed. No action is taken from a guess.
+    * ``task.error`` — the step budget ran out, the grounding budget ran out, the window could not
+      be observed, the model produced unusable output twice, or the run failed. No action is taken
+      from a guess.
     * ``task.done`` — the model finished (``ok`` says whether the goal was reached) or the task was
       cancelled (``ok: false``).
 
@@ -441,6 +560,18 @@ async def run_task(
         return None
     except StepBudgetExceeded as exc:
         await deps.bus.publish(TASK_ERROR, TaskError(taskId=deps.task_id, detail=str(exc)))
+        return None
+    except GroundingBudgetExceeded as exc:
+        # Same shape as the step budget: a named end, and the audit row is already on disk (the
+        # service wrote it where the count lives). The detail is the contract 4.2 (c) names.
+        await deps.bus.publish(TASK_ERROR, TaskError(taskId=deps.task_id, detail=str(exc)))
+        return None
+    except UiaUnusableError as exc:
+        # "I cannot see this window" is a reason to stop, not to guess a coordinate: the detail
+        # names the blocker (UIA, or UIA and the grounding reason) for the panel.
+        await deps.bus.publish(
+            TASK_ERROR, TaskError(taskId=deps.task_id, detail=str(exc)[:MAX_ERROR_CHARS])
+        )
         return None
     except asyncio.CancelledError:
         # `POST /control/tasks/{id}/cancel` cancels this coroutine. The ending is reported before
@@ -587,7 +718,13 @@ async def _run_tool(
         detail=observation.detail,
         args=kwargs,
     )
-    return _render(service.observe(observation))
+    # The policy is the last thing between the tool and the model: it may attach grounded targets,
+    # and it may end the task (no observation source, or the grounding budget is spent). Both of
+    # those raise: see ``ObservationPolicy``.
+    payload = await service.observe(
+        observation, task_id=deps.task_id, tool=spec.name, step=step
+    )
+    return _render(payload)
 
 
 def _refusal(spec: ToolSpec, deps: ControlDeps) -> str:

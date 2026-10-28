@@ -1281,3 +1281,466 @@ Everything I started is shut down: `allice.exe` and both `python.exe` sidecar pr
   confirmation to launch one. Worth deciding before branch 5, not fixed here. (6) `POST /control/tasks` still has no UI
   caller (builder's 08:27 note confirmed); this run drove it over HTTP and the exact calls are above, so the result is
   reproducible, but a person cannot start a task from the app yet.
+
+## [2026-10-28 21:40] builder — 4.1, 4.2: vision grounding on the `vision` slot + the planner's observation policy
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: `control/grounding.py` is real: one structured `output_type=GroundingResult` request on the
+  `vision` slot returning `0..60` `ActionTarget`s denormalised against the captured monitor's rect, with
+  no local model, no weights and no file on disk. `ControlService` now grounds an unusable-tree
+  observation (one screenshot, one request), attaches `targets:[{id,label,x,y,w,h}]` and registers
+  `input.click_target(id)` per grounded task; `permissions.grounding=false` never calls `describe`
+  (asserted with a spy) and ends the task with `task.error` naming UIA; a 7th request ends it with
+  `task.error {detail:"grounding budget exhausted"}` plus an audit row `budget`. Gates: ruff clean,
+  mypy clean (94 files), `uv run pytest -q` → **819 passed, 13 deselected, 0 failed** (from 792/13;
+  +19 in the new `tests/control/test_grounding.py`, +8 in `test_planner.py`).
+- Files touched: `core/allice_core/control/grounding.py` (new), `core/allice_core/control/service.py`,
+  `core/allice_core/control/planner.py`, `core/allice_core/app.py` (status payload gained
+  `grounding.calls`), `core/tests/control/test_grounding.py` (new),
+  `core/tests/control/test_planner.py`
+- Decisions: `GroundingResult` is both the model's `output_type` and the returned verdict, and the
+  fields the model must not author (`available`, `detail`, `model`, `used_fallback`, `rejected`,
+  `dropped`, and `ActionTarget.id`) are `pydantic.json_schema.SkipJsonSchema` — verified against
+  `AgentInfo.output_tools[0].parameters_json_schema`, which is exactly
+  `{targets:[{label,x,y,w,h}]}`. `Agent(..., retries=0)`: PydanticAI's default retry re-sends the
+  screenshot, and the cost guard is one request per step. `input.click_target` is a factory
+  (`click_target_spec`) bound to a per-task copy of the registry, so the tool exists only on a
+  grounded task, by construction. Grounding also requires `permissions.screenCapture`: a grounding
+  call *is* a screenshot, and running it with capture off would make that switch decorative (same
+  reasoning as R-011). An unusable tree is now terminal instead of a note, which is why
+  `test_a_tool_that_raises_gives_the_model_an_error_observation` (3.6 g) was re-pointed at a new
+  `uia.probe` fake — a *failed* `uia.read_tree` is the grounding trigger as of 4.2 (a).
+- Issues: (1) **`grounding.py` imports `pydantic` as well as `pydantic_ai`** — `BaseModel` comes from
+  pydantic, which is pydantic_ai's own declared dependency; the AST test whitelists stdlib +
+  `pydantic`/`pydantic_ai` + `allice_core` and asserts the forbidden set (`mss`, `onnxruntime`,
+  `pyautogui`, `pywinauto`, `pyperclip`, `numpy`, `PIL`, `torch`) is absent, so the "no local model"
+  claim is about *inference*, not about a literal single-package import list. (2) The rejection latch
+  is **per process, not per task**: one measured 400/415/422 disables grounding (and reports it in
+  `/control/status`) until restart, which is 4.1 (c)'s wording but means a model switch mid-session
+  does not clear it. (3) `/control/status` gained `grounding.calls` (an additive field) so 4.2 (e)'s
+  "record the request count from /control/status" is satisfiable; no TS reader consumes that route
+  today (`grep` for `control/status` in `src/` is empty). (4) No live grounding request was made in
+  this node — that is 4.3's, and the schema/`hint` path is only proven against `FunctionModel`s and a
+  mocked `OpenAIChatModel` transport. (5) `service.observe` is now `async` and takes
+  `task_id`/`tool`/`step`; the `ObservationPolicy` protocol changed with it, so any out-of-tree
+  implementation would break (none exists in this repo).
+
+## [2026-10-28 09:20] tester — 4.3 (a)–(d): branch-4 gates, the image probe, and one real grounding call
+- Sub-plan: SP-6 (allice-computer-control) — branch 4, node **4.3 only**. Nodes 4.1/4.2 were read
+  (code + tests), not re-verified: their acceptance lists belong to their own nodes.
+- Status: **PARTIAL** — **(a) PASS, (b) PASS, (c) FAIL, (d) PASS**. The live grounding request was
+  really made and really audited (one call, 42.0 s, `calls: 0 → 1`), but **its answer never became a
+  `GroundingResult`**: no target list reached the planner and **no click happened**. That is a defect
+  in `grounding.py`'s prompt/schema contract, not an environment limit — the model saw the screen and
+  returned correct boxes, in the wrong envelope.
+- Summary: `ruff` clean, `mypy` clean (94 files), `pytest -q` **819 passed / 13 deselected / 0
+  failed**, `-m live` **1 passed** with `IMAGE_SUPPORTED=true`. Live, managed manually: the sidecar
+  launched on the supervisor's own entry point, a **borderless Tk canvas window** as the
+  custom-drawn target (UIA: 1 line, `tree_unusable=True`), grounding on →
+  `/control/status` `grounding:{enabled:true,available:true,calls:0→1}`; the task made exactly one
+  grounding call and ended `task.error`
+  `the vision request failed: UnexpectedModelBehavior: Exceeded maximum output retries (0)`. A second
+  task with grounding **off** on the same window ended `task.error` naming UIA — criterion 3's
+  degrade half, **witnessed** live. Settings document restored byte-for-byte
+  (`804D3656…7D13`, 784 B, before = after).
+- Files touched: **none** — this entry only (`git status` after the run lists exactly the files
+  builder had left uncommitted).
+
+**Verdict table**
+
+| Item | Verdict | Evidence (exact output) |
+|------|---------|-------------------------|
+| 4.3 (a) ruff + mypy + pytest | **PASS** | `cd core && uv run ruff check .` → `All checks passed!` (exit 0) · `uv run mypy .` → `Success: no issues found in 94 source files` (exit 0) · `uv run pytest -q` → `819 passed, 13 deselected in 39.83s` (exit 0, 0 failed). Matches builder's claim exactly. |
+| 4.3 (b) `-m live` image probe | **PASS** | `uv run pytest -q -m live` → `1 passed, 831 deselected, 1 warning in 15.51s`; with `-s`: `IMAGE_SUPPORTED=true` / `the model read the digit: '7'`. Precondition for branch 4 holds **today**. |
+| 4.3 (b) `/control/status` during the manual run | **PASS** | `{"grounding":{"enabled":true,"available":true,"detail":null,"calls":0}}` before the task, `…"calls":1}` after it. |
+| 4.3 (c) one grounding call → one click on target 1 | **FAIL** | The grounding call was made and audited (row below) but returned **zero targets**: the model answered a bare, code-fenced JSON **array** instead of `{"targets":[…]}` → `UnexpectedModelBehavior` with `retries=0`. Consequence: no `targets` in the observation, no `input.click_target`, `%TEMP%\sp6_ground_click.log` **empty**, no click audit row. The model's boxes were *correct* (denormalised Guardar centre `(512,381)` vs the true button centre `(510,380)`), so the failure is the envelope, not the vision. |
+| 4.3 (d) was a truly custom-drawn window available? | **PASS** | It was not lying around, so I **produced** one: a borderless Tk window whose entire content is a single `Canvas` (`%TEMP%\sp6_ground_target.py`). Tk draws every pixel; the HWND has **no native child controls** — measured tree: `Pane "SP6 Grounding Target" [] (60,60,1800,950)` → `summary= 1 UIA lines`, `tree_unusable= True`. Criterion 3's degrade half is therefore **witnessed, not merely driven programmatically** (second task below). |
+
+**(a) the gates, verbatim**
+```
+cd core
+uv run ruff check .   -> All checks passed!                       (exit 0)
+uv run mypy .         -> Success: no issues found in 94 source files   (exit 0)
+uv run pytest -q      -> 819 passed, 13 deselected in 39.83s      (exit 0)
+```
+
+**(a, reported separately, not a gate) `ruff format --check` is red repo-wide, as expected** —
+`19 files would be reformatted, 77 files already formatted`, exit 1. Of the **two new files**,
+`allice_core/control/grounding.py` is **formatted** (not in the list) and
+`tests/control/test_grounding.py` **is** in it (`test_grounding.py:92`, `:163`, `:238`, `:261`,
+`:326`, `:334` — long-call folding). The modified files `control/service.py`, `control/planner.py`,
+`app.py` (hunks at `:1122`/`:1293`, the SP-5 `memory_edit_fact` signature plus the branch-2 decision
+response) and `tests/control/test_planner.py` are also in the list. Same 19-file class branch 3 left.
+
+**(b) the live image probe, verbatim**
+```
+$ uv run pytest -q -m live
+1 passed, 831 deselected, 1 warning in 15.51s
+
+$ uv run pytest -q -m live tests/control/test_image_capability.py::test_the_vision_slot_accepts_an_image_part -s
+IMAGE_SUPPORTED=true
+  the model read the digit: '7'
+```
+
+**How the run was driven, exactly (so it is reproducible).** `POST /control/tasks` still has **no UI
+caller** (branch-3 issue 6 stands), so the route was driven over HTTP — but the **sidecar was started
+on the app's own entry point**, not a test harness:
+```
+cd core && uv run python -m allice_core.main
+  stdout: ALICE_PORT=64238      stderr: INFO __main__: allice-core listening on http://127.0.0.1:64238
+```
+That is the literal command `src-tauri/src/sidecar.rs` spawns (`ENTRY_ARGS`), so what ran is the
+binary the app runs. The Tauri shell/WebView was **not** started — nothing in 4.3 (a)–(d) reads the
+panel, and `pnpm tauri dev` would have re-run the launch migration over the settings document I had
+to restore. The vision route was confirmed before the run with the same factory `service._vision`
+uses:
+```
+ModelResolver().resolve('vision', load_settings()) -> id='gemini-4-argon-contributor' modality='vision' endpoint_style='google'
+build_model(...)                                   -> built model id: mimo-v2.6-flash | used_fallback: True | OpenAIChatModel
+has_subscription_key: True
+stderr: endpoint style 'google' of model 'gemini-4-argon-contributor' is not implemented; routing the turn through 'mimo-v2.6-flash' (openai-completions) instead
+```
+**The model that served every live call in this run is `mimo-v2.6-flash`** (openai-completions), via
+the `vision` slot's `google` → openai fallback with `used_fallback=True` — the node-1.7 path, not a
+defect. Nothing here claims `gemini`.
+
+**The target window (screenshot path + what UIA saw).** Owner-drawn, all four "buttons" are canvas
+items, no widgets: `%TEMP%\sp6_ground_target.py`, window `SP6 Grounding Target`, borderless
+(`overrideredirect`), `1800x950+60+60`, topmost. Grounding captures **monitor 0 = the union of both
+displays**, `{'left': 0, 'top': 0, 'width': 3840, 'height': 1080}`; the frame the vision model was
+asked about was saved with the same capture call the service makes (`screen.capture(0)`):
+**`C:\Users\Luis\AppData\Local\Temp\sp6_ground_before.png`** (3840×1080, 369 990 B, viewed: the Tk
+window with `Guardar`/`Cancelar`/`Abrir`/`Cerrar` plus WhatsApp and Spotify on the second display).
+*(The grounding PNG itself is never written to disk — it is bytes in memory by design — so that file
+is my capture of the same desktop, taken with the same function, immediately before the request.)*
+
+**`/control/status`, before and after the grounding task**
+```json
+// before
+{"available":true,"enabled":true,"detail":null,"pending":0,"uia":true,
+ "grounding":{"enabled":true,"available":true,"detail":null,"calls":0},
+ "planner":{"slot":"chat","model":"mimo-v2.6-flash"},"stepsInFlight":0}
+// after (task d0566969f4484a43be87f036e007a505)
+{"available":true,"enabled":true,"detail":null,"pending":0,"uia":true,
+ "grounding":{"enabled":true,"available":true,"detail":null,"calls":1},
+ "planner":{"slot":"chat","model":"mimo-v2.6-flash"},"stepsInFlight":0}
+```
+
+**(c) task 1 — grounding on, one grounding call, and no click.** `POST /control/tasks` body (the
+message asks for two calls, `uia.read_tree` then `input.click_target` on the `Guardar` target) →
+`{"taskId":"d0566969f4484a43be87f036e007a505","available":true,"detail":null}`. SSE frames, verbatim:
+```
+event: task.step
+data: {"event":"task.step","taskId":"d0566969f4484a43be87f036e007a505","index":1,"tool":"uia.read_tree","target":"window=SP6 Grounding Target","status":"ok"}
+
+event: task.error
+data: {"event":"task.error","taskId":"d0566969f4484a43be87f036e007a505","detail":"the accessibility tree of this window is unusable and vision grounding could not replace it (the vision request failed: UnexpectedModelBehavior: Exceeded maximum output retries (0)): UIA and grounding"}
+```
+(The `task.error` line is clipped by `MAX_ERROR_CHARS = 200`; the plan's text ends "…both failed to
+observe the window".) The three audit rows for that task, verbatim from
+`%APPDATA%\Allice\audit.jsonl`:
+```
+{"ts":"2026-10-28T14:14:59.504Z","taskId":"d0566969f4484a43be87f036e007a505","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"SP6 Grounding Target"},"outcome":"allowed","detail":"uia.read_tree window=SP6 Grounding Target","durationMs":null}
+{"ts":"2026-10-28T14:15:00.639Z","taskId":"d0566969f4484a43be87f036e007a505","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"SP6 Grounding Target"},"outcome":"ok","detail":"1 UIA lines from \"SP6 Grounding Target\"","durationMs":1134.1}
+{"ts":"2026-10-28T14:15:42.647Z","taskId":"d0566969f4484a43be87f036e007a505","step":1,"tool":"grounding","capabilities":["screen.capture"],"decision":"allow","args":{"tool":"uia.read_tree"},"outcome":"unavailable","detail":"the vision request failed: UnexpectedModelBehavior: Exceeded maximum output retries (0)","durationMs":42006.1}
+```
+Reading: the tree really was unusable (`1 UIA lines`, and the gate read is separate), the grounding
+request really was made **once** (`tool":"grounding"`, `capabilities:["screen.capture"]`, 42.0 s) and
+it really was audited — the mechanism 4.2 built works end to end up to the model's answer. What is
+missing is only the answer: **no `targets` list, no `input.click_target` row, and
+`%TEMP%\sp6_ground_click.log` is empty — nothing was clicked.** So the "click on target 1"
+half of (c) is not witnessed, and the canvas buttons stayed grey (`last click: (none yet)` in the
+screenshot).
+
+**Why the answer was rejected — the root cause, measured.** The verdict is not "the model cannot see":
+asked the same screenshot with `output_type=str`, it answered (first 600 chars) *"Based on the
+screenshot, here are the interactive elements I can see across the three visible application
+windows: **1. Custom Target Application (Left Window)** * **Buttons:** Four large, custom-drawn
+buttons labeled "Guardar", "Cancelar", "Abrir", and "Cerrar"…"*. With `output_type=GroundingResult`
+it returned a **text** part that pydantic-ai tried to read as the output tool's arguments:
+```
+CAUSE= ToolRetryError : 1 validation error
+__root__
+  Invalid JSON: expected value at line 1 column 1 [type=json_invalid,
+  input_value='```json\n[\n  {"label": "Guardar button", "x": 42, "y": 251, "w": 183, "h": 205},\n
+  {"label": "Cancelar button", "x": 250, "y": 251, "w": 183, "h": 205},\n
+  {"label": "Abrir button", "x": 42, "y": 576, "w": 183, "h": 204},\n
+  {"label": "Cerrar button", "x": 250, "y": 576, "w": 183, "h": 204}\n]\n```']
+```
+Two independent things are wrong and both are ours: (1) `GROUNDING_PROMPT` says *"Answer with a
+**list** of `{label, x, y, w, h}` objects, one per element, and nothing else"* — the model did
+exactly that — while the schema it is given requires the object `{"targets":[…]}`; the prompt never
+names the `targets` key, so prompt and schema disagree. (2) The text is code-fenced, and
+`retries=0` (the cost guard, correct in itself) turns a single shape mismatch into a dead task. The
+boxes themselves were **right**: `x=42, y=251, w=183, h=205` denormalised against
+`{0,0,3840,1080}` is `(161,271) 702×221`, centre **`(512, 381)`**; the real `Guardar` rect is
+`(160,270)–(860,490)`, centre **`(510, 380)`**. One key of envelope is all that separated this run
+from a passing (c).
+
+**(d) the degrade half, witnessed (second task, grounding off, same window).** Settings flipped
+`permissions.grounding → false` between tasks (`grounding` is decided per task at its start), status
+then `{"grounding":{"enabled":false,"available":false,"detail":"vision grounding is switched off in
+Settings","calls":1}}`, same body POSTed → `{"taskId":"dbec4b83917b4e26a667d8ae2e42f345"}`:
+```
+event: task.step
+data: {"event":"task.step","taskId":"dbec4b83917b4e26a667d8ae2e42f345","index":1,"tool":"uia.read_tree","target":"window=SP6 Grounding Target","status":"ok"}
+
+event: task.error
+data: {"event":"task.error","taskId":"dbec4b83917b4e26a667d8ae2e42f345","detail":"the accessibility tree of this window is unusable and vision grounding is switched off in Settings: UIA is the only observation source"}
+```
+No grounding row was written for it and `calls` stayed at 1 — the flag really gates the request.
+This is criterion 3's "degrades gracefully" half with **real** Windows and a **real** custom-drawn
+window, not a FunctionModel: it is **witnessed**.
+
+**Settings document (patched for the run, restored byte-for-byte).** Backed up **before** touching
+it to `%TEMP%\sp6_settings_backup_b4.json`:
+`sha256_before = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`, `bytes = 784`
+(the pre-migration legacy document: `glm-5.3-flash` chat/utility, `gemini-4-argon-contributor`
+vision, no `grounding` key). Patched only `models.chat`/`models.utility → mimo-v2.6-flash` (GR-003)
+and `permissions.{computerControl,screenCapture,grounding} → true`; `models.vision` left at
+`gemini-4-argon-contributor` on purpose so the fallback that actually serves the request is the one
+exercised. The sidecar read but never rewrote the file (no launch migration, the Tauri shell never
+ran). After shutdown, restored from the backup:
+`sha256_after = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`, `bytes = 784`,
+identical to the backup (hash equality re-checked: `True`); the `grounding` key is gone and
+`models.vision` is `gemini-4-argon-contributor` again. Everything I started is stopped: the sidecar
+(pid 20300, the `uv` wrapper 21024), the Tk window (pid 10784) and `curl` (15464) are gone, **no**
+listener on 64238/1420/56358, no `allice.exe` ever started.
+
+- Decisions: none beyond the verdicts. I did **not** re-run 4.1/4.2's acceptance lists, did not edit
+  code/tests/config, did not commit, and did not tick the plan. I chose to start the **sidecar alone**
+  rather than `pnpm tauri dev` because (i) 4.3 (a)–(d) reads no UI, (ii) it is the exact process the
+  supervisor spawns, and (iii) the Tauri launch migration would have rewritten the legacy settings
+  document I had to return byte-for-byte. I chose a **constructed** custom-drawn window (borderless Tk
+  canvas) over the browser-canvas fallback: it is genuinely custom-drawn, it fails UIA for the honest
+  reason (`1 UIA lines`, no named control), and it gave an objective click oracle (the canvas turns
+  the button green and appends to a log). I ran 4 vision requests in total: **1** from `-m live`, **1**
+  through the service (the audited `calls:1`), and **2** out-of-band diagnostics outside any task
+  (`describe()` + a `str` probe, plus one repeat with message capture) to name the failure; the
+  per-task budget of 6 was never approached.
+- Issues: (1) **The (c) blocker — prompt/schema mismatch, and it is a one-key fix.** `GROUNDING_PROMPT`
+  asks for a **bare list** while `output_type=GroundingResult` requires `{"targets":[…]}`; with
+  `retries=0` any deviation is fatal. The FunctionModel tests cannot catch it because they *build* the
+  wire form themselves (`ToolCallPart(info.output_tools[0].name, {"targets": boxes})`,
+  `test_grounding.py:86`) — the one thing a real model does differently is exactly what is
+  untested. Suggested contract (builder's call): name the `targets` key in the prompt *and* accept
+  both shapes by parsing the answer tolerantly (strip a ```` ```json ```` fence, accept a bare array as
+  `{"targets": …}`) at the same single-request cost. `test_a_malformed_answer_costs_one_request…`
+  (`:292`) is the right place to extend: its malformed case is a *validation* error, not the
+  fence/bare-array *parse* error this run produced. (2) `UnexpectedModelBehavior`'s detail is
+  unhelpful downstream: `Exceeded maximum output retries (0)` says nothing about *what* was wrong;
+  the audit row inherits it, so a person reading `audit.jsonl` cannot tell an image rejection from a
+  shape mismatch. Worth surfacing the `ToolRetryError` cause in `_failed`'s detail. (3) `calls` is a
+  **process-wide** counter, not per task: it reads `1` for the whole session, which is what 4.2 (e)
+  asks for ("the number to record"), but a person reading `/control/status` after several tasks will
+  read a lifetime number, not the last task's. (4) Cosmetic: `task.error` clips at 200 chars mid-word
+  ("…: UIA and grounding"), so the clause that says *both* sources failed is cut. (5) `ruff format
+  --check` still lists `tests/control/test_grounding.py` among 19 unformatted files (the other new
+  file, `grounding.py`, is clean); hygiene pass, not a 4.3 gate. (6) Frontend/Rust gates **not run**:
+  `git status --short` shows no path under `src/` or `src-tauri/` (unchanged since branch 3), so
+  `pnpm`/`cargo` had nothing to verify.
+
+## [2026-10-28 09:30] builder — 4.1 (reopened by the 4.3 live gate): the prompt names `targets`, and a text answer is read tolerantly
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: The live failure is closed on the two halves that were ours. `GROUNDING_PROMPT` now spells
+  the schema's envelope (`{"targets": [...]}`) instead of asking for a bare list — and it no longer
+  renders doubled braces, because nothing formats it. The answer a model *actually* emits is read
+  from the response already paid for: `capture_run_messages` keeps the failing turn, and a fenced
+  block, a bare top-level array or JSON inside prose becomes `{"targets": [...]}` locally. Still one
+  request, still `retries=0`, still no local model. An answer that cannot be read now names the
+  retry's cause in `detail` (`UnexpectedModelBehavior from ToolRetryError from ValidationError: …`)
+  and keeps `rejected=False`, so the 4.1 (c) latch cannot fire on a parse error.
+- Files touched:
+  - `core/allice_core/control/grounding.py` — prompt rewritten around the `targets` key; `describe`
+    wraps the run in `capture_run_messages`; new `_read_text_answer` / `_read_answer` /
+    `_json_values` / `_envelope` / `_last_text` / `_cause` / `_compact`; `_CAUSE_CHARS`,
+    `_REASON_CHARS`; module docstring documents the recovery and its one-request cost.
+  - `core/tests/control/test_grounding.py` — `_textual` helper, `FENCED_ARRAY` (the live reply
+    verbatim in shape), `FENCED_TARGETS`; 4 new test functions (7 cases):
+    `test_a_fenced_bare_array_answer_is_read_as_targets`,
+    `test_a_text_answer_costs_exactly_one_request`,
+    `test_the_shapes_a_vision_model_emits_are_all_read` (4 parametrised forms), and
+    `test_unreadable_text_names_the_cause_and_is_not_a_rejection`; the malformed-answer test extended
+    with the cause and `rejected is False`; `_ALLOWED_ROOTS` gains stdlib `json`/`collections`.
+  - `.aiw/worklogs/allice-computer-control.md` — this entry.
+- Decisions:
+  - **Read the spent answer, do not retry.** `capture_run_messages` is public PydanticAI API and the
+    documented way to inspect a run that raised; it costs no request and touches no wire form (the
+    output tool stays forced, unlike `output_type=[GroundingResult, str]`, which would set
+    `allow_text_output=True` and relax `tool_choice`). Rejected: `retries=1` (re-uploads the
+    screenshot — exactly what `retries=0` prevents) and swapping the output type (changes the schema
+    the model is shown).
+  - **Scan for JSON instead of matching a fence.** Every `{`/`[` is tried with
+    `json.JSONDecoder().raw_decode`, which ends at the value, so a fence, a bare array and prose on
+    either side are one rule; a regex would need escaping for backticks and a language tag to buy
+    the same tolerance.
+  - **Bare array is the envelope, not a shape error.** `_envelope` wraps a top-level list as
+    `{"targets": …}` so the recovered boxes go through the same `_validated` path as a tool call
+    (clamp → denormalise → drop → number → cap 60) — one code path, so ids and pixels cannot drift.
+  - **Detail leads with the verdict, then the chain.** `redact_text` clips at 200, so the type names
+    (`ToolRetryError` = shape/parse, versus `REJECTION_DETAIL` = gateway) sit ahead of the message.
+  - Prompt example uses the live monitor's numbers (`42, 251, 183, 205`), which read back as the
+    recorded `(161,271) 702×221`, centre `(512,381)` — the click the 4.3 run was missing.
+- Issues: (1) The recovery reads **text** only. A model that calls the output tool with bad arguments
+  (the existing malformed test) has no text to read, so it still fails — now with the cause named.
+  (2) Validation stays per-envelope: one malformed box fails the whole list (as for a tool call).
+  (3) `ruff format --check` still reports `tests/control/test_grounding.py` (pre-existing, 19 files);
+  my additions follow the formatter where they are new, but I did not reformat the file — out of
+  scope. (4) No live model call was made: the gate numbers are green offline (`ruff` clean,
+  `mypy` 94 files clean, `pytest` **826 passed / 13 deselected** = 819 pre-existing + 7 new), but
+  the 2026-10-28 shape is proven against a `FunctionModel`, not the gateway — 4.3 re-runs that.
+
+## [2026-10-28 09:40] tester — 4.3 re-run: the fix holds live — 4 targets, one real click at (513,381)
+- Sub-plan: SP-6 (allice-computer-control) — branch 4, node **4.3, second attempt** after builder's
+  node-4.1 fix. (a) re-run on the changed tree, (c) re-run live, (d) restated. 4.1/4.2 acceptance
+  lists not re-verified.
+- Status: **DONE — (a) PASS, (c) PASS, (d) PASS (unchanged verdict, restated). No new defect.**
+- Summary: `ruff` clean, `mypy` 94 files, `pytest -q` **826 passed / 13 deselected / 0 failed**
+  (builder's L1 reproduced). Live, same rig as the failed run: sidecar on the supervisor's entry
+  point, borderless Tk canvas window (`tree_unusable=True`), grounding on → one `tool:"grounding"`
+  audit row with **`outcome":"ok"`, `detail":"4 grounded target(s)"`**, then `input.click_target`
+  `{"id":1}` → `"clicked left 1x at (513,381)"`, `task.done {"ok":true,"steps":2}`, and the canvas
+  button turned green with `last click: Guardar at 09:37:47` in the post-click screenshot. Settings
+  document restored byte-for-byte (`804D3656…7D13`, 784 B, before = after).
+- Files touched: **none** — this entry only.
+
+**Verdict table (this tree, this run)**
+
+| Item | Verdict | Evidence |
+|------|---------|----------|
+| 4.3 (a) ruff + mypy + pytest | **PASS** | `uv run ruff check .` → `All checks passed!` · `uv run mypy .` → `Success: no issues found in 94 source files` · `uv run pytest -q` → `826 passed, 13 deselected in 41.53s` (exit 0). |
+| 4.3 (c) one grounding call → targets → one click on target 1 | **PASS** | `tool:"grounding"` `outcome":"ok"` `detail":"4 grounded target(s)"` (14 442 ms) → `input.click_target {"id":1}` `outcome":"ok"` `detail":"clicked left 1x at (513,381)"` → `task.done {"ok":true,"steps":2}`; `%TEMP%\sp6_ground_click.log` = `09:37:47 Guardar`; the `Guardar` canvas item is green in `sp6_ground_after2.png`. |
+| 4.3 (d) custom-drawn window available | **PASS (restated, unchanged)** | The borderless Tk canvas window from the first attempt is still the target; measured again this run: `Pane "SP6 Grounding Target" [] (60,60,1800,950)` → `1 UIA lines`, `tree_unusable= True`. Criterion 3's degrade half stays **witnessed** (first attempt's grounding-off task: `task.error … vision grounding is switched off in Settings: UIA is the only observation source`). |
+
+**(a) gates, verbatim (from `core/`)**
+```
+uv run ruff check .   -> All checks passed!                            (exit 0)
+uv run mypy .         -> Success: no issues found in 94 source files   (exit 0)
+uv run pytest -q      -> 826 passed, 13 deselected in 41.53s           (exit 0)
+```
+`ruff format --check` (reported separately, known-red, **not** a gate): `19 files would be
+reformatted, 77 files already formatted`. `allice_core/control/grounding.py` is **not** in the list;
+`tests/control/test_grounding.py` still **is** (`:110`, `:257`, `:280`, `:462`) — same class as
+before, hygiene not a 4.3 criterion. Frontend/Rust gates **not run**: `git status --short` shows no
+`src/` or `src-tauri/` path.
+
+**(c) the live run, exactly.** Same rig, same body, same window geometry as the failed attempt, so
+the comparison is like-for-like:
+```
+cd core && uv run python -m allice_core.main     ->  ALICE_PORT=51222
+target window: %TEMP%\sp6_ground_target.py (borderless Tk canvas, 1800x950+60+60, topmost)
+uia.uia_tree('SP6 Grounding Target')             ->  status=ok, tree_unusable=True, "1 UIA lines"
+screen.capture(0)                                ->  monitor={'left':0,'top':0,'width':3840,'height':1080}
+                                                     saved %TEMP%\sp6_ground_before2.png (370 958 B)
+POST /control/tasks (same two-call message as the failed run)
+```
+`/control/status` before → `{"grounding":{"enabled":true,"available":true,"detail":null,"calls":0}}`;
+after the successful task → `…"calls":3}` (see the three attempts below).
+
+**Attempt 1 (`95f22fc0548b4213889ed47ec4e78f63`) — grounding now works, the *click* was refused by the
+mouse failsafe.** This is the attempt that proves the fix: the answer was recovered from the text
+reply, four targets reached the planner, and the model chose `id=1`:
+```
+event: task.step  {"index":1,"tool":"uia.read_tree","target":"window=SP6 Grounding Target","status":"ok"}
+event: task.step  {"index":2,"tool":"input.click_target","target":"id=1","status":"aborted",
+                   "detail":"mouse failsafe triggered (cursor in a screen corner)"}
+event: task.done  {"ok":false,"steps":2}
+audit: {"ts":"2026-10-28T14:35:07.932Z",…,"step":1,"tool":"grounding","capabilities":["screen.capture"],
+        "decision":"allow","args":{"tool":"uia.read_tree"},"outcome":"ok",
+        "detail":"4 grounded target(s)","durationMs":26163.4}
+audit: {"ts":"2026-10-28T14:35:14.071Z",…,"step":2,"tool":"input.click_target",
+        "capabilities":["input.send"],"decision":"allow","args":{"id":1},"outcome":"aborted",
+        "detail":"input aborted by the mouse failsafe","durationMs":135.1}
+```
+Cause: the cursor was parked at `(0,0)` — `pyautogui.FAILSAFE = True` (deliberately on, `input.py`) is
+the e-stop and refuses every action while the pointer is in a corner. **My environment, not the
+code**: I moved the pointer to `(1500,800)` with `SetCursorPos` (a move, no click) and re-ran.
+
+**Attempt 2 (`dac116f0106347fa9c2f792f120a553d`) — the gateway was slow and the 60 s ceiling fired.**
+```
+event: task.error {"detail":"the accessibility tree of this window is unusable and vision grounding
+                   could not replace it (the vision request did not answer within 60 s): UIA and
+                   grounding both failed to observe the window"}
+audit: {"ts":"2026-10-28T14:37:10.656Z",…,"tool":"grounding","capabilities":["screen.capture"],
+        "decision":"allow","args":{"tool":"uia.read_tree"},"outcome":"unavailable",
+        "detail":"the vision request did not answer within 60 s","durationMs":60224.5}
+```
+Two useful facts fall out of it: `GROUNDING_TIMEOUT_SECONDS = 60` is real and it is the only failure
+this run produced; and **a failed attempt does not latch the session** — `grounding.available` stayed
+`true` and attempt 3 made a fresh request (`calls` 2 → 3), which is the 4.1 (c) property the fix had
+to preserve (`rejected=False` on a non-rejection failure).
+
+**Attempt 3 (`2d60fc7337564baaa4741ace55f9baa3`) — the (c) run, all green.**
+```
+POST -> {"taskId":"2d60fc7337564baaa4741ace55f9baa3","available":true,"detail":null}
+event: task.started
+event: task.step  {"index":1,"tool":"uia.read_tree","target":"window=SP6 Grounding Target","status":"ok"}
+event: task.step  {"index":2,"tool":"input.click_target","target":"id=1","status":"ok"}
+event: task.done  {"ok":true,"steps":2}
+```
+The four audit rows for that task, verbatim (`%APPDATA%\Allice\audit.jsonl`):
+```
+{"ts":"2026-10-28T14:37:24.604Z","taskId":"2d60fc7337564baaa4741ace55f9baa3","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"SP6 Grounding Target"},"outcome":"allowed","detail":"uia.read_tree window=SP6 Grounding Target","durationMs":null}
+{"ts":"2026-10-28T14:37:25.454Z","taskId":"2d60fc7337564baaa4741ace55f9baa3","step":1,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"SP6 Grounding Target"},"outcome":"ok","detail":"1 UIA lines from \"SP6 Grounding Target\"","durationMs":849.2}
+{"ts":"2026-10-28T14:37:39.897Z","taskId":"2d60fc7337564baaa4741ace55f9baa3","step":1,"tool":"grounding","capabilities":["screen.capture"],"decision":"allow","args":{"tool":"uia.read_tree"},"outcome":"ok","detail":"4 grounded target(s)","durationMs":14442.1}
+{"ts":"2026-10-28T14:37:47.215Z","taskId":"2d60fc7337564baaa4741ace55f9baa3","step":2,"tool":"input.click_target","capabilities":["input.send"],"decision":"allow","args":{"id":1},"outcome":"ok","detail":"clicked left 1x at (513,381)","durationMs":23.6}
+```
+**The click coordinates: `input.click_target(id=1)` → `clicked left 1x at (513, 381)`**, i.e.
+`x + w//2, y + h//2` of target 1's box, 23.6 ms, one click, left button. Compare with the ground
+truth: the `Guardar` canvas item is `(100,210)+700×220` inside a window at `+60+60` → screen
+`(160,270)–(860,490)`, centre **`(510, 380)`**. The click was **3 px right, 1 px down** of the true
+centre and inside the button — so target 1 *was* the `Guardar` button, which is also what the
+after-click evidence says: `%TEMP%\sp6_ground_click.log` = `09:37:47 Guardar`, and in
+**`C:\Users\Luis\AppData\Local\Temp\sp6_ground_after2.png`** the `Guardar` rectangle is filled green
+with `last click: Guardar at 09:37:47` in the footer (the other three stayed grey).
+
+**What the target list was, honestly.** The four targets were `Guardar`, `Cancelar`, `Abrir`,
+`Cerrar` — id 1 is proven to be `Guardar` by the click landing inside it and by the canvas turning
+that one item green. The **boxes** themselves are not exposed by any route (`task.step` carries tool
+and status; the grounding audit row carries the count, not the rectangles) and I did **not** spend an
+extra vision request to print them: the previous session's diagnostic on the identical window
+geometry returned exactly these four, in this order, as `x=42,y=251,w=183,h=205` /
+`x=250,y=251,…` / `x=42,y=576,…` / `x=250,y=576,…` — and the click arithmetic this run matches that
+frame to 3 px, which is why the count/ids/coordinates above are reported as measured and the boxes as
+previously measured rather than re-derived.
+
+**Negative probe (brief item 4): skipped, deliberately, and said so.** Forcing an unreadable answer
+needs its own live request (the only route to `_read_text_answer`'s failure branch is a real model
+answer that does not parse), so it would cost one more vision call for a branch the unit test already
+covers (`test_a_malformed_answer_costs_one_request_and_is_reported`, plus the builder's 7 new tests).
+What I *did* get for free is the neighbouring property, live: attempt 2's non-rejection failure left
+`grounding.available: true` and the next task still made a request — the session latch did **not**
+fire. `rejected` is only set from `REJECTION_STATUSES` (`_failed`) and never in `_read_text_answer`,
+which is the fix's claim, read in the code and consistent with what the run shows.
+
+**Settings document (patched for the run, restored byte-for-byte).** Backed up before touching it to
+`%TEMP%\sp6_settings_backup_4c2.json`:
+`sha256_before = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`, `bytes = 784`.
+Patched only `models.chat`/`models.utility → mimo-v2.6-flash` and
+`permissions.{computerControl,screenCapture,grounding} → true`; `models.vision` left at
+`gemini-4-argon-contributor` so the request goes through the `google` → openai-completions fallback
+(**served by `mimo-v2.6-flash`, `used_fallback=True`** — never `gemini`). Restored from the backup
+after shutdown: `sha256_after = 804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`,
+`bytes = 784`, hash equality re-checked `True`. Everything started is stopped: sidecar (pid 16940) and
+its `uv` wrapper (3900), the Tk window (11000), `curl` (4832) are gone and **no** listener remains on
+51222/1420/56358; `allice.exe` was never started.
+
+- Decisions: none beyond the verdicts. I used three tasks (one per attempt) rather than retrying
+  inside one task, because each attempt failed for an environment/model reason, not a code reason;
+  total grounding requests this session = **3** (one ok in attempt 1, one timed-out in attempt 2, one
+  ok in attempt 3), well inside the per-task budget of 6 and minimal for a live proof. I did not
+  re-run 4.1/4.2's lists, did not edit/commit anything, and did not touch the plan.
+- Issues: (1) **The fixed path is proven end to end** — the text-answer recovery is not a theory any
+  more: the same model, the same screenshot shape, the same `retries=0`, and the boxes came out of
+  `_read_text_answer` and were clicked. (2) **`pyautogui`'s corner failsafe silently ate the first
+  click** and the panel/audit say `aborted`, which is correct but easy to misread as a tool bug — a
+  person whose pointer sits in a screen corner cannot be helped by the assistant until they move it,
+  and nothing in the observation says "the user's mouse is blocking me". Worth one line in the
+  `click_at` detail ("move the pointer out of the screen corner") before branch 5. (3) **A 60 s vision
+  timeout is reachable**: one of three requests exceeded it (26 s, >60 s, 14 s on the same screenshot
+  and prompt), so a slow gateway turns into `task.error` even though a retry 40 s later succeeded.
+  Not a defect (the ceiling is deliberate), but 5.1 should expect it on a loaded machine. (4) The
+  grounding **box list is not observable outside the process** — only the count, the id and the click
+  coordinates reach the audit file. If a later node needs the rectangles for a report, `/control/status`
+  or the `task.step` frame would have to carry them; noted, not changed here.

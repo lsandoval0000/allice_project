@@ -462,11 +462,16 @@ class MemoryRebuildResponse(BaseModel):
 
 
 class ControlGroundingStatus(BaseModel):
-    """The vision fallback: the switch, whether it can run, and why not."""
+    """The vision fallback: the switch, whether it can run, why not, and what it has cost.
+
+    ``calls`` is the number of vision requests this process has made — the number node 4.2 (e) reads
+    back from ``/control/status`` to prove the grounding budget is real rather than aspirational.
+    """
 
     enabled: bool
     available: bool
     detail: str | None
+    calls: int
 
 
 class ControlPlannerStatus(BaseModel):
@@ -1216,6 +1221,7 @@ def create_app(
                 enabled=status.grounding.enabled,
                 available=status.grounding.available,
                 detail=status.grounding.detail,
+                calls=status.grounding.calls,
             ),
             planner=ControlPlannerStatus(
                 slot=status.planner.slot,

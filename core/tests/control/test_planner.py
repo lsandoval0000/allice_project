@@ -28,6 +28,7 @@ from fastapi import FastAPI
 from fastapi.routing import APIRoute
 from httpx import ASGITransport, AsyncClient
 from openai import AsyncOpenAI
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelResponse,
@@ -39,8 +40,11 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from allice_core.app import create_app
 from allice_core.config import Settings, SettingsProvider
-from allice_core.control.audit import AuditLog
-from allice_core.control.gate import Gate
+from allice_core.control import grounding as grounding_module
+from allice_core.control import input as input_module
+from allice_core.control import service as service_module
+from allice_core.control.audit import AuditLog, audit_path
+from allice_core.control.gate import Gate, policy_for
 from allice_core.control.planner import (
     MAX_OBSERVATION_CHARS,
     MAX_TASK_STEPS,
@@ -48,6 +52,7 @@ from allice_core.control.planner import (
     StepCounter,
     TaskOutcome,
     build_agent,
+    click_target_spec,
     default_registry,
     run_task,
 )
@@ -57,7 +62,7 @@ from allice_core.control.registry import (
     ToolSpec,
     spec_of,
 )
-from allice_core.control.service import ControlService
+from allice_core.control.service import MAX_GROUNDING_CALLS, ControlService
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
     PERMISSION_REQUEST,
@@ -69,7 +74,7 @@ from allice_core.ipc.events import (
     Event,
 )
 from allice_core.llm.catalog import ModelInfo
-from allice_core.llm.opencode import RoutedModel
+from allice_core.llm.opencode import KEY_ENV_VAR, RoutedModel
 
 #: The tools the shipped registry declares, in the order the model must read them (3.6 a).
 DECLARED_ORDER: tuple[str, ...] = (
@@ -150,10 +155,13 @@ def _fake_registry(
     fail_on: str | None = None,
     observation: Observation | None = None,
 ) -> Registry:
-    """Two fake tools over the real ``Registry``, recording every dispatch.
+    """Three fake tools over the real ``Registry``, recording every dispatch.
 
     ``fail_on`` makes one of them raise, which is how (g) proves a tool failure is an
-    ``Observation(status="error")`` for the model rather than a crash.
+    ``Observation(status="error")`` for the model rather than a crash. ``uia.probe`` exists for that
+    test alone: since node 4.2 a *failed* ``uia.read_tree`` is the grounding trigger, so a raising
+    tree read is no longer "just an error observation" — the probe keeps 3.6 (g)'s subject intact
+    without pretending a window that cannot be read is a normal result.
     """
 
     async def read_tree(window: str) -> Observation:
@@ -168,6 +176,10 @@ def _fake_registry(
             data={"window": window, "lines": ["Document \"hola\" [] (0,0,10,10)"]},
         )
 
+    async def probe(window: str) -> Observation:
+        calls.append(f"probe:{window}")
+        raise ValueError("the window stopped answering (password=hunter2)")
+
     async def click(window: str, control: str) -> Observation:
         calls.append(f"click:{window}/{control}")
         if fail_on == "click":
@@ -181,6 +193,14 @@ def _fake_registry(
             description="Read a window's tree.",
             capabilities=frozenset({"uia.read"}),
             callable=read_tree,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="uia.probe",
+            description="Read a window's tree, failing.",
+            capabilities=frozenset({"uia.read"}),
+            callable=probe,
         )
     )
     registry.register(
@@ -716,10 +736,10 @@ async def test_three_steps_complete_in_order_and_each_observation_is_echoed(
 
 async def test_a_tool_that_raises_gives_the_model_an_error_observation(tmp_path: Path) -> None:
     """3.6 (g): a tool failure is ``status="error"`` with a redacted detail, never a crash."""
-    rig = _rig(tmp_path, registry=_fake_registry([], fail_on="read_tree"))
+    rig = _rig(tmp_path, registry=_fake_registry([], fail_on="probe"))
     requests: list[list[ModelMessage]] = []
     model = _scripted(
-        [_call("uia.read_tree", {"window": "Notepad"}), _final("la ventana no respondió", False)],
+        [_call("uia.probe", {"window": "Notepad"}), _final("la ventana no respondió", False)],
         requests=requests,
     )
 
@@ -1022,38 +1042,63 @@ async def test_status_reports_the_planner_shape_and_rereads_the_document() -> No
     assert second["grounding"]["enabled"] is True
 
 
-async def test_the_grounding_switch_applies_to_the_next_task(tmp_path: Path) -> None:
-    """3.6 (f): the switch is read per decision — the next task sees it, the current one did not."""
-    observation = Observation(
-        status="ok",
-        summary="1 UIA line from a custom-drawn window",
-        tree_unusable=True,
-    )
-    rig = _rig(
-        tmp_path,
-        registry=_fake_registry([], observation=observation),
-        grounding=False,
-    )
-    requests: list[list[ModelMessage]] = []
+async def test_the_grounding_switch_applies_to_the_next_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.6 (f) + 4.2: the switch is read per task — off ends it naming UIA, on grounds it."""
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    document: dict[str, object] = {
+        "permissions": {"computerControl": True, "grounding": False},
+        "memory": {"enabled": False},
+    }
 
-    def script() -> FunctionModel:
-        return _scripted(
+    # Task 1: the switch is off, so the task stops with the blocker named.
+    requests: list[list[ModelMessage]] = []
+    off_control, off_bus, _ = _grounding_service(
+        tmp_path,
+        document=document,
+        planner=_scripted(
             [_call("uia.read_tree", {"window": "Skia"}), _final("sin árbol", False)],
             requests=requests,
-        )
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+        registry=_fake_registry([], observation=UNUSABLE),
+    )
+    off_events = await _grounded_task(off_control, off_bus, "uno")
 
-    await run_task(rig.deps(), _routed(script()), text="uno", gate=rig.gate, service=rig.service)
-    without = json.loads(_tool_returns(requests[-1])[0])
-    assert without["treeUnusable"] is True
-    assert "note" not in without
+    assert off_events[-1].name == TASK_ERROR
+    detail = off_events[-1].payload["detail"]
+    assert isinstance(detail, str)
+    assert "UIA" in detail
+    assert vision_calls == []
+    assert shots == []
 
-    rig.document["permissions"] = {"computerControl": True, "grounding": True}
+    # The switch flips; the *next* task on the same document picks it up with no restart.
+    document["permissions"] = {
+        "computerControl": True,
+        "grounding": True,
+        "screenCapture": True,
+    }
     requests.clear()
-    await run_task(rig.deps(), _routed(script()), text="dos", gate=rig.gate, service=rig.service)
-    with_note = json.loads(_tool_returns(requests[-1])[0])
-    assert with_note["treeUnusable"] is True
-    # On, but not built: the model is told so instead of being invited to invent coordinates.
-    assert "vision grounding is not available" in with_note["note"]
+    on_control, on_bus, _ = _grounding_service(
+        tmp_path,
+        document=document,
+        planner=_scripted(
+            [_call("uia.read_tree", {"window": "Skia"}), _final("con objetivos", True)],
+            requests=requests,
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+        registry=_fake_registry([], observation=UNUSABLE),
+    )
+    on_events = await _grounded_task(on_control, on_bus, "dos")
+
+    assert on_events[-1].name == TASK_DONE
+    assert len(vision_calls) == 1
+    grounded = json.loads(_tool_returns(requests[-1])[0])
+    assert grounded["treeUnusable"] is True
+    assert [target["label"] for target in grounded["targets"]] == ["File", "Play"]
 
 
 def test_the_three_task_routes_exist_with_the_planned_verbs() -> None:
@@ -1097,3 +1142,485 @@ async def test_a_whitespace_task_is_refused_as_data_not_started() -> None:
     assert body["available"] is False
     assert body["detail"] == "the task text is empty"
     assert control.in_flight == ()
+
+
+# --------------------------------------------------------------------------- 4.1/4.2 grounding
+#
+# The policy, proved offline: the screen is a fake rectangle, the vision slot is a ``FunctionModel``
+# and the clicks are a spy. Nothing here takes a screenshot, and nothing here calls a model that is
+# not local — which is exactly what makes the four cases below facts about *our* code.
+
+#: The monitor the fake capture reports: 1920x1080 at the origin, like the reference machine. A box
+#: at normalised ``(100, 200, 50, 40)`` therefore lands at ``(192, 216, 96, 43)`` physical pixels.
+MONITOR: dict[str, int] = {"left": 0, "top": 0, "width": 1920, "height": 1080}
+
+#: The two boxes the fake vision model names, in its 0..1000 frame, deliberately in reading order.
+GROUNDED_BOXES: list[dict[str, object]] = [
+    {"label": "File", "x": 0, "y": 0, "w": 100, "h": 50},
+    {"label": "Play", "x": 100, "y": 200, "w": 50, "h": 40},
+]
+
+#: A one-pixel-of-nothing PNG: the grounding path hands ``png`` to the model verbatim and never
+#: decodes it, so the bytes only have to be *the same bytes* on the other side.
+FAKE_PNG: bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+#: What an unusable tree looks like to the policy (``uia.uia_tree`` sets ``tree_unusable``).
+UNUSABLE: Observation = Observation(
+    status="ok",
+    summary='1 UIA line from "Skia"',
+    data={"window": "Skia", "lines": ['Window "Skia" [] (0,0,1920,1080)'], "lineCount": 1},
+    tree_unusable=True,
+)
+
+
+def _vision_model(
+    *,
+    boxes: list[dict[str, object]] | None = None,
+    calls: list[int] | None = None,
+    fail_with: BaseException | None = None,
+) -> FunctionModel:
+    """A vision slot that answers "here are the boxes" (or fails) and records every request."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if calls is not None:
+            calls.append(len(messages))
+        if fail_with is not None:
+            raise fail_with
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    info.output_tools[0].name,
+                    {"targets": GROUNDED_BOXES if boxes is None else boxes},
+                )
+            ]
+        )
+
+    return FunctionModel(model_fn)
+
+
+def _fake_capture(monkeypatch: pytest.MonkeyPatch, *, shots: list[int] | None = None) -> None:
+    """Replace the screen with a known rectangle: no display, no ``mss``, no real pixels."""
+
+    async def capture(monitor: int = 0) -> Observation:
+        if shots is not None:
+            shots.append(monitor)
+        return Observation(
+            status="ok",
+            summary="captured monitor 0",
+            data={
+                "png": FAKE_PNG,
+                "monitor": dict(MONITOR),
+                "width": MONITOR["width"],
+                "height": MONITOR["height"],
+            },
+        )
+
+    monkeypatch.setattr(service_module, "capture_screen", capture)
+
+
+def _click_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Record the physical pixels ``input.click_target`` actually passes to the input layer."""
+    clicks: list[tuple[int, int]] = []
+
+    async def click(x: int, y: int, button: str = "left", count: int = 1) -> Observation:
+        clicks.append((x, y))
+        return Observation(status="ok", summary=f"clicked at ({x},{y})")
+
+    monkeypatch.setattr(input_module, "click_at", click)
+    return clicks
+
+
+def _tool_names(info: AgentInfo) -> list[str]:
+    return [tool.name for tool in info.function_tools]
+
+
+def _grounding_service(
+    tmp_path: Path,
+    *,
+    planner: Model,
+    vision: RoutedModel | None,
+    registry: Registry | None = None,
+    document: dict[str, object] | None = None,
+    audit: AuditLog | None = None,
+) -> tuple[ControlService, EventBus, SettingsProvider]:
+    """One ``ControlService`` on a task that *may* be grounded, with every route faked.
+
+    Driven through :meth:`ControlService.start_task` rather than a hand-built ``ControlDeps``,
+    because the per-task half of the policy — the grounding state and the ``input.click_target``
+    tool — is created in ``_run``. A test that assembled the deps itself would prove a path
+    production never takes.
+    """
+    switches = document if document is not None else {
+        "permissions": {"computerControl": True, "grounding": True, "screenCapture": True},
+        "memory": {"enabled": False},
+    }
+    provider: SettingsProvider = lambda: Settings.model_validate(switches)  # noqa: E731
+
+    def vision_provider() -> RoutedModel:
+        assert vision is not None
+        return vision
+
+    bus = EventBus()
+    control = ControlService(
+        provider,
+        bus=bus,
+        audit=audit if audit is not None else AuditLog(),
+        timeout=1.0,
+        registry=registry if registry is not None else _fake_registry([], observation=UNUSABLE),
+        model_provider=lambda _modality: _routed(planner),
+        vision_provider=vision_provider if vision is not None else None,
+    )
+    return control, bus, provider
+
+
+async def _grounded_task(control: ControlService, bus: EventBus, text: str) -> list[Event]:
+    """Start one task, let it end, and return everything it published."""
+    with bus.subscribe() as queue:
+        accepted = await control.start_task(text)
+        assert accepted.task_id is not None, accepted.detail
+        await _finish(control)
+        return _drain(queue)
+
+
+def _trail() -> list[dict[str, object]]:
+    """The audit trail of this test's data home, as parsed rows."""
+    path = audit_path()
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+async def test_a_usable_tree_never_grounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """4.2 (d) case 1: UIA answered, so the vision slot is never asked and no tool is needed."""
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    requests: list[list[ModelMessage]] = []
+    infos: list[AgentInfo] = []
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted(
+            [_call("uia.read_tree", {"window": "Notepad"}), _final("leído", True)],
+            requests=requests,
+            infos=infos,
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+        registry=_fake_registry([]),
+    )
+
+    events = await _grounded_task(control, bus, "lee el bloc de notas")
+
+    assert events[-1].name == TASK_DONE
+    assert events[-1].payload["ok"] is True
+    assert vision_calls == []
+    assert shots == []
+    observation = json.loads(_tool_returns(requests[-1])[0])
+    assert observation["status"] == "ok"
+    assert "targets" not in observation
+    assert "treeUnusable" not in observation
+    # The tool is registered for this task (grounding is on), it simply is not what the model uses.
+    assert "input.click_target" in _tool_names(infos[0])
+
+
+async def test_an_unusable_tree_with_grounding_off_ends_the_task_naming_uia(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.1 (d) + 4.2 (d) case 2: switch off, so ``describe`` is never called (a spy says so)."""
+    shots: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+
+    described: list[str] = []
+
+    async def spy(*args: object, **kwargs: object) -> grounding_module.GroundingResult:
+        described.append("called")
+        raise AssertionError("grounding.describe must not run with permissions.grounding off")
+
+    monkeypatch.setattr(grounding_module, "describe", spy)
+
+    infos: list[AgentInfo] = []
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        document={
+            "permissions": {"computerControl": True, "grounding": False},
+            "memory": {"enabled": False},
+        },
+        planner=_scripted([_call("uia.read_tree", {"window": "Skia"})], infos=infos),
+        vision=_routed(_vision_model()),
+    )
+
+    events = await _grounded_task(control, bus, "pulsa play")
+
+    assert described == []
+    assert shots == []
+    assert "input.click_target" not in _tool_names(infos[0])
+    assert [event.name for event in events] == [TASK_STARTED, TASK_STEP, TASK_ERROR]
+    detail = events[-1].payload["detail"]
+    assert detail == service_module.UIA_BLOCKER_DETAIL
+    assert "UIA" in detail and "unusable" in detail
+    assert "grounding" in detail
+
+
+async def test_an_unusable_tree_is_grounded_once_and_target_2_is_clicked_at_its_centre(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.2 (a)/(b)/(d) case 3: one vision call, the boxes in the observation, a gated click."""
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    clicks = _click_spy(monkeypatch)
+    requests: list[list[ModelMessage]] = []
+    infos: list[AgentInfo] = []
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted(
+            [
+                _call("uia.read_tree", {"window": "Skia"}),
+                _call("input.click_target", {"id": 2}),
+                _final("pulsé play", True),
+            ],
+            requests=requests,
+            infos=infos,
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+    )
+
+    events = await _grounded_task(control, bus, "pulsa play")
+
+    assert events[-1].name == TASK_DONE
+    assert events[-1].payload["ok"] is True
+    assert vision_calls == [1]  # exactly one request for one unusable observation
+    assert shots == [0]  # and one screenshot
+    assert "input.click_target" in _tool_names(infos[0])
+
+    # (a) the observation carries the six fields per target, in *physical* pixels.
+    grounded = json.loads(_tool_returns(requests[1])[0])
+    assert grounded["treeUnusable"] is True
+    assert grounded["targets"] == [
+        {"id": 1, "label": "File", "x": 0, "y": 0, "w": 192, "h": 54},
+        {"id": 2, "label": "Play", "x": 192, "y": 216, "w": 96, "h": 43},
+    ]
+
+    # (a)/(d): target 2's centre, computed on the denormalised box: 192 + 96//2, 216 + 43//2.
+    assert clicks == [(240, 237)]
+
+    # (b) the click went through the gate like every other call — a decision row and an outcome
+    # row, both `input.send`, which is the two-rows-per-step shape 3.6 (b) documents.
+    rows = _trail()
+    click_rows = [row for row in rows if row["tool"] == "input.click_target"]
+    assert [row["decision"] for row in click_rows] == ["allow", "allow"]
+    assert [row["capabilities"] for row in click_rows] == [["input.send"], ["input.send"]]
+    assert [row["outcome"] for row in click_rows] == ["allowed", "ok"]
+
+
+async def test_clicking_an_unknown_target_is_an_error_observation_not_a_click(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An id that is not in the latest grounded list clicks nothing and says why."""
+    _fake_capture(monkeypatch, shots=[])
+    clicks = _click_spy(monkeypatch)
+    requests: list[list[ModelMessage]] = []
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted(
+            [
+                _call("uia.read_tree", {"window": "Skia"}),
+                _call("input.click_target", {"id": 99}),
+                _final("no había tal objetivo", False),
+            ],
+            requests=requests,
+        ),
+        vision=_routed(_vision_model()),
+    )
+
+    events = await _grounded_task(control, bus, "pulsa play")
+
+    assert events[-1].name == TASK_DONE
+    assert clicks == []  # nothing was clicked
+    answered = json.loads(_tool_returns(requests[-1])[-1])
+    assert answered["status"] == "error"
+    assert "no grounded target 99" in answered["summary"]
+
+
+def test_click_target_is_a_plain_gated_input_tool() -> None:
+    """4.2 (b): not destructive, ``input.send`` only, and the gate still decides a click."""
+
+    async def click(target_id: int) -> Observation:
+        return Observation(status="ok", summary=f"clicked {target_id}")
+
+    spec = click_target_spec(click)
+
+    assert spec.name == "input.click_target"
+    assert spec.capabilities == frozenset({"input.send"})
+    assert spec.destructive is False
+    assert spec.irreversible is False
+    assert list(inspect.signature(spec.callable).parameters) == ["id"]
+    assert getattr(spec.callable, "__wrapped__", None) is not None
+
+    on = Settings.model_validate({"permissions": {"computerControl": True}})
+    off = Settings.model_validate({"permissions": {"computerControl": False}})
+    assert policy_for(spec, on) == "allow"
+    assert policy_for(spec, off) == "deny"  # a click is refused when control is off
+    # The shipped tool set does not contain it: an agent only sees it on a grounded task (4.2 a).
+    assert "input.click_target" not in default_registry().names()
+
+
+async def test_more_than_six_grounding_calls_end_the_task_with_a_budget_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.2 (c) + 4.1 (f): ``MAX_GROUNDING_CALLS`` is the hard stop, with an audit row ``budget``."""
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted([_call("uia.read_tree", {"window": "Skia"})]),
+        vision=_routed(_vision_model(calls=vision_calls)),
+    )
+
+    events = await _grounded_task(control, bus, "bucle")
+
+    assert MAX_GROUNDING_CALLS == 6
+    assert len(vision_calls) == MAX_GROUNDING_CALLS
+    # The 7th grounded step costs nothing: the budget is checked before the screenshot.
+    assert len(shots) == MAX_GROUNDING_CALLS
+    assert events[-1].name == TASK_ERROR
+    assert events[-1].payload["detail"] == "grounding budget exhausted"
+
+    rows = _trail()
+    assert [row["decision"] for row in rows].count("budget") == 1
+    assert rows[-1]["decision"] == "budget"
+    assert rows[-1]["outcome"] == "budget"
+    assert rows[-1]["detail"] == "grounding budget exhausted"
+    assert rows[-1]["tool"] == "uia.read_tree"  # the step that needed the 7th request
+
+
+async def test_status_reports_the_grounding_count_and_the_honest_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.2 (e): the request count and the availability verdict, read from ``/control/status``."""
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    control, bus, provider = _grounding_service(
+        tmp_path,
+        planner=_scripted(
+            [_call("uia.read_tree", {"window": "Skia"}), _final("hecho", True)]
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+    )
+    app = _app(control=control, provider=provider)
+
+    async with _client(app) as client:
+        before = (await client.get("/control/status")).json()
+
+    assert before["grounding"] == {
+        "enabled": True,
+        "available": True,
+        "detail": None,
+        "calls": 0,
+    }
+
+    await _grounded_task(control, bus, "pulsa play")
+
+    async with _client(app) as client:
+        after = (await client.get("/control/status")).json()
+
+    assert after["grounding"]["calls"] == 1  # one unusable tree, one vision request
+    assert after["grounding"]["available"] is True
+    assert after["grounding"]["detail"] is None
+
+    # Switched off is a different answer from "it ran and cost nothing": the reason is data.
+    off_control, _, off_provider = _grounding_service(
+        tmp_path,
+        document={
+            "permissions": {"computerControl": True, "grounding": False},
+            "memory": {"enabled": False},
+        },
+        planner=_scripted([_final()]),
+        vision=None,
+    )
+    async with _client(_app(control=off_control, provider=off_provider)) as client:
+        off = (await client.get("/control/status")).json()
+
+    assert off["grounding"] == {
+        "enabled": False,
+        "available": False,
+        "detail": service_module.GROUNDING_OFF_DETAIL,
+        "calls": 0,
+    }
+
+    # On, but the capture it needs is off: the switch is not decorative.
+    capture_off, _, capture_off_provider = _grounding_service(
+        tmp_path,
+        document={
+            "permissions": {"computerControl": True, "grounding": True, "screenCapture": False},
+            "memory": {"enabled": False},
+        },
+        planner=_scripted([_final()]),
+        vision=None,
+    )
+    async with _client(_app(control=capture_off, provider=capture_off_provider)) as client:
+        refused = (await client.get("/control/status")).json()
+
+    assert refused["grounding"]["available"] is False
+    assert refused["grounding"]["detail"] == service_module.GROUNDING_NO_CAPTURE_DETAIL
+
+    # And on with neither an injected route nor a subscription key: no model, said plainly.
+    monkeypatch.delenv(KEY_ENV_VAR, raising=False)
+    keyless, _, keyless_provider = _grounding_service(
+        tmp_path, planner=_scripted([_final()]), vision=None
+    )
+    async with _client(_app(control=keyless, provider=keyless_provider)) as client:
+        no_model = (await client.get("/control/status")).json()
+
+    assert no_model["grounding"]["available"] is False
+    assert no_model["grounding"]["detail"] == service_module.GROUNDING_NO_KEY_DETAIL
+
+
+async def test_a_rejected_image_is_remembered_for_the_session_and_never_asked_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.1 (c): one 415 is measured once, reported by ``/control/status``, and not retried."""
+    shots: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    described: list[str] = []
+    real = grounding_module.describe
+
+    async def counting(*args: Any, **kwargs: Any) -> grounding_module.GroundingResult:
+        described.append("called")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(grounding_module, "describe", counting)
+
+    rejection = ModelHTTPError(415, "mimo-v2.6-flash", {"error": {"message": "bad image"}})
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted([_call("uia.read_tree", {"window": "Skia"})]),
+        vision=_routed(_vision_model(fail_with=rejection)),
+    )
+
+    first = await _grounded_task(control, bus, "pulsa play")
+
+    status = control.status()
+    assert status.grounding.enabled is True
+    assert status.grounding.available is False
+    assert status.grounding.detail == "the configured vision model rejected the image (415)"
+    assert status.grounding.calls == 1
+
+    second = await _grounded_task(control, bus, "pulsa play otra vez")
+
+    # One attempt, one measured rejection: the second task never asked the gateway again.
+    assert described == ["called"]
+    assert len(shots) == 1
+    for events in (first, second):
+        assert events[-1].name == TASK_ERROR
+        refusal = events[-1].payload["detail"]
+        assert isinstance(refusal, str)
+        assert "rejected the image (415)" in refusal
+        assert "UIA" in refusal
+
+    # And the audit trail says the screenshot left the machine once, as unavailable.
+    grounding_rows = [row for row in _trail() if row["tool"] == "grounding"]
+    assert [row["outcome"] for row in grounding_rows] == ["unavailable"]
+    assert grounding_rows[0]["capabilities"] == ["screen.capture"]
+
