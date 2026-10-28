@@ -20,9 +20,14 @@ The IPC contract (canonical for the whole app): REST for commands, SSE for event
 * ``POST /memory/facts/{id}/forget`` → soft-delete one fact
 * ``POST /memory/reset``  → erase everything, gated by ``{"confirm": "FORGET"}``
 * ``POST /memory/rebuild`` → re-embed every fact (the vector-index recovery path)
+* ``GET  /control/status`` → whether computer control can run, and how many confirmations wait
+* ``GET  /control/pending`` → the confirmations waiting for an answer, oldest first
+* ``POST /control/requests/{id}`` → answer one of them (``{"decision": "approve"|"deny"}``)
 
-The memory routes are ``POST`` for every mutation on purpose: ``DELETE``/``PATCH`` would need the
-CORS method list widened, and the WebView's preflight would refuse them before they left the app.
+The memory and control routes are ``POST`` for every mutation on purpose: ``DELETE``/``PATCH`` would
+need the CORS method list widened, and the WebView's preflight would refuse them before they left
+the app. Both features also *degrade as data*: switched off or shutting down is a 200 with
+``available: false`` and a ``detail``, because a state the tab has to draw is not an error.
 
 The app is built by a factory and every dependency is injectable, so tests replace the event
 bus, the model and the whole voice runtime with in-process fakes and never touch the network,
@@ -51,6 +56,8 @@ from allice_core.agent import (
     routing_model_provider,
 )
 from allice_core.config import SettingsProvider, load_settings
+from allice_core.control.gate import Confirmation, PendingRequest
+from allice_core.control.service import ControlService
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
     BACKEND_STATUS,
@@ -92,6 +99,11 @@ __all__ = [
     "AudioDevicesResponse",
     "ChatAccepted",
     "ChatRequest",
+    "ControlDecisionRequest",
+    "ControlDecisionResponse",
+    "ControlPendingModel",
+    "ControlPendingResponse",
+    "ControlStatusResponse",
     "HealthResponse",
     "LatencyMetricModel",
     "LatencyTurnModel",
@@ -442,6 +454,59 @@ class MemoryRebuildResponse(BaseModel):
     facts: int
 
 
+class ControlStatusResponse(BaseModel):
+    """``GET /control/status``: whether control can run, and how many answers are waiting.
+
+    ``available`` is data, never an error — switched off, shutting down or simply idle are states
+    the confirm page and the task panel draw. ``enabled`` is the raw master switch, so a surface can
+    tell "the user switched this off" from "the process is going away". The task counters arrive
+    with the planner (node 3.6); this node answers the availability half of the surface.
+    """
+
+    available: bool
+    enabled: bool
+    detail: str | None
+    pending: int
+
+
+class ControlPendingModel(BaseModel):
+    """One unanswered confirmation, in the same shape ``permission.request`` announces."""
+
+    requestId: str
+    taskId: str
+    tool: str
+    summary: str
+    capabilities: list[str]
+    expiresAt: float
+
+
+class ControlPendingResponse(BaseModel):
+    """``GET /control/pending``: the queue, oldest first (a list of rows, never a 4xx)."""
+
+    available: bool
+    detail: str | None
+    requests: list[ControlPendingModel]
+
+
+class ControlDecisionRequest(BaseModel):
+    """``POST /control/requests/{id}`` body: the person's answer, in the user's own verbs."""
+
+    decision: Literal["approve", "deny"]
+
+
+class ControlDecisionResponse(BaseModel):
+    """``POST /control/requests/{id}``: the decision now recorded for that request.
+
+    ``decision`` is the recorded *state* (``approved``/``denied``) — the same word the audit row and
+    ``permission.resolved`` carry — not an echo of the ``approve``/``deny`` verb that was posted.
+    One decision has one name everywhere; the translation happens in the route.
+    """
+
+    requestId: str
+    decision: Confirmation
+    resolved: bool
+
+
 def _fact_model(fact: Fact) -> MemoryFactModel:
     return MemoryFactModel(
         id=fact.id,
@@ -497,6 +562,18 @@ def _memory_off_status(detail: str) -> MemoryStatusResponse:
         pendingExtractions=0,
         droppedExtractions=0,
         failedExtractions=0,
+    )
+
+
+def _control_pending_model(pending: PendingRequest) -> ControlPendingModel:
+    """One gate request, projected onto the wire shape ``permission.request`` uses."""
+    return ControlPendingModel(
+        requestId=pending.requestId,
+        taskId=pending.taskId,
+        tool=pending.tool,
+        summary=pending.summary,
+        capabilities=list(pending.capabilities),
+        expiresAt=pending.expiresAt,
     )
 
 
@@ -628,6 +705,7 @@ def create_app(
     bus: EventBus | None = None,
     voice: VoiceRuntime | None = None,
     memory: MemoryService | None = None,
+    control: ControlService | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -645,6 +723,13 @@ def create_app(
     extracts and retrieves nothing at all. Its extractor is wired to the **utility** slot
     through the production router, never to ``model_provider``: the latter is the chat slot, and
     R-002 forbids extraction from competing with the reply's model.
+
+    ``control`` is the computer-control service (the permission gate and its pending
+    confirmations). When it is not injected a real one is built here and published as
+    ``app.state.control``. It is built even with ``permissions.computerControl`` off — it then
+    answers ``available: false`` with the reason, so the routes and the confirm page need no
+    special case — and its waiters are resolved as ``cancelled`` on shutdown, because a parked task
+    cannot be allowed to hold the process open for its 90 s timeout.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -661,6 +746,9 @@ def create_app(
             )
         )
     agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
+    control_service = (
+        control if control is not None else ControlService(settings_provider, bus=event_bus)
+    )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
     elif enable_voice:
@@ -692,6 +780,10 @@ def create_app(
         try:
             yield
         finally:
+            # Control first: a task parked on a confirmation is resolved as ``cancelled`` (and
+            # announced) while the process — and its SSE subscribers — still exist. Quitting must
+            # never leave a person's confirm window open on a request nobody can answer.
+            await control_service.aclose()
             if voice_runtime is not None:
                 await voice_runtime.stop()
             if memory_service is not None:
@@ -727,6 +819,8 @@ def create_app(
     app.state.pending_turns = turns
     # Exposed so the tests can drive the scheduler and assert what the app wired up.
     app.state.memory = memory_service
+    # Exposed so the confirm window's routes, branch 3's planner and the tests share one object.
+    app.state.control = control_service
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -1025,6 +1119,68 @@ def create_app(
         except MemoryUnavailable as exc:
             return MemoryRebuildResponse(available=False, detail=str(exc), facts=0)
         return MemoryRebuildResponse(available=True, detail=None, facts=count)
+
+    # ------------------------------------------------------------------ control
+    #
+    # The confirmation channel. The bus announces that a request exists (``permission.request``)
+    # and the answer comes back over HTTP — the bus is fan-out with no reply channel — so these
+    # three routes are the only way a person's click reaches the gate. The reads degrade as data
+    # exactly like ``/memory/*`` (200 + ``available: false`` + ``detail``, an empty queue); only the
+    # decision refuses, because once control is off or the process is shutting down there is nobody
+    # left to decide for. Nothing here blocks: the gate's pending map is loop-only state.
+
+    def _control_unavailable() -> str:
+        """Why there is nothing to control right now (for the ``available: false`` answers)."""
+        return control_service.detail or "computer control is unavailable"
+
+    @app.get("/control/status", tags=["control"])
+    async def control_status() -> ControlStatusResponse:
+        """Availability plus the number of confirmations still waiting for an answer."""
+        return ControlStatusResponse(
+            available=control_service.available,
+            enabled=settings_provider().permissions.computer_control,
+            detail=control_service.detail,
+            pending=len(control_service.pending),
+        )
+
+    @app.get("/control/pending", tags=["control"])
+    async def control_pending() -> ControlPendingResponse:
+        """The confirmations waiting for an answer, oldest first (the confirm window's queue)."""
+        if not control_service.available:
+            return ControlPendingResponse(
+                available=False, detail=_control_unavailable(), requests=[]
+            )
+        return ControlPendingResponse(
+            available=True,
+            detail=None,
+            requests=[_control_pending_model(pending) for pending in control_service.pending],
+        )
+
+    @app.post("/control/requests/{request_id}", tags=["control"])
+    async def control_decide(
+        request_id: str, request: ControlDecisionRequest
+    ) -> ControlDecisionResponse:
+        """Answer one pending confirmation — the confirm window's Approve and Deny buttons.
+
+        The status codes carry the distinction the gate deliberately does not: an accepted answer
+        is 200, a second answer to the same request is 409 (the click was real, the request is
+        over), an id this process never issued — or one that already timed out — is 404, and a
+        malformed body is 422 from the model before this function runs.
+        """
+        confirmed: Confirmation = "approved" if request.decision == "approve" else "denied"
+        outcome = control_service.resolve(request_id, confirmed)
+        if outcome == "unavailable":
+            raise HTTPException(status_code=409, detail=_control_unavailable())
+        if outcome == "unknown":
+            raise HTTPException(status_code=404, detail=f"request {request_id} is not pending")
+        if outcome == "decided":
+            raise HTTPException(
+                status_code=409,
+                detail=f"request {request_id} was already decided or has expired",
+            )
+        return ControlDecisionResponse(
+            requestId=request_id, decision=confirmed, resolved=True
+        )
 
     return app
 

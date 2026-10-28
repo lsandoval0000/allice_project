@@ -104,9 +104,13 @@ asyncio_mode = "auto"
 # `-m "not gpu"` is the default CI-less path: the suite needs neither a CUDA device nor the
 # downloaded weights. `uv run pytest -q -m gpu` overrides it (the last `-m` wins) and runs the
 # real-model tests; `-m embedding` does the same for the one test that downloads fastembed's
-# bge-small ONNX model. --strict-markers keeps a typo from silently deselecting a whole module.
-addopts = "-ra -m \"not gpu and not embedding\" --strict-markers"
+# bge-small ONNX model. `live` is deliberately in the default exclusion: it is the one test that
+# sends a real request to opencode-go, so it is collectible but never runs unasked
+# (`uv run pytest -q -m live tests/control/test_image_capability.py -s`). --strict-markers keeps
+# a typo from silently deselecting a whole module.
+addopts = "-ra -m \"not gpu and not embedding and not live\" --strict-markers"
 markers = [
     "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
     "embedding: needs the downloaded fastembed ONNX model (deselected by default)",
+    "live: sends one real request to opencode-go (needs ALLICE_OPEN_CODE_SUBSCRIPTION_KEY and network; deselected by default)",
 ]

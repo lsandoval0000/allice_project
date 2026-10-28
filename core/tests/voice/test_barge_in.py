@@ -57,6 +57,11 @@ RATE = 24_000
 VOICES = ("af_heart", "ef_dora")
 BACKEND = TtsBackend(model="82m", voices=len(VOICES), providers=("CPUExecutionProvider",))
 
+#: Ceiling for a *real* transition to be observed. Generous on purpose: the assertions are about
+#: ordering, never about how fast a loaded machine schedules a thread, so this must not read as a
+#: timing budget for the behaviour under test.
+TRANSITION_DEADLINE_S = 10.0
+
 
 class StubStt:
     @property
@@ -138,12 +143,23 @@ class LiveSink:
         self.written = 0
         self.abort_times: list[float] = []
         self._stopped = threading.Event()
+        self._draining = threading.Event()
         self._on_level: Callable[[float], None] | None = None
         self._rate: int | None = None
 
     @property
     def sample_rate(self) -> int | None:
         return self._rate
+
+    @property
+    def draining(self) -> bool:
+        """True while the device is playing the queue out (``drain`` is inside its wait).
+
+        This is the observable boundary a test must await before ending playback itself: a stop
+        raised *before* the player opened the device is cleared by the next ``start()``, and the
+        drain then runs out its own timeout instead of returning (the load-dependent flake).
+        """
+        return self._draining.is_set()
 
     def select(self, selector: str | None) -> None:
         return None
@@ -152,6 +168,7 @@ class LiveSink:
         self._rate = sample_rate
         self._on_level = on_level
         self._stopped.clear()
+        self._draining.clear()
         self.rates.append(sample_rate)
 
     def write(self, samples: Float32Array) -> None:
@@ -161,7 +178,11 @@ class LiveSink:
 
     def drain(self) -> None:
         # Blocks like PortAudio does while the queue plays out.
-        self._stopped.wait(timeout=5.0)
+        self._draining.set()
+        try:
+            self._stopped.wait(timeout=5.0)
+        finally:
+            self._draining.clear()
 
     def abort(self) -> None:
         self.aborts += 1
@@ -316,8 +337,12 @@ async def test_the_echo_tail_still_guards_the_open_microphone() -> None:
             VoiceEvent(kind="end_of_utterance", audio=np.zeros(8000, dtype=np.float32))
         )
         await _await(lambda: loop.state == "speaking", "SPEAK")
+        # Playback must actually be on the device before the test ends it: an abort that arrives
+        # while the player is still opening the device is swallowed by the next ``start()`` and the
+        # drain then runs out its own timeout (GR-015, the load-dependent flake).
+        await _await(lambda: sink.draining, "the device to be playing out")
         sink.abort()  # playback ends normally
-        await _await(lambda: loop.state == "idle", "IDLE")
+        await _await(lambda: loop.state == "idle", "IDLE", timeout=TRANSITION_DEADLINE_S)
 
         inside = await loop.dispatch(VoiceEvent(kind="speech_start", score=0.99))
         assert inside.changed is False

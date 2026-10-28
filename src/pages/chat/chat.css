@@ -41,10 +41,11 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Three rows: header, the only scrollable region, composer. */
+/* Four rows: header, the task panel (hidden until a control task runs), the only scrollable
+   region, composer. */
 .chat {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
 }
 
 /* --- header ------------------------------------------------------------- */
@@ -121,6 +122,161 @@ body {
 
 .chat__notice[hidden] {
   display: none;
+}
+
+/* --- task panel (computer control) -------------------------------------- */
+
+/* Collapsed by default: the summary is the whole panel until the person opens it — or until a
+   permission request opens it, because a question nobody sees is a question that times out. */
+.task-panel {
+  padding: 9px 20px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.task-panel[hidden] {
+  display: none;
+}
+
+.task-panel__summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.task-panel__text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-panel__count {
+  color: var(--text-muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* The two lists scroll, capped, so a twelve-step task cannot eat the conversation. */
+.task-panel__steps,
+.task-panel__permissions {
+  max-height: 168px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-gutter: stable;
+}
+
+.task-panel__permissions {
+  margin-top: 0;
+}
+
+.task-panel__permissions:empty {
+  display: none;
+}
+
+.task-panel__step {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.task-panel__step + .task-panel__step {
+  margin-top: 4px;
+}
+
+.task-panel__step[data-status="error"],
+.task-panel__step[data-status="unavailable"],
+.task-panel__step[data-status="timeout"] {
+  color: #ffc0c8;
+}
+
+.task-panel__step[data-status="denied"],
+.task-panel__step[data-status="aborted"] {
+  color: var(--warning);
+}
+
+.task-panel__detail {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+/* The read-only waiting row: it points at the confirm window and never answers for it. */
+.task-panel__permission {
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+}
+
+.task-panel__permission + .task-panel__permission {
+  margin-top: 4px;
+}
+
+.task-panel__permission-summary {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.task-panel__permission-summary:empty {
+  display: none;
+}
+
+.task-panel__permission-wait {
+  margin: 2px 0 0;
+  color: var(--warning);
+  font-size: 11.5px;
+}
+
+.task-panel__review {
+  margin-top: 6px;
+  padding: 3px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--warning);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.task-panel__review:hover {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+
+.task-panel__review:focus-visible {
+  outline: 2px solid var(--warning);
+  outline-offset: 1px;
+}
+
+.task-panel__footer {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.task-panel__footer[data-tone="done"] {
+  color: #9ece6a;
+}
+
+.task-panel__footer[data-tone="stopped"] {
+  color: var(--warning);
+}
+
+.task-panel__footer[data-tone="error"] {
+  color: #ffc0c8;
 }
 
 /* --- message list ------------------------------------------------------- */

@@ -80,6 +80,72 @@ export interface BackendStatusEvent {
   readonly detail: string;
 }
 
+/** A control task began (SP-6); `text` is the request in the user's own words. */
+export interface TaskStarted {
+  readonly taskId: string;
+  readonly text: string;
+}
+
+/** How one step of a control task ended. Mirrors `TaskStepStatus` in `ipc/events.py`. */
+export type TaskStepStatus = "ok" | "denied" | "timeout" | "aborted" | "error" | "unavailable";
+
+/**
+ * One step of a control task — the row the task panel appends.
+ *
+ * `target` is the panel-safe line the backend produced (`redact.task_summary`), never a tool's raw
+ * arguments; `detail` explains a step whose `status` is not `ok`.
+ */
+export interface TaskStep {
+  readonly taskId: string;
+  /** 1-based position of the step within its task. */
+  readonly index: number;
+  readonly tool: string;
+  readonly target: string;
+  readonly status: TaskStepStatus;
+  readonly detail?: string;
+}
+
+/** The task ended. `ok` is false when it stopped short of the goal, not when it crashed. */
+export interface TaskDone {
+  readonly taskId: string;
+  readonly ok: boolean;
+  readonly steps: number;
+}
+
+/** The task ended without a result, and why. */
+export interface TaskError {
+  readonly taskId: string;
+  readonly detail: string;
+}
+
+/** How a permission request ended; `timeout` is a deny and `cancelled` is the shutdown path. */
+export type PermissionDecision = "approved" | "denied" | "timeout" | "cancelled";
+
+/**
+ * A control action is waiting for the person's answer.
+ *
+ * `summary` is the panel-safe line from `redact.task_summary`; the raw arguments are deliberately
+ * not on the wire. The answer itself travels over HTTP (`POST /control/requests/{id}`), not over
+ * this stream: the bus is fan-out with no reply channel, so a consumer that tried to answer here
+ * would be talking into a room with no ears.
+ */
+export interface PermissionRequest {
+  readonly requestId: string;
+  readonly taskId: string;
+  readonly tool: string;
+  readonly summary: string;
+  readonly capabilities: readonly string[];
+  /** Wall-clock expiry of the request, in seconds since the epoch. */
+  readonly expiresAt: number;
+}
+
+/** That request is over: answered, timed out, or cancelled. */
+export interface PermissionResolved {
+  readonly requestId: string;
+  readonly taskId: string;
+  readonly decision: PermissionDecision;
+}
+
 /** Every event on `/events`, keyed by its name. */
 export interface ChatEventPayloads {
   "reply.start": ReplyStart;
@@ -90,6 +156,12 @@ export interface ChatEventPayloads {
   "backend.status": BackendStatusEvent;
   "tts.rms": TtsRms;
   "tts.end": TtsEnd;
+  "task.started": TaskStarted;
+  "task.step": TaskStep;
+  "task.done": TaskDone;
+  "task.error": TaskError;
+  "permission.request": PermissionRequest;
+  "permission.resolved": PermissionResolved;
 }
 
 export type ChatEventName = keyof ChatEventPayloads;
@@ -105,6 +177,14 @@ export const CHAT_EVENT_NAMES: readonly ChatEventName[] = [
   // Appended for the avatar overlay (SP-4 node 1.1); existing entries keep their order.
   "tts.rms",
   "tts.end",
+  // Appended for the computer-control channel (SP-6 node 2.4). These carry `taskId`/`requestId`
+  // and are decoded by their own branches, above the chat wire's `turnId` guard.
+  "task.started",
+  "task.step",
+  "task.done",
+  "task.error",
+  "permission.request",
+  "permission.resolved",
 ];
 
 const EVENT_NAME_SET: ReadonlySet<string> = new Set<string>(CHAT_EVENT_NAMES);
@@ -613,6 +693,23 @@ function decodePayload(
     return null;
   }
 
+  // The control channel is keyed by `taskId`/`requestId`, never by the chat wire's `turnId`, so it
+  // is decoded *here* — above the guard below, which would reject every one of these frames.
+  switch (name) {
+    case "task.started":
+      return decodeTaskStarted(value);
+    case "task.step":
+      return decodeTaskStep(value);
+    case "task.done":
+      return decodeTaskDone(value);
+    case "task.error":
+      return decodeTaskError(value);
+    case "permission.request":
+      return decodePermissionRequest(value);
+    case "permission.resolved":
+      return decodePermissionResolved(value);
+  }
+
   if (typeof value.turnId !== "string" || value.turnId.length === 0) {
     return null;
   }
@@ -643,6 +740,129 @@ function decodePayload(
       // `detail` only distinguishes "drained" from "abandoned"; the avatar closes on the name.
       return { turnId };
   }
+}
+
+/**
+ * The six control-channel decoders.
+ *
+ * Each one validates the fields its consumer actually reads and returns `null` on anything else,
+ * so a malformed frame is dropped before a handler sees it — the same contract the chat events
+ * above keep. Only `task_summary` strings (already bounded, path-free and secret-free) are on the
+ * wire; nothing here can be asked to read raw tool arguments, because the payload does not have
+ * them.
+ */
+function decodeTaskStarted(value: Record<string, unknown>): TaskStarted | null {
+  const { taskId, text } = value;
+  return isId(taskId) && typeof text === "string" ? { taskId, text } : null;
+}
+
+function decodeTaskStep(value: Record<string, unknown>): TaskStep | null {
+  const { taskId, index, tool, target, status, detail } = value;
+  if (!isId(taskId) || !isPositiveInteger(index) || typeof tool !== "string") {
+    return null;
+  }
+  if (typeof target !== "string") {
+    return null;
+  }
+  const stepStatus = decodeTaskStepStatus(status);
+  if (stepStatus === null || (detail !== undefined && typeof detail !== "string")) {
+    return null;
+  }
+  const step: TaskStep = { taskId, index, tool, target, status: stepStatus };
+  return typeof detail === "string" ? { ...step, detail } : step;
+}
+
+function decodeTaskDone(value: Record<string, unknown>): TaskDone | null {
+  const { taskId, ok, steps } = value;
+  return isId(taskId) && typeof ok === "boolean" && isCount(steps) ? { taskId, ok, steps } : null;
+}
+
+function decodeTaskError(value: Record<string, unknown>): TaskError | null {
+  const { taskId, detail } = value;
+  return isId(taskId) && typeof detail === "string" ? { taskId, detail } : null;
+}
+
+function decodePermissionRequest(value: Record<string, unknown>): PermissionRequest | null {
+  const { requestId, taskId, tool, summary, capabilities, expiresAt } = value;
+  if (!isId(requestId) || !isId(taskId) || typeof tool !== "string") {
+    return null;
+  }
+  if (typeof summary !== "string" || !isFiniteNumber(expiresAt)) {
+    return null;
+  }
+  const decoded = decodeCapabilities(capabilities);
+  return decoded === null
+    ? null
+    : { requestId, taskId, tool, summary, capabilities: decoded, expiresAt };
+}
+
+function decodePermissionResolved(value: Record<string, unknown>): PermissionResolved | null {
+  const { requestId, taskId, decision } = value;
+  if (!isId(requestId) || !isId(taskId)) {
+    return null;
+  }
+  const resolved = decodeDecision(decision);
+  return resolved === null ? null : { requestId, taskId, decision: resolved };
+}
+
+function decodeTaskStepStatus(value: unknown): TaskStepStatus | null {
+  switch (value) {
+    case "ok":
+    case "denied":
+    case "timeout":
+    case "aborted":
+    case "error":
+    case "unavailable":
+      return value;
+    default:
+      return null;
+  }
+}
+
+function decodeDecision(value: unknown): PermissionDecision | null {
+  switch (value) {
+    case "approved":
+    case "denied":
+    case "timeout":
+    case "cancelled":
+      return value;
+    default:
+      return null;
+  }
+}
+
+/** A capability list must be an array of strings; one bad entry invalidates the frame. */
+function decodeCapabilities(value: unknown): string[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const capabilities: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "string") {
+      return null;
+    }
+    capabilities.push(entry);
+  }
+  return capabilities;
+}
+
+/** An identifier: empty is malformed, not "some other task". */
+function isId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+/** `task.step.index` is 1-based, per the contract in `ipc/events.py`. */
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
+}
+
+/** `task.done.steps` counts the steps that ran; zero is legitimate (it never got going). */
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
 }
 
 function parseJson(data: string): unknown {

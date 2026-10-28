@@ -6,9 +6,11 @@
  * `reply.delta` calls {@link renderDelta} with the id the backend sent.
  *
  * Wiring lives in {@link attachBackend}: `reply.start` (model footer), `reply.delta`
- * (streamed text), `reply.done` (final text), `reply.mood` (chip), `reply.error` (bubble) and
- * the two status sources (sidecar transport + `backend.status`). The shell itself is mounted
- * without a backend by the DOM tests, which keeps them network-free.
+ * (streamed text), `reply.done` (final text), `reply.mood` (chip), `reply.error` (bubble),
+ * the two status sources (sidecar transport + `backend.status`) and the control channel's six
+ * events (`task.*`, `permission.*`), which go to the read-only task panel — never to a decision
+ * handler, because the confirm window is the only place an action is approved.
+ * The shell itself is mounted without a backend by the DOM tests, which keeps them network-free.
  *
  * Text is only ever inserted through `textContent` / text nodes: user input and model output
  * both reach the list as text, never as markup.
@@ -22,6 +24,7 @@ import type {
   ChatHistoryEntry,
 } from "../../shared/api";
 import { backendClient } from "../../shared/api";
+import { attachTaskPanel, TASK_PANEL_ID } from "./taskPanel";
 
 export const APP_NAME = "Allice";
 
@@ -468,7 +471,8 @@ function showBackendNotice(root: ParentNode, status: BackendStatusEvent): void {
 }
 
 /**
- * Binds the window to a backend: events into the message list, transport state into the chip.
+ * Binds the window to a backend: events into the message list, transport state into the chip,
+ * control events into the task panel.
  *
  * Returns a detach function, so the settings window or a later sub-plan can rebind without
  * leaking handlers.
@@ -497,6 +501,11 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
     backend.onStatus((status) => {
       renderStatus(root, status);
     }),
+    // The control channel's six names (SP-6 node 2.4(e)): authorised the moment they are listed
+    // in CHAT_EVENT_NAMES and decoded above the chat guard, and rendered read-only. They are
+    // subscribed through the panel module so there is exactly one list of them — a name added
+    // there cannot be half-wired here.
+    ...attachTaskPanel(root, backend),
   ];
 
   return () => {
@@ -556,6 +565,13 @@ export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLEle
   const header = element("header", "chat__header");
   header.append(brand, statusBlock);
 
+  // The control channel's slot (SP-6 2.4(c)): reserved here, empty and hidden until a task
+  // starts, so a monitoring surface cannot pop into existence and shift the layout mid-turn.
+  const panel = element("section", "task-panel");
+  panel.id = TASK_PANEL_ID;
+  panel.hidden = true;
+  panel.setAttribute("aria-label", "Computer-control task");
+
   const list = element("div", "chat__messages");
   list.id = MESSAGE_LIST_ID;
   list.tabIndex = 0;
@@ -572,7 +588,7 @@ export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLEle
   list.append(empty);
 
   const shell = element("div", "chat");
-  shell.append(header, list, buildComposer(list, options.backend));
+  shell.append(header, panel, list, buildComposer(list, options.backend));
 
   root.replaceChildren(shell);
   return list;

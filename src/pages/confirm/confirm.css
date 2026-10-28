@@ -1,0 +1,217 @@
+/* Confirmation window — the same dark palette as Settings, one card, one question. */
+
+:root {
+  --bg: #14161a;
+  --surface: #1b1e24;
+  --border: #2b313b;
+  --text: #e7e9ee;
+  --text-muted: #98a1b1;
+  --accent: #7aa2f7;
+  --danger: #f7768e;
+  --danger-strong: #e0556f;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: flex;
+  background: var(--bg);
+  color: var(--text);
+  font:
+    13px / 1.5 "Segoe UI Variable Text",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#confirm-root {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+}
+
+.confirm {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  padding: 18px 20px 16px;
+  margin: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+/* --- the question --------------------------------------------------------- */
+
+.confirm__eyebrow {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.confirm__tool {
+  margin: 0;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.confirm__summary {
+  margin: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.confirm__caps,
+.confirm__task {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0;
+}
+
+.confirm__label {
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.confirm__task code {
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* --- capability chips ----------------------------------------------------- */
+
+.chips {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.chip {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #22262e;
+  font-family: "Cascadia Mono", "Consolas", monospace;
+  font-size: 11px;
+}
+
+.chip--none {
+  color: var(--text-muted);
+  font-family: inherit;
+  font-style: italic;
+}
+
+/* --- the answer ----------------------------------------------------------- */
+
+.confirm__status {
+  margin: 0;
+  min-height: 1.5em;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.confirm__status--pending {
+  color: var(--accent);
+}
+
+.confirm__status--error {
+  color: var(--danger);
+}
+
+.confirm__actions {
+  display: flex;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+}
+
+.button {
+  flex: 1;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #22262e;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.button:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.button--deny {
+  border-color: #4a2b34;
+  color: #ffd7de;
+}
+
+.button--deny:hover:not(:disabled) {
+  border-color: var(--danger);
+}
+
+.button--approve {
+  border-color: #2b3a56;
+}
+
+.confirm__footnote {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* --- empty and unavailable states ---------------------------------------- */
+
+.confirm--empty,
+.confirm--unavailable {
+  justify-content: center;
+  gap: 6px;
+}
+
+.confirm__empty {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.confirm__hint,
+.confirm__detail {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}

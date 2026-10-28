@@ -41,6 +41,54 @@ pub const OVERLAY_LABEL: &str = "overlay";
 /// one while `WebviewUrl::App` resolves against the document root.
 const OVERLAY_ENTRY: &str = "overlay.html";
 
+/// Label of the confirmation window. Never declared in `tauri.conf.json`; created by
+/// [`open_confirm_window`] only, and the only window named by `capabilities/confirm.json`.
+///
+/// This is the single decision surface of the computer-control channel (R-009): a gated action
+/// parks in the Python gate until a person answers *here*, and the chat window only points at it.
+pub const CONFIRM_LABEL: &str = "confirm";
+/// Entry document of the confirmation window: a fourth Vite entry (`confirm.html`) at the repo
+/// root. Root for the same reason as [`OVERLAY_ENTRY`]: `WebviewUrl::App` resolves against the
+/// document root, so a nested page would emit to the wrong path.
+pub const CONFIRM_ENTRY: &str = "confirm.html";
+/// Size the confirmation window is created at.
+///
+/// Small and fixed on purpose: it asks one question about one action, and a window that can be
+/// dragged larger would invite reading it as a task list. Content that outgrows it scrolls.
+pub const CONFIRM_SIZE: (f64, f64) = (560.0, 320.0);
+/// Smallest the confirmation window may become. Fixed with the initial size (`.resizable(false)`),
+/// so this only matters if that flag is ever lifted: below it the two buttons start to wrap.
+const CONFIRM_MIN_SIZE: (f64, f64) = (420.0, 260.0);
+/// Title of the confirmation window: the shell's taskbar/Alt-Tab entry, and what the user sees
+/// while the window is still painting.
+const CONFIRM_TITLE: &str = "Confirm action";
+
+/// What a `show_confirm` request does to the window it finds.
+///
+/// Exactly one window per label is the contract, so a second request can only ever focus what the
+/// first one built. Naming the two outcomes makes that a decision the test can read instead of a
+/// property of the surrounding `if`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmAction {
+    /// The window is already up: focus it, never create a second one.
+    Focus,
+    /// No window yet: create it (on a worker thread, see [`open_confirm_window`]).
+    Create,
+}
+
+/// Pure half of the single-window rule: `exists` is "a window with [`CONFIRM_LABEL`] exists".
+///
+/// Kept as a function (not inlined at the call site) because it is the whole of 2.2(b)'s
+/// "a second request focuses the existing window instead of creating a second one", and a pure
+/// two-row table can be tested without a window system.
+pub fn confirm_action(exists: bool) -> ConfirmAction {
+    if exists {
+        ConfirmAction::Focus
+    } else {
+        ConfirmAction::Create
+    }
+}
+
 /// "Re-read your avatar config" — mirrors `AVATAR_CONFIG_EVENT` in `src/shared/avatar.ts`.
 ///
 /// The payload is only the reason (`"show"` here, `"config"` from the Settings tab), never the
@@ -131,6 +179,11 @@ static SETTINGS_PENDING: AtomicBool = AtomicBool::new(false);
 /// Set while an overlay-window creation is in flight — the same race as [`SETTINGS_PENDING`],
 /// on the `overlay` label.
 static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Set while a confirmation-window creation is in flight — the same race as [`SETTINGS_PENDING`],
+/// on the [`CONFIRM_LABEL`] label. A second request in the same tick must not create a second
+/// window. Public because node 2.2(a) names it as part of this module's surface.
+pub static CONFIRM_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Generation of the newest "Drag avatar" request.
 ///
@@ -281,6 +334,94 @@ fn bring_to_front(window: &WebviewWindow) -> tauri::Result<()> {
     window.show()?;
     window.unminimize()?;
     window.set_focus()
+}
+
+/// Opens the confirmation window, or focuses the existing one instead of creating a second.
+///
+/// The same two-step shape as [`open_settings_window`], for the same reasons: the existing window
+/// wins before the in-flight flag (so a second request focuses what the first one built), and
+/// creation is handed to a worker thread because building a WebView2 window inside a Win32 message
+/// dispatch deadlocks (the known-issues note on `WebviewWindowBuilder::new`) — `run_on_main_thread`
+/// runs its task inline when the caller already is the main thread, so a worker is the documented
+/// safe path.
+///
+/// A second request focuses rather than creates: the gate parks one action per request, and two
+/// windows would let a person answer the older question in the newer window. `show_confirm` is
+/// re-invoked per `permission.request`, so a queue of two still gets one focused window at a time —
+/// the page always draws the oldest unanswered request.
+pub fn open_confirm_window(app: &AppHandle) -> tauri::Result<()> {
+    if focus_existing_confirm(app)? {
+        return Ok(());
+    }
+    if CONFIRM_PENDING.swap(true, Ordering::SeqCst) {
+        // A creation is already in flight; it will bring the window up.
+        return Ok(());
+    }
+
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-confirm-window".to_owned())
+        .spawn(move || {
+            CONFIRM_PENDING.store(false, Ordering::SeqCst);
+            if let Err(error) = create_or_focus_confirm(&handle) {
+                eprintln!("allice: could not open the confirm window: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        CONFIRM_PENDING.store(false, Ordering::SeqCst);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// IPC surface for the frontend: `invoke('show_confirm')`.
+///
+/// Returns once the window has been requested, not once it is painted: creation happens on the
+/// worker thread described in [`open_confirm_window`], which logs its own failures.
+#[tauri::command]
+pub async fn show_confirm(app: AppHandle) -> Result<(), String> {
+    open_confirm_window(&app).map_err(|error| error.to_string())
+}
+
+/// Worker-thread half of [`open_confirm_window`]: re-checks for a window that appeared meanwhile,
+/// then creates it and blocks until the event loop reports back.
+fn create_or_focus_confirm(app: &AppHandle) -> tauri::Result<()> {
+    if focus_existing_confirm(app)? {
+        return Ok(());
+    }
+
+    let (width, height) = CONFIRM_SIZE;
+    let (min_width, min_height) = CONFIRM_MIN_SIZE;
+    WebviewWindowBuilder::new(app, CONFIRM_LABEL, WebviewUrl::App(CONFIRM_ENTRY.into()))
+        .title(CONFIRM_TITLE)
+        .inner_size(width, height)
+        .min_inner_size(min_width, min_height)
+        .resizable(false)
+        // Always on top *and* focused: the whole point is to be answered before the action runs,
+        // and an unfocused window behind the app the action is about would be missed. Unlike the
+        // overlay, this window is meant to take the caret — a keyboard answer is the fast path.
+        .always_on_top(true)
+        .center()
+        .focused(true)
+        .decorations(true)
+        .build()
+        .map(|_| ())
+}
+
+/// Reports whether the confirm window already existed, focusing it when it did.
+///
+/// The one-window rule is [`confirm_action`]: "is there a window?" has two answers and only one of
+/// them may focus.
+fn focus_existing_confirm(app: &AppHandle) -> tauri::Result<bool> {
+    let existing = app.get_webview_window(CONFIRM_LABEL);
+    match confirm_action(existing.is_some()) {
+        ConfirmAction::Focus => {
+            let window = existing.ok_or(tauri::Error::WindowNotFound)?;
+            bring_to_front(&window)?;
+            Ok(true)
+        }
+        ConfirmAction::Create => Ok(false),
+    }
 }
 
 /// Opens the avatar overlay, or shows the existing one instead of creating a second.
@@ -862,5 +1003,143 @@ mod tests {
     fn show_overlay_is_registered_for_ipc() {
         let source = include_str!("main.rs");
         assert!(source.contains("windows::show_overlay"));
+    }
+
+    /// The capability file (`capabilities/confirm.json`), the Rust builder and the page all address
+    /// this window by label, so a rename here would break them silently.
+    #[test]
+    fn confirm_labels_are_the_documented_ones() {
+        assert_eq!(CONFIRM_LABEL, "confirm");
+        assert_eq!(CONFIRM_ENTRY, "confirm.html");
+        assert_ne!(CONFIRM_ENTRY, SETTINGS_ENTRY);
+        assert_ne!(CONFIRM_ENTRY, OVERLAY_ENTRY);
+        assert_ne!(CONFIRM_ENTRY, "index.html");
+        assert_eq!(CONFIRM_SIZE, (560.0, 320.0));
+        assert_eq!(CONFIRM_MIN_SIZE, (420.0, 260.0));
+        assert_eq!(CONFIRM_TITLE, "Confirm action");
+    }
+
+    /// Same rule as the settings and overlay windows: a window declared in `tauri.conf.json` is
+    /// created at boot, and this one must exist only while an action is waiting for an answer.
+    #[test]
+    fn confirm_window_is_not_declared_for_startup() {
+        let config = include_str!("../tauri.conf.json");
+        assert!(
+            !config.contains(CONFIRM_LABEL),
+            "declaring the confirm window in tauri.conf.json would create it at startup"
+        );
+    }
+
+    /// The source of `fn name` up to its closing brace, so an assertion cannot match the test
+    /// module's own string literals.
+    fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
+        let begin = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} must exist"));
+        let end = source[begin..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("{signature} must end"));
+        &source[begin..begin + end]
+    }
+
+    /// 2.2(b): the flags are what make this window a decision surface — always on top so it is not
+    /// buried, focused so the keyboard answer works, fixed size so it reads as one question, and
+    /// decorated so it can be moved and closed like any other window. Each one is asserted in the
+    /// builder itself, because a constant alone would not survive the flag being dropped there.
+    #[test]
+    fn confirm_window_flags_are_the_documented_ones() {
+        let source = include_str!("windows.rs");
+        let builder = body_of(source, "fn create_or_focus_confirm");
+        for expected in [
+            ".title(CONFIRM_TITLE)",
+            ".inner_size(width, height)",
+            ".min_inner_size(min_width, min_height)",
+            ".resizable(false)",
+            ".always_on_top(true)",
+            ".center()",
+            ".focused(true)",
+            ".decorations(true)",
+        ] {
+            assert!(
+                builder.contains(expected),
+                "the confirm builder must call {expected}"
+            );
+        }
+        // The size constants are the ones the builder consumed, not two numbers that drifted.
+        assert!(builder.contains("CONFIRM_SIZE"));
+        assert!(builder.contains("CONFIRM_MIN_SIZE"));
+    }
+
+    /// 2.2(b), the one-window half: the pure table says a second request focuses, and the entry
+    /// point consults the existing window *before* taking the in-flight flag — so a request that
+    /// arrives after the first window was built never queues a second creation.
+    #[test]
+    fn a_second_confirm_request_focuses_the_existing_window() {
+        assert_eq!(confirm_action(true), ConfirmAction::Focus);
+        assert_eq!(confirm_action(false), ConfirmAction::Create);
+
+        let source = include_str!("windows.rs");
+        let entry = body_of(source, "pub fn open_confirm_window");
+        let focus = entry.find("if focus_existing_confirm(app)?").expect(
+            "open_confirm_window must ask for the existing window before it creates anything",
+        );
+        let create = entry
+            .find("CONFIRM_PENDING.swap(true")
+            .expect("open_confirm_window must take the single-flight flag");
+        assert!(
+            focus < create,
+            "the existing window has to win over the in-flight flag, as in open_settings_window"
+        );
+        // The worker re-checks too: a creation that finished while this request was queued must
+        // focus the window that exists instead of failing on the label.
+        let worker = body_of(source, "fn create_or_focus_confirm");
+        assert!(worker.starts_with("fn create_or_focus_confirm"));
+        assert!(worker.contains("if focus_existing_confirm(app)?"));
+    }
+
+    /// 2.2(a)+(b) failure path: a worker thread that cannot be spawned must clear the flag and
+    /// report the error, and a failed creation must be logged rather than swallowed.
+    #[test]
+    fn confirm_window_failures_are_reported() {
+        let source = include_str!("windows.rs");
+        let entry = body_of(source, "pub fn open_confirm_window");
+        assert!(
+            entry.contains("eprintln!(\"allice: could not open the confirm window: {error}\")"),
+            "a failed creation has to be logged, as open_settings_window does"
+        );
+        assert_eq!(
+            entry
+                .matches("CONFIRM_PENDING.store(false, Ordering::SeqCst)")
+                .count(),
+            2,
+            "both the worker's first line and the spawn-failure arm must clear the flag"
+        );
+    }
+
+    /// 2.2(c): an unregistered command fails only at runtime, so the registration is pinned here.
+    #[test]
+    fn show_confirm_is_registered_for_ipc() {
+        let source = include_str!("main.rs");
+        assert!(source.contains("windows::show_confirm"));
+    }
+
+    /// 2.2(d): the confirm window is the only one named by its capability file, and it needs
+    /// exactly `core:default` plus `core:window:allow-close` (the page closes itself). The baseline
+    /// file must stay untouched: adding `confirm` to `default.json` would hand the page the store
+    /// and HTTP plugins it does not use.
+    #[test]
+    fn confirm_capability_file_scopes_the_window() {
+        let capability = include_str!("../capabilities/confirm.json");
+        assert!(capability.contains("\"windows\": [\"confirm\"]"));
+        assert!(capability.contains("\"core:default\""));
+        assert!(capability.contains("\"core:window:allow-close\""));
+        assert!(!capability.contains("store:"));
+        assert!(!capability.contains("http:"));
+
+        let baseline = include_str!("../capabilities/default.json");
+        assert!(
+            !baseline.contains(CONFIRM_LABEL),
+            "the baseline capability set must not gain the confirm window"
+        );
     }
 }

@@ -22,14 +22,16 @@ export default defineConfig({
     // WebView2 ships a Chromium recent enough for the ES2022 baseline.
     target: "chrome110",
     sourcemap: true,
-    // One document per window: `chat` keeps `index.html`, `settings` loads `settings.html` and
-    // `overlay` loads `overlay.html`. All three must be emitted for the production build, and
-    // each entry file lives at the repo root so `dist/<name>.html` keeps its name.
+    // One document per window: `chat` keeps `index.html`, `settings` loads `settings.html`,
+    // `overlay` loads `overlay.html` and `confirm` loads `confirm.html`. All four must be emitted
+    // for the production build, and each entry file lives at the repo root so `dist/<name>.html`
+    // keeps its name.
     rolldownOptions: {
       input: {
         main: resolve(import.meta.dirname, "index.html"),
         settings: resolve(import.meta.dirname, "settings.html"),
         overlay: resolve(import.meta.dirname, "overlay.html"),
+        confirm: resolve(import.meta.dirname, "confirm.html"),
       },
     },
   },

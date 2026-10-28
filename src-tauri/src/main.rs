@@ -61,6 +61,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             windows::show_settings,
             windows::show_overlay,
+            windows::show_confirm,
             settings::settings_snapshot,
             settings::settings_quarantine,
             settings::avatar_config,

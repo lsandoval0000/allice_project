@@ -11,6 +11,7 @@ import { DEFAULT_CATALOG } from "../../shared/catalog";
 import {
   defaultSettings,
   normaliseSettings,
+  parseSettingsDocument,
   type Settings,
   settingsDocument,
 } from "../../shared/settings";
@@ -435,7 +436,7 @@ describe("settings shell", () => {
     expect(root.querySelector(".footer__path")?.textContent).toBe(SETTINGS_PATH);
   });
 
-  it("keeps the placeholder on the tabs that still have no panel", async () => {
+  it("keeps the placeholder on the tab that still has no panel", async () => {
     const { root } = await mount();
     const skillsTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[4];
     skillsTab?.click();
@@ -444,13 +445,26 @@ describe("settings shell", () => {
       "tab-skills",
     );
     expect(skillsTab?.getAttribute("aria-selected")).toBe("true");
+  });
 
+  it("opens the real Permissions panel instead of the placeholder", async () => {
+    const { root } = await mount();
     const permissionsTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[5];
     permissionsTab?.click();
-    expect(root.querySelector("#settings-panel")?.textContent).toContain(PLACEHOLDER_MESSAGE);
-    expect(root.querySelector("#settings-panel")?.getAttribute("aria-labelledby")).toBe(
-      "tab-permissions",
-    );
+
+    const panel = root.querySelector("#settings-panel");
+    expect(panel?.getAttribute("aria-labelledby")).toBe("tab-permissions");
+    expect(permissionsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(panel?.textContent).not.toContain(PLACEHOLDER_MESSAGE);
+    for (const id of [
+      "permission-computer-control",
+      "permission-screen-capture",
+      "permission-webcam",
+      "permission-grounding",
+      "permission-destructive-always-confirm",
+    ]) {
+      expect(root.querySelector<HTMLInputElement>(`#${id}`)).not.toBeNull();
+    }
   });
 
   it("opens the real Memory panel instead of the placeholder", async () => {
@@ -641,6 +655,164 @@ describe("memory tab", () => {
     await waitFor(() => session.settings.memory.enabled === false, "the persisted switch");
     // The document is what the sidecar reads at boot; the Memory routes are not settings writers.
     expect(settingsDocument(session.settings).memory).toEqual({ enabled: false });
+  });
+});
+
+describe("permissions tab", () => {
+  async function openPermissions(options: StubOptions = { settings: defaultSettings() }): Promise<{
+    root: HTMLElement;
+    session: Awaited<ReturnType<typeof openSettingsSession>>;
+    calls: Invocation[];
+  }> {
+    const { root, session, calls } = await mount(options);
+    root.querySelectorAll<HTMLElement>('[role="tab"]')[5]?.click();
+    return { root, session, calls };
+  }
+
+  function permissionWrites(calls: Invocation[]): Invocation[] {
+    return calls.filter(
+      (call) => call.cmd === "plugin:store|set" && call.args.key === "permissions",
+    );
+  }
+
+  it("draws the five switches with the document's values and honest copy", async () => {
+    const settings = defaultSettings();
+    settings.permissions.computerControl = true;
+    settings.permissions.grounding = true;
+    const { root } = await openPermissions({ settings });
+
+    expect(root.querySelector<HTMLInputElement>("#permission-computer-control")?.checked).toBe(
+      true,
+    );
+    expect(root.querySelector<HTMLInputElement>("#permission-screen-capture")?.checked).toBe(false);
+    expect(root.querySelector<HTMLInputElement>("#permission-webcam")?.checked).toBe(false);
+    expect(root.querySelector<HTMLInputElement>("#permission-grounding")?.checked).toBe(true);
+    expect(
+      root.querySelector<HTMLInputElement>("#permission-destructive-always-confirm")?.checked,
+    ).toBe(true);
+
+    const panel = root.querySelector("#settings-panel")?.textContent ?? "";
+    for (const label of [
+      "Computer control",
+      "Screen capture",
+      "Webcam",
+      "Vision grounding",
+      "Always confirm destructive actions",
+    ]) {
+      expect(panel).toContain(label);
+    }
+    expect(panel).toContain("one vision-model request");
+    expect(panel).toContain("Off by default");
+    expect(panel).toContain("Irreversible actions");
+    // The two honest limits: the webcam switch does nothing yet, and the destructive switch does
+    // not cover irreversible actions.
+    expect(panel).toContain("Nothing in this version opens it");
+    expect(panel).toContain("ignore this switch");
+  });
+
+  it("says the other switches are inert while computer control is off", async () => {
+    const { root } = await openPermissions();
+    const state = root.querySelector("#permissions-state");
+    expect(state?.textContent).toContain("Computer control is off");
+    expect(state?.textContent).toContain("stay inert");
+
+    const master = root.querySelector<HTMLInputElement>("#permission-computer-control");
+    if (master !== null) {
+      master.checked = true;
+      master.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    await waitFor(
+      () =>
+        root
+          .querySelector("#permissions-state")
+          ?.textContent?.startsWith("Computer control is on") === true,
+      "the state line",
+    );
+    expect(root.querySelector("#permissions-state")?.textContent).toContain(
+      "irreversible ones always ask",
+    );
+  });
+
+  it("writes one whole document when a switch is toggled", async () => {
+    const { root, session, calls } = await openPermissions();
+
+    const grounding = root.querySelector<HTMLInputElement>("#permission-grounding");
+    if (grounding !== null) {
+      grounding.checked = true;
+      grounding.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    await waitFor(() => permissionWrites(calls).length === 1, "the permissions write");
+
+    // The whole document, not a patch: every section is written before the single save.
+    expect(permissionWrites(calls)[0]?.args.value).toEqual({
+      computerControl: false,
+      screenCapture: false,
+      webcam: false,
+      destructiveAlwaysConfirm: true,
+      grounding: true,
+    });
+    expect(calls.filter((call) => call.cmd === "plugin:store|save")).toHaveLength(1);
+    expect(session.settings.permissions.grounding).toBe(true);
+    // The other sections are untouched by the switch.
+    expect(settingsDocument(session.settings).models).toEqual(defaultSettings().models);
+  });
+
+  it("rolls the switch back and reports the failure when the write is rejected", async () => {
+    const { root, session } = await openPermissions();
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: unknown } })
+      .__TAURI_INTERNALS__;
+    internals.invoke = async (cmd: string) => {
+      if (cmd === "plugin:store|set") {
+        throw new Error("disk full");
+      }
+      return null;
+    };
+
+    const webcam = root.querySelector<HTMLInputElement>("#permission-webcam");
+    if (webcam !== null) {
+      webcam.checked = true;
+      webcam.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    await waitFor(() => document.querySelector(".toast--error") !== null, "error toast");
+    expect(document.querySelector(".toast--error")?.textContent).toContain("disk full");
+    expect(document.querySelector(".toast--error")?.textContent).toContain("switch is unchanged");
+    // The widget shows what is on disk, not what was clicked.
+    expect(root.querySelector<HTMLInputElement>("#permission-webcam")?.checked).toBe(false);
+    expect(session.settings.permissions.webcam).toBe(false);
+  });
+
+  it("re-reads grounding true when the written document is loaded again", async () => {
+    // The manual check the branch gate asks for (quit, reopen), simulated at the document level:
+    // what the store wrote is fed back through the same parse the next launch performs.
+    const { root, calls } = await openPermissions();
+    const grounding = root.querySelector<HTMLInputElement>("#permission-grounding");
+    if (grounding !== null) {
+      grounding.checked = true;
+      grounding.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await waitFor(() => permissionWrites(calls).length === 1, "the permissions write");
+
+    const written = {
+      ...settingsDocument(defaultSettings()),
+      permissions: permissionWrites(calls)[0]?.args.value as Settings["permissions"],
+    };
+    const reloaded = parseSettingsDocument(JSON.stringify(written));
+    expect(reloaded.kind).toBe("ok");
+    if (reloaded.kind !== "ok") {
+      return;
+    }
+    expect(reloaded.settings.permissions.grounding).toBe(true);
+
+    // A fresh window over the reloaded document shows the switch on, with no extra write.
+    const second = await mount({ settings: reloaded.settings });
+    second.root.querySelectorAll<HTMLElement>('[role="tab"]')[5]?.click();
+    expect(second.root.querySelector<HTMLInputElement>("#permission-grounding")?.checked).toBe(
+      true,
+    );
+    expect(second.calls.some((call) => call.cmd === "plugin:store|save")).toBe(false);
   });
 });
 

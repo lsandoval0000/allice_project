@@ -13,6 +13,7 @@ import {
   BACKOFF_CAP_MS,
   type BackendClient,
   backoffDelay,
+  CHAT_EVENT_NAMES,
   type ChatEventPayloads,
   createBackendClient,
   createSseParser,
@@ -606,5 +607,166 @@ describe("BackendClient", () => {
     // The queued sleep was never released: the supervisor event cut the wait short.
     expect(sleeps.pending).toBe(1);
     client.disconnect();
+  });
+});
+
+/**
+ * The computer-control channel (SP-6 node 2.4(b)).
+ *
+ * One real frame per new name, pushed through the whole transport — allow-list, decoder, handler —
+ * with an injected `fetch`, so all three places in `api.ts` are proven together. Every frame is
+ * shaped the way `ipc/events.py` publishes it and every one is **keyed by `taskId`/`requestId`,
+ * with no `turnId` at all**: a name that is listed in `CHAT_EVENT_NAMES` but not decoded, or
+ * decoded *below* the chat wire's `turnId` guard, cannot reach its handler here and the `until`
+ * below fails with "timed out waiting for all six control frames".
+ */
+describe("control-channel events", () => {
+  const FRAMES = {
+    "task.started": { taskId: "task-1", text: "open notepad and type hola" },
+    "task.step": {
+      taskId: "task-1",
+      index: 1,
+      tool: "uia_set_text",
+      target: "hola.txt",
+      status: "ok",
+    },
+    "task.done": { taskId: "task-1", ok: true, steps: 1 },
+    "task.error": { taskId: "task-2", detail: "no window matched" },
+    "permission.request": {
+      requestId: "req-1",
+      taskId: "task-1",
+      tool: "run_shell",
+      summary: "run_shell cmdlet=Get-Process",
+      capabilities: ["shell"],
+      expiresAt: 1_793_000_000.5,
+    },
+    "permission.resolved": { requestId: "req-1", taskId: "task-1", decision: "approved" },
+  } as const;
+
+  /** The allow-list half of (a): a name missing here is dropped before the decoder runs. */
+  it("lists all six control names in the allow-list", () => {
+    expect(CHAT_EVENT_NAMES).toEqual(
+      expect.arrayContaining([
+        "task.started",
+        "task.step",
+        "task.done",
+        "task.error",
+        "permission.request",
+        "permission.resolved",
+      ]),
+    );
+  });
+
+  it("decodes one real frame per control name, before the turn guard", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    // Typed `Partial<ChatEventPayloads>`, so a payload the interface does not declare would fail
+    // `tsc`: the two compile-time halves of (a) are checked here, not just the runtime ones.
+    const seen: Partial<ChatEventPayloads> = {};
+    test.client.on("task.started", (payload) => {
+      seen["task.started"] = payload;
+    });
+    test.client.on("task.step", (payload) => {
+      seen["task.step"] = payload;
+    });
+    test.client.on("task.done", (payload) => {
+      seen["task.done"] = payload;
+    });
+    test.client.on("task.error", (payload) => {
+      seen["task.error"] = payload;
+    });
+    test.client.on("permission.request", (payload) => {
+      seen["permission.request"] = payload;
+    });
+    test.client.on("permission.resolved", (payload) => {
+      seen["permission.resolved"] = payload;
+    });
+
+    await test.client.connect();
+    for (const [name, payload] of Object.entries(FRAMES)) {
+      stream.push(eventFrame(name, payload));
+    }
+
+    await until(() => Object.keys(seen).length === 6, "all six control frames");
+    expect(seen).toEqual(FRAMES);
+    test.client.disconnect();
+  });
+
+  it("drops a malformed control payload instead of handing it to a handler", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    const seen: string[] = [];
+    test.client.on("task.step", (payload) => {
+      seen.push(`step:${payload.index}`);
+    });
+    test.client.on("task.done", (payload) => {
+      seen.push(`done:${payload.steps}`);
+    });
+    test.client.on("permission.request", (payload) => {
+      seen.push(`request:${payload.requestId}`);
+    });
+    test.client.on("permission.resolved", (payload) => {
+      seen.push(`resolved:${payload.decision}`);
+    });
+
+    await test.client.connect();
+    // One broken field each. Note the `turnId` on the first: the control branches validate their
+    // own fields, so a chat-shaped frame cannot smuggle itself through, and a valid one below
+    // proves the handlers were listening all along.
+    stream.push(
+      eventFrame("task.step", {
+        taskId: "t",
+        index: 1,
+        tool: "x",
+        target: "y",
+        status: "exploded",
+        turnId: "turn-1",
+      }),
+    );
+    // `index` is 1-based: zero is not a step position.
+    stream.push(
+      eventFrame("task.step", { taskId: "t", index: 0, tool: "x", target: "y", status: "ok" }),
+    );
+    stream.push(eventFrame("task.done", { taskId: "t", ok: true, steps: -1 }));
+    stream.push(
+      eventFrame("permission.request", {
+        requestId: "r",
+        taskId: "t",
+        tool: "x",
+        summary: "x",
+        capabilities: ["ok", 3],
+        expiresAt: 1,
+      }),
+    );
+    // No `expiresAt` at all: a request that never expires cannot be waited on.
+    stream.push(
+      eventFrame("permission.request", {
+        requestId: "r",
+        taskId: "t",
+        tool: "x",
+        summary: "x",
+        capabilities: [],
+      }),
+    );
+    stream.push(
+      eventFrame("permission.resolved", { requestId: "r", taskId: "t", decision: "maybe" }),
+    );
+
+    await flush();
+    await flush();
+    expect(seen).toEqual([]);
+
+    stream.push(eventFrame("task.done", { taskId: "t", ok: false, steps: 2 }));
+    await until(() => seen.length === 1, "the valid frame");
+    expect(seen).toEqual(["done:2"]);
+    test.client.disconnect();
   });
 });

@@ -147,11 +147,20 @@ export interface SkillSettings {
 }
 
 export interface PermissionSettings {
+  /** The master switch: while it is off the gate refuses every control action. */
   computerControl: boolean;
   screenCapture: boolean;
   webcam: boolean;
   /** Plan-mandated: destructive actions always ask, regardless of the trust ladder. */
   destructiveAlwaysConfirm: boolean;
+  /**
+   * Whether the vision fallback may be used when a window's accessibility tree is unusable.
+   *
+   * Off by default, and read by the sidecar **per step**, so a change applies to the next task
+   * without a restart. Turning it on costs one vision-model request for each step where the tree
+   * cannot describe the controls; with it off such a step fails with a reason instead of guessing.
+   */
+  grounding: boolean;
 }
 
 /**
@@ -223,6 +232,7 @@ export function defaultSettings(): Settings {
       screenCapture: false,
       webcam: false,
       destructiveAlwaysConfirm: true,
+      grounding: false,
     },
     opencode: {
       catalog: { models: [], syncedAt: null, autoSync: false, autoSyncIntervalHours: 24 },
@@ -390,6 +400,7 @@ export function normaliseSettings(value: unknown): Settings {
       screenCapture: booleanOr(permissions.screenCapture, false),
       webcam: booleanOr(permissions.webcam, false),
       destructiveAlwaysConfirm: booleanOr(permissions.destructiveAlwaysConfirm, true),
+      grounding: booleanOr(permissions.grounding, false),
     },
     opencode: {
       ...(baseUrl.length > 0 ? { baseUrl } : {}),

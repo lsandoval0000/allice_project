@@ -25,6 +25,24 @@ nodes that produce them):
 ``backend.latency``  ``{turnId, status, eou_ms, stt_ms, llm_first_ms, tts_first_ms, total_ms, …}`` —
                      the measured cost of one spoken turn: published exactly once per turn, with
                      the same payload ``GET /voice/latency`` keeps in its rolling window
+``permission.request``  ``{requestId, taskId, tool, summary, capabilities, expiresAt}`` — a control
+                     action needs the user's answer before it may run
+``permission.resolved`` ``{requestId, taskId, decision}`` — that request is over:
+                     ``approved``, ``denied``, ``timeout`` or ``cancelled``
+``task.started``     ``{taskId, text}`` — a control task began (the panel's first row)
+``task.step``        ``{taskId, index, tool, target, status, detail?}`` — one step of that task
+``task.done``        ``{taskId, ok, steps}`` — the task ended; ``ok`` is false if it fell short
+``task.error``       ``{taskId, detail}`` — the task ended without a result, and why
+
+The two ``permission.*`` names exist for the *announcement* only. The answer travels over HTTP
+(``POST /control/requests/{request_id}``), because the bus is fan-out with no reply channel: a
+consumer that tried to answer here would be talking into a room with no ears.
+
+The four ``task.*`` names are the panel's stream, and they carry ``taskId`` rather than the chat
+wire's ``turnId``: a control task is not a chat turn, and the two must not be decodable as one
+another. They are declared here with the permission pair (node 2.1) and published by the planner
+(node 3.6), so the frontend's allow-list and the decoder can be written once against a contract
+that already exists.
 """
 
 from __future__ import annotations
@@ -38,11 +56,17 @@ __all__ = [
     "BACKEND_LATENCY",
     "BACKEND_STATUS",
     "EVENT_NAMES",
+    "PERMISSION_REQUEST",
+    "PERMISSION_RESOLVED",
     "REPLY_DELTA",
     "REPLY_DONE",
     "REPLY_ERROR",
     "REPLY_MOOD",
     "REPLY_START",
+    "TASK_DONE",
+    "TASK_ERROR",
+    "TASK_STARTED",
+    "TASK_STEP",
     "TRANSCRIPT_FINAL",
     "TRANSCRIPT_PARTIAL",
     "TTS_CHUNK",
@@ -56,11 +80,19 @@ __all__ = [
     "Event",
     "LatencyMetricName",
     "LatencyStatus",
+    "PermissionDecision",
+    "PermissionRequest",
+    "PermissionResolved",
     "ReplyDelta",
     "ReplyDone",
     "ReplyError",
     "ReplyMood",
     "ReplyStart",
+    "TaskDone",
+    "TaskError",
+    "TaskStarted",
+    "TaskStep",
+    "TaskStepStatus",
     "TranscriptFinal",
     "TranscriptPartial",
     "TtsChunk",
@@ -91,6 +123,21 @@ TTS_END: Final = "tts.end"
 TTS_RMS: Final = "tts.rms"
 VOICE_STATE: Final = "voice.state"
 
+#: Computer-control confirmations (SP-6 node 1.5). Announced here so the string lives in one place;
+#: the decision itself is an HTTP POST (see the module docstring), and node 2.1 adds the four
+#: ``task.*`` names that report the task's progress.
+PERMISSION_REQUEST: Final = "permission.request"
+PERMISSION_RESOLVED: Final = "permission.resolved"
+
+#: Control-task progress (SP-6 node 2.1). Declared beside the permission pair because the panel
+#: renders both as one task: a step row appears between the start and the done/error closing it.
+#: Emitted by the planner in node 3.6 — until then nothing publishes them, which is exactly why
+#: the contract is settled now, before a consumer depends on it.
+TASK_STARTED: Final = "task.started"
+TASK_STEP: Final = "task.step"
+TASK_DONE: Final = "task.done"
+TASK_ERROR: Final = "task.error"
+
 EVENT_NAMES: Final[tuple[str, ...]] = (
     REPLY_START,
     REPLY_DELTA,
@@ -106,6 +153,12 @@ EVENT_NAMES: Final[tuple[str, ...]] = (
     TTS_RMS,
     VOICE_STATE,
     BACKEND_LATENCY,
+    PERMISSION_REQUEST,
+    PERMISSION_RESOLVED,
+    TASK_STARTED,
+    TASK_STEP,
+    TASK_DONE,
+    TASK_ERROR,
 )
 
 #: ``loading`` is used while a model warms up in the background (voice models at boot).
@@ -267,6 +320,82 @@ class TtsEnd(TypedDict):
 
     turnId: str
     detail: NotRequired[str]
+
+
+#: How a permission request ended. ``timeout`` is a deny (the person never answered) and
+#: ``cancelled`` is the shutdown or task-cancel path — both are recorded so a UI can say which.
+PermissionDecision: TypeAlias = Literal["approved", "denied", "timeout", "cancelled"]
+
+
+class PermissionRequest(TypedDict):
+    """A control action is waiting for the user's answer.
+
+    Published *after* the gate has put the request in its pending map, so a consumer that fetches
+    ``GET /control/pending`` the moment it receives this cannot miss it. ``summary`` is the
+    panel-safe line produced by :func:`~allice_core.control.redact.task_summary`; the raw arguments
+    are deliberately not on the wire.
+    """
+
+    requestId: str
+    taskId: str
+    tool: str
+    summary: str
+    capabilities: list[str]
+    expiresAt: float
+
+
+class PermissionResolved(TypedDict):
+    """The request is over: answered, timed out, or cancelled at shutdown."""
+
+    requestId: str
+    taskId: str
+    decision: PermissionDecision
+
+
+#: How one step of a control task ended. Mirrors ``ObservationStatus`` in
+#: :mod:`allice_core.control.registry`; spelled out here because the event contract is the lower
+#: layer and ``ipc`` must not import ``control`` (the control package sets DPI awareness at import).
+TaskStepStatus: TypeAlias = Literal["ok", "denied", "timeout", "aborted", "error", "unavailable"]
+
+
+class TaskStarted(TypedDict):
+    """A control task began; ``text`` is the request in the user's own words."""
+
+    taskId: str
+    text: str
+
+
+class TaskStep(TypedDict):
+    """One step of a task — the row the panel appends.
+
+    ``index`` counts steps within the task (1-based), ``target`` is the human-readable thing the
+    step acted on (a window/control pair, a file name) and ``detail`` explains a step whose
+    ``status`` is not ``ok``. The raw tool arguments are deliberately absent: the audit trail keeps
+    them redacted, and the panel gets the same path-free line the confirmation window shows.
+    """
+
+    taskId: str
+    index: int
+    tool: str
+    target: str
+    status: TaskStepStatus
+    detail: NotRequired[str]
+
+
+class TaskDone(TypedDict):
+    """The task finished. ``ok`` is false when it stopped short of the goal; ``steps`` counts the
+    steps it actually ran."""
+
+    taskId: str
+    ok: bool
+    steps: int
+
+
+class TaskError(TypedDict):
+    """The task ended without a result; ``detail`` is safe to show in the panel."""
+
+    taskId: str
+    detail: str
 
 
 @dataclass(frozen=True, slots=True)

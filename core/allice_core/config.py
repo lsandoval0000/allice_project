@@ -37,6 +37,7 @@ __all__ = [
     "Modality",
     "ModelSelection",
     "OpenCodeSettings",
+    "PermissionSettings",
     "Settings",
     "SettingsProvider",
     "VoiceSettings",
@@ -217,6 +218,32 @@ class MemorySettings(BaseModel):
     enabled: bool = True
 
 
+class PermissionSettings(BaseModel):
+    """``permissions`` — the Permissions tab's section, matching ``PermissionSettings`` in
+    ``settings.ts``.
+
+    Five switches, each one read **per request or per decision**, never at boot: a change applies
+    to the next control action instead of the next launch, which is why this section is read from
+    the provider rather than captured when the sidecar starts.
+
+    ``computer_control`` is the master switch — with it off the gate denies every capability,
+    including a tool that would otherwise be allowed. ``screen_capture`` gates the screenshot
+    capability on its own, because a screenshot is the one capability that can leave the machine.
+    ``grounding`` turns the vision fallback on; it is off by default and costs one vision-model
+    request per step where the accessibility tree is unusable. ``destructive_always_confirm``
+    covers destructive-but-reversible actions only: ``irreversible`` ones (delete, process kill,
+    registry write) always confirm and cannot be switched off.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+    computer_control: bool = Field(default=False, alias="computerControl")
+    screen_capture: bool = Field(default=False, alias="screenCapture")
+    webcam: bool = False
+    destructive_always_confirm: bool = Field(default=True, alias="destructiveAlwaysConfirm")
+    grounding: bool = False
+
+
 class Settings(BaseModel):
     """The parts of the settings document this sidecar consumes.
 
@@ -229,6 +256,7 @@ class Settings(BaseModel):
     models: ModelSelection = ModelSelection()
     voice: VoiceSettings = VoiceSettings()
     memory: MemorySettings = MemorySettings()
+    permissions: PermissionSettings = PermissionSettings()
     opencode: OpenCodeSettings = OpenCodeSettings()
 
 

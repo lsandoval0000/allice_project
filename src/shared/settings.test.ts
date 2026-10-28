@@ -42,6 +42,8 @@ describe("settings defaults", () => {
     expect(settings.permissions.screenCapture).toBe(false);
     expect(settings.permissions.webcam).toBe(false);
     expect(settings.permissions.destructiveAlwaysConfirm).toBe(true);
+    // Vision grounding costs a vision-model request per step, so it ships off (node 1.1).
+    expect(settings.permissions.grounding).toBe(false);
     expect(settings.skills.allowTrustedSilent).toBe(false);
   });
 
@@ -181,6 +183,42 @@ describe("defensive loading", () => {
     expect(normaliseSettings({ permissions: { destructiveAlwaysConfirm: "nope" } })).toMatchObject({
       permissions: { destructiveAlwaysConfirm: true },
     });
+  });
+
+  it("normalises permissions.grounding and keeps it in the written document", () => {
+    // Absent, blank-document and mistyped all land on the shipped default: off.
+    expect(normaliseSettings(undefined).permissions.grounding).toBe(false);
+    expect(normaliseSettings({ permissions: {} }).permissions.grounding).toBe(false);
+    expect(normaliseSettings({ permissions: { grounding: "on" } }).permissions.grounding).toBe(
+      false,
+    );
+    // An explicit boolean is honoured — including the `true` the Permissions tab writes.
+    expect(normaliseSettings({ permissions: { grounding: true } }).permissions.grounding).toBe(
+      true,
+    );
+    expect(normaliseSettings({ permissions: { grounding: false } }).permissions.grounding).toBe(
+      false,
+    );
+
+    // `settingsDocument` spreads the section, so the key reaches the file only if it is declared.
+    const written = settingsDocument(normaliseSettings({ permissions: { grounding: true } }));
+    expect(written.permissions).toMatchObject({ grounding: true });
+
+    // The default document carries every switch, the new one included — asserted on the document
+    // that is actually written, not on the type.
+    expect(settingsDocument(defaultSettings()).permissions).toEqual({
+      computerControl: false,
+      screenCapture: false,
+      webcam: false,
+      destructiveAlwaysConfirm: true,
+      grounding: false,
+    });
+
+    const reloaded = parseSettingsDocument(JSON.stringify(written));
+    expect(reloaded.kind).toBe("ok");
+    if (reloaded.kind === "ok") {
+      expect(reloaded.settings.permissions.grounding).toBe(true);
+    }
   });
 
   it("normalises the push-to-talk binding like the backend does", () => {
