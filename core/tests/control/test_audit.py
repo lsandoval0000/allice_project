@@ -113,7 +113,11 @@ def test_one_record_carries_every_documented_field(tmp_path: Path) -> None:
     assert row["capabilities"] == ["input.send", "uia.act"]  # sorted
     assert row["decision"] == "approved"
     assert row["outcome"] == "ok"
-    assert row["args"] == {"text": "hola", "password": MASKED}
+    # `text` is user content that may be a password, so it is masked even though its name says
+    # nothing about credentials (see `PRIVATE_ARG_KEYS`); `password` is masked by its name. The
+    # masked `text` keeps its length (GR-020 rider 3) so a write step is still attributable, while a
+    # credential-shaped key gets no length of its own.
+    assert row["args"] == {"text": MASKED, "textLength": 4, "password": MASKED}
     assert row["durationMs"] == 12.5
 
     stamp = datetime.fromisoformat(str(row["ts"]))
@@ -188,7 +192,7 @@ def test_redaction_clips_strings_and_walks_containers() -> None:
 
     redacted = redact_args(
         {
-            "text": long_text,
+            "stdout": long_text,
             "options": {"password": "hunter2", "path": long_text},
             "items": [long_text, 7, None, True],
             "blob": b"\x00" * 8,
@@ -196,11 +200,71 @@ def test_redaction_clips_strings_and_walks_containers() -> None:
         }
     )
 
-    assert redacted["text"] == long_text[:MAX_ARG_CHARS]
+    assert redacted["stdout"] == long_text[:MAX_ARG_CHARS]
     assert redacted["options"] == {"password": MASKED, "path": long_text[:MAX_ARG_CHARS]}
     assert redacted["items"] == [long_text[:MAX_ARG_CHARS], 7, None, True]
     assert redacted["blob"] == "<8 bytes>"
     assert redacted["number"] == 3.5
+
+
+def test_hotkey_keys_are_auditable_while_typed_text_stays_masked() -> None:
+    """Node 5.1 defect 5, both halves in one test.
+
+    Before: `redact_args` masked any key matching ``key``, so every hotkey row read
+    ``{"keys": "[redacted]"}`` and the trail could not say ``ctrl+s`` from ``ctrl+shift+n``. After:
+    a key *name* list is kept verbatim, and the ``text`` a task types is masked, because that is the
+    value that may be a password.
+    """
+    assert redact_args({"keys": ["ctrl", "s"]}) == {"keys": ["ctrl", "s"]}
+    assert redact_args({"text": "hunter2", "keys": ["enter"]}) == {
+        "text": MASKED,
+        "textLength": 7,
+        "keys": ["enter"],
+    }
+    # The exemption is an exact name, not a pattern: a credential-shaped key is still masked.
+    assert redact_args({"apiKey": "sk-live-123", "keys": ["ctrl", "s"]}) == {
+        "apiKey": MASKED,
+        "keys": ["ctrl", "s"],
+    }
+    # And it survives into the record, which is what actually reaches `audit.jsonl`.
+    chord_row = AuditRecord(
+        task_id="t",
+        tool="input.hotkey",
+        decision="allow",
+        args={"keys": ["ctrl", "s"]},
+    ).to_wire()
+    assert chord_row["args"] == {"keys": ["ctrl", "s"]}
+    text_row = AuditRecord(
+        task_id="t",
+        tool="input.type_text",
+        decision="allow",
+        args={"text": "hunter2"},
+    ).to_wire()
+    assert text_row["args"] == {"text": MASKED, "textLength": 7}
+    assert "hunter2" not in json.dumps(text_row)
+
+
+def test_a_masked_write_records_its_length_but_never_its_value() -> None:
+    """GR-020 rider 3: ``uia.set_text``'s row keeps the mask *and* says how much was written.
+
+    Before: ``{"window": …, "control": …, "text": "[redacted]"}`` — indistinguishable from a write
+    of nothing, which is why the measured Save As step that typed 30 characters into a *label*
+    looked exactly like the step that wrote the editor. After: ``textLength`` says 30 and the text
+    itself is still gone.
+    """
+    path = r"C:\Users\Luis\Desktop\hola.txt"
+    args = {"window": "Save As", "control": "File name:", "text": path}
+
+    redacted = redact_args(args)
+
+    assert redacted == {
+        "window": "Save As",
+        "control": "File name:",
+        "text": MASKED,
+        "textLength": len(path),
+    }
+    assert "hola.txt" not in json.dumps(redacted)
+    assert "Luis" not in json.dumps(redacted)
 
 
 @pytest.mark.parametrize(
@@ -210,7 +274,8 @@ def test_redaction_clips_strings_and_walks_containers() -> None:
         {"path": "\\\\server\\share\\secrets\\notes.txt"},
         {"path": "/home/luis/private/notes.md"},
         {"path": "C:\\a.txt", "password": "hunter2"},
-        {"text": "a" * 5000},
+        {"stdout": "a" * 5000},
+        {"text": "hunter2"},
         {"nested": {"path": r"D:\work\report.docx"}},
         {"nested": [r"E:\one\a.txt", r"E:\two\b.txt"]},
     ],

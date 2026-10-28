@@ -12,7 +12,8 @@
  * injectable.
  *
  * Everything the backend produces is an event on that stream; commands are plain REST
- * (`POST /chat`). The event shapes mirror `core/allice_core/ipc/events.py`.
+ * (`POST /chat`, and the computer-control channel's `GET /control/status` / `POST /control/tasks`,
+ * which the chat composer uses). The event shapes mirror `core/allice_core/ipc/events.py`.
  */
 
 /** Connection state shown by the chat window's status chip. */
@@ -651,6 +652,170 @@ export function postChat(
 ): Promise<ChatTurnAccepted> {
   return backendClient.postChat(message, history);
 }
+
+// --- computer control (SP-6) -------------------------------------------------
+//
+// Starting a control task is a REST call, not a chat turn: `POST /control/tasks` returns a task
+// id and the progress arrives on the same event stream under `task.*`. It is deliberately a
+// separate client instead of two more {@link BackendClient} members — the chat wire's contract
+// stays untouched, and a fake chat transport does not grow methods it never calls.
+
+/** `GET /control/status`, reduced to what the composer draws. */
+export interface ControlStatusSnapshot {
+  readonly available: boolean;
+  /** The raw master switch, so a surface can tell "switched off" from "shutting down". */
+  readonly enabled: boolean;
+  /** Why `available` is false, in the sidecar's own words; `null` while it is true. */
+  readonly detail: string | null;
+}
+
+/** `POST /control/tasks`: the started task's id, or the reason it did not start. */
+export interface ControlTaskStart {
+  /** The sidecar answered. `false` means it was unreachable or refused the request itself. */
+  readonly ok: boolean;
+  /** `true` only when a task id came back: the task runs and reports on `task.*`. */
+  readonly available: boolean;
+  readonly taskId: string | null;
+  /** Why nothing started — the sidecar's own wording, to be shown as-is. */
+  readonly detail: string | null;
+}
+
+/** The control channel's two commands, as the chat composer uses them. */
+export interface ControlClient {
+  /** Reads `/control/status`; never rejects. An unreachable sidecar is `available: false`. */
+  status(): Promise<ControlStatusSnapshot>;
+  /** Starts a task; never rejects. A refusal is `ok: true, available: false` plus `detail`. */
+  startTask(text: string): Promise<ControlTaskStart>;
+}
+
+export interface ControlClientOptions {
+  /** Rust command that reports the sidecar port (`null` while it is starting). */
+  readonly discoverPort?: () => Promise<number | null>;
+  readonly fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+/** Said when there is no sidecar port to talk to at all. */
+export const CONTROL_OFFLINE_DETAIL = "the Allice sidecar is not answering yet";
+
+type ControlReply =
+  | { readonly ok: true; readonly value: unknown }
+  | { readonly ok: false; readonly detail: string };
+
+/**
+ * Reads FastAPI's `{detail: …}`, so a refusal can be shown in the sidecar's own words.
+ *
+ * A 422 from a body model puts an array there (`[{loc, msg, type}]`); those messages are joined
+ * rather than replaced with a status line, because "string too long" is the actionable half of
+ * the answer. Only reached when the response is not ok.
+ */
+async function sidecarDetail(response: Response, path: string): Promise<string> {
+  try {
+    const payload: unknown = await response.json();
+    if (isRecord(payload)) {
+      if (typeof payload.detail === "string" && payload.detail.length > 0) {
+        return payload.detail;
+      }
+      if (Array.isArray(payload.detail)) {
+        const messages = payload.detail
+          .map((entry) => (isRecord(entry) && typeof entry.msg === "string" ? entry.msg : ""))
+          .filter((message) => message.length > 0);
+        if (messages.length > 0) {
+          return messages.join("; ");
+        }
+      }
+    }
+  } catch {
+    // A body that is not JSON says nothing; the status line below is still true.
+  }
+  return `${path} answered HTTP ${response.status}`;
+}
+
+/**
+ * Creates an isolated control client. The app uses {@link controlClient}; tests inject both the
+ * port and `fetch`, so no socket is ever opened.
+ */
+export function createControlClient(options: ControlClientOptions = {}): ControlClient {
+  const discoverPort = options.discoverPort ?? defaultDiscoverPort;
+  const fetchImpl = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+
+  /** `body === undefined` is the read; anything else is a JSON POST. */
+  async function call(path: string, body?: unknown): Promise<ControlReply> {
+    let port: number | null;
+    try {
+      port = await discoverPort();
+    } catch {
+      // No IPC bridge (a browser dev build) is the same state as "the port is not up yet".
+      return { ok: false, detail: CONTROL_OFFLINE_DETAIL };
+    }
+    if (port === null) {
+      return { ok: false, detail: CONTROL_OFFLINE_DETAIL };
+    }
+    try {
+      const response = await fetchImpl(`${baseUrl(port)}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        cache: "no-store",
+        headers:
+          body === undefined
+            ? { Accept: "application/json" }
+            : { Accept: "application/json", "Content-Type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      if (!response.ok) {
+        return { ok: false, detail: await sidecarDetail(response, path) };
+      }
+      return { ok: true, value: (await response.json()) as unknown };
+    } catch (error) {
+      return { ok: false, detail: `the Allice sidecar did not answer (${messageOf(error)})` };
+    }
+  }
+
+  return {
+    async status() {
+      const reply = await call("/control/status");
+      if (!reply.ok) {
+        return { available: false, enabled: false, detail: reply.detail };
+      }
+      if (!isRecord(reply.value)) {
+        return {
+          available: false,
+          enabled: false,
+          detail: "/control/status did not answer an object",
+        };
+      }
+      return {
+        available: reply.value.available === true,
+        enabled: reply.value.enabled === true,
+        detail: typeof reply.value.detail === "string" ? reply.value.detail : null,
+      };
+    },
+
+    async startTask(text) {
+      const reply = await call("/control/tasks", { text });
+      if (!reply.ok) {
+        return { ok: false, available: false, taskId: null, detail: reply.detail };
+      }
+      if (!isRecord(reply.value)) {
+        return {
+          ok: false,
+          available: false,
+          taskId: null,
+          detail: "/control/tasks did not answer an object",
+        };
+      }
+      const taskId = isId(reply.value.taskId) ? reply.value.taskId : null;
+      return {
+        ok: true,
+        // An id is the whole promise: `available: true` without one cannot be monitored.
+        available: reply.value.available === true && taskId !== null,
+        taskId,
+        detail: typeof reply.value.detail === "string" ? reply.value.detail : null,
+      };
+    },
+  };
+}
+
+/** The client behind the composer's "Run as task" action. Creating it has no side effects. */
+export const controlClient: ControlClient = createControlClient();
 
 async function defaultDiscoverPort(): Promise<number | null> {
   const { invoke } = await import("@tauri-apps/api/core");

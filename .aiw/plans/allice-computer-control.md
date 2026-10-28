@@ -552,7 +552,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) mypy overrides (`:77-98`) gain exactly the packages that were installed — `pywinauto`, `pywinauto.*`, `pyautogui`, `pyautogui.*`, `pyperclip`, `mss`, `mss.*`, plus `uiautomation`, `uiautomation.*` only if (c) ran; `uv run mypy .` clean; `uv run pytest -q` still 0 failed with the same deselected count.
 - how: MODIFY `core/pyproject.toml` at `:7-30` (deps), `:77-98` (overrides), `:108-112` (addopts + markers). Run `uv add pywinauto pyautogui pyperclip mss` and, only on failure of (b), `uv add uiautomation` — both write `uv.lock` and both are a capability change, explicitly not the deferred hygiene pass. Run each probe as its own command so a failure is attributable; capture stdout+stderr. Record every spike output verbatim in the node report, and state the `UIA_BACKEND=` decision explicitly before node 3.2 starts — the branch never proceeds on an assumed backend.
 
-### 3.2. UIA layer (serialized, timed out, compact tree)  [x]  owner: builder
+### 3.2. UIA layer (serialized, timed out, compact tree)  [~]  owner: builder
 - accept:
   - a) `uia_windows()` returns `[{title, pid, class_name, rect}]` for every top-level window; a test asserts Notepad appears after launching it under `-m notepad`, and a non-GPU test asserts the function exists and is lazy (importing `control.uia` must not import pywinauto — proved with `sys.modules`).
   - b) `uia_tree(window, max_lines=200, max_depth=6)` renders ≤200 lines of `ControlType "name" [auto_id] (x,y,w,h)`, truncating values to 80 chars and collapsing anonymous containers; the Notepad tree contains the editor control.
@@ -562,7 +562,7 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - f) A UIA failure produces `Observation(status="error", detail=<redacted>)` and never raises into the planner.
 - how: CREATE `core/allice_core/control/uia.py` — lazy `from pywinauto import Desktop` inside `_desktop()`; `_WORKER: ThreadPoolExecutor`; `async def _call(fn, *args, timeout=...)` using `loop.run_in_executor` + `asyncio.wait_for`; tree walking over `element.descendants()` reading `element_info.control_type`, `.name`, `.automation_id`, `.rectangle`. MIRROR `memory/db.py`'s single-connection + lock discipline (one worker, one lock). CREATE `core/tests/control/test_uia_notepad.py` with `pytestmark = pytest.mark.notepad` and a `subprocess.Popen("notepad.exe")` + teardown `terminate()`.
 
-### 3.3. Input layer (SendInput via pyautogui, unicode via clipboard)  [x]  owner: builder
+### 3.3. Input layer (SendInput via pyautogui, unicode via clipboard)  [~]  owner: builder
 - accept:
   - a) `click_at(x, y, button="left", clicks=1)`, `move_to`, `scroll(amount)`, `hotkey("ctrl","s")`, `type_text(text)` exist and validate arguments (negative coords allowed — multi-monitor, non-int rejected) in a table test with pyautogui monkeypatched.
   - b) `type_text("hola")` on ASCII goes through `pyautogui.write`; `type_text("ñandú")` goes through `pyperclip.copy` + `hotkey("ctrl","v")` — asserted by spies, not by looking at a screen.
@@ -637,8 +637,8 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - d) Branch-4 report states explicitly whether a truly custom-drawn window was available on this machine; if not, criterion 3's "degrades gracefully" half is recorded as `driven programmatically` from the FunctionModel test, not as witnessed.
 - how: run the gates and the manual script; paste `/control/status` and the audit rows (`grounding` decision rows) into the worklog.
 
-## 5. Live Phase-4 verification  [ ]  owner: tester
-### 5.1. Scripted live scenarios (human at the keyboard)  [ ]  owner: tester
+## 5. Live Phase-4 verification  [!]  owner: tester
+### 5.1. Scripted live scenarios (human at the keyboard)  [!]  owner: tester
 - accept:
   - a) Scenario 1 — Notepad: "abre el Bloc de notas, escribe 'hola' y guárdalo como hola.txt en el escritorio" completes; the panel shows ≥3 steps; `audit.jsonl` has one row per step; the file exists with the right content (read it back with `Get-Content`).
   - b) Scenario 2 — Explorer: create a folder and rename it through UIA (`uia.act`), with at least one SendInput fallback step visible in the panel (if UIA handles both, record that the fallback was NOT needed rather than inventing a step).
@@ -646,9 +646,10 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - d) Scenario 4 — approve: the same task, Approve; the file is gone and the audit says `approved`.
   - e) Scenario 5 — timeout: a request left unanswered for 90 s resolves as deny (`decision=timeout`) with no action taken.
   - f) The confirm window is created once and reused: a second request focuses the existing window (the taskbar shows one "Confirm action" window, not two), and `Get-Process Allice | Select-Object -ExpandProperty MainWindowTitle` still reports a single main window.
+  - g) Scenario 7 - multi-app (added 2026-10-28 under GR-021): ONE natural-language task that touches at least 3 applications before it finishes (e.g. Notepad + Explorer + Calculator), UIA-first, every step visible in the panel and in `audit.jsonl`. This is the clause criterion 1 has never exercised: every prior live pass stayed inside one or two apps. PASS requires the task to reach `task.done {ok:true}` with at least 3 distinct application processes or windows touched; if it stops early, record which app it reached and quote the stopping tool call.
 - how: script the scenarios in the worklog before running (the exact prompt text, the prepared file path, the expected audit rows). Read `%APPDATA%\Allice\audit.jsonl` with `Get-Content -Tail 40`. Label each result `witnessed` / `driven programmatically` / `not run`, as SP-3's node 6.2 does.
 
-### 5.2. Criteria roll-up, honest gaps, and the CORS/paths invariants  [ ]  owner: tester
+### 5.2. Criteria roll-up, honest gaps, and the CORS/paths invariants  [x]  owner: tester
 - accept:
   - a) All six success criteria are ticked or explicitly left open with the reason; the mapping table (criterion → proof) is in the worklog.
   - b) The mixed-DPI clause is reported as **not verifiable on this machine** (no display with a non-100% scale factor — SP-4 R-008), with the coordinate mapping proven by unit tests instead; the plan's older "test on this machine's mixed-DPI setup" claim is recorded as withdrawn.
@@ -657,6 +658,23 @@ vite.config.ts                     # MOD  confirm entry in rolldownOptions.input
   - e) The audit file is reviewed for leaks: no subscription key value, no environment dump, no file contents — the cmdlet command text stays (accountability) but everything `redact_args` masks is masked. One grep for the key's first 8 characters in `audit.jsonl` returns nothing.
 - how: assemble the report from the five scenarios; grep the audit file (`Select-String -Path "$env:APPDATA\Allice\audit.jsonl" -Pattern "<key prefix>"`) and paste the empty result.
 
+### 5.3. Application launcher (allowlisted, no arbitrary command line)  [x]  owner: builder
+- accept:
+  - a) `launch(name)` resolves `name` only against a closed alias table `LAUNCHABLE: Final[Mapping[str, str]]` (executable basenames, not paths): `notepad`/`bloc de notas` -> `notepad.exe`, `explorer`/`explorador` -> `explorer.exe`, `calculator`/`calculadora` -> `calc.exe`, `paint`/`paint` -> `mspaint.exe`. Lookup is case- and whitespace-insensitive; anything else is refused.
+  - b) No model-supplied string can reach process creation except as an alias key: a table test proves `"cmd /c calc"`, `"powershell -enc ..."`, `"C:\\Windows\\System32\\cmd.exe"`, `"..\\evil.exe"`, `"notepad.exe /x"` and an empty string are all `Observation(status="error")` with zero spawns (spy on the spawn seam), and the detail lists the allowed aliases.
+  - c) `ToolSpec(name="app.launch", capabilities={"proc.run"}, destructive=False, irreversible=False)`; the gate refuses it when `permissions.computerControl` is off (existing policy, `proc.run` has no separate switch) and both a decision row and an outcome row are audited.
+  - d) Launching an application whose process is already running does not start a second copy: the Observation reports `status="ok"`, the existing window title and `pid`, with detail naming that it was already running (proven with a fake session listing, so no real second Notepad is needed in the unit test).
+  - e) `cd core && uv run ruff check . && uv run mypy . && uv run pytest -q` green; no new dependency (`os.startfile`/`subprocess.Popen` only), and the module imports nothing heavy at `control/__init__` time.
+- how: CREATE `core/allice_core/control/apps.py` — `LAUNCHABLE: Final[Mapping[str, str]]`, `async def launch(name) -> Observation`, `_spawn()` seam (the single place `Popen`/`startfile` is called, so tests can spy and no other code path can spawn). Register it in the same place `input`/`shell` tools are registered for the planner (node 3.6's declaration list) with `functools.wraps` as the others. Spanish aliases exist because the user's prompts are Spanish and the model must not have to translate an application name to an executable.
+
+### 5.4. Chat task affordance: type a task, run it as a control task  [x]  owner: builder
+- accept:
+  - a) The chat composer gains a task affordance (an explicit secondary send action, not an invisible mode) that POSTs the typed text to `/control/tasks` and, when the answer is `available:false`, shows the returned `detail` verbatim in the panel instead of a generic error.
+  - b) The affordance adds **no new SSE event name**: `task.started`/`task.step`/`task.done`/`task.error` still render through the existing panel from node 2.4, and a test proves a task started this way shows its steps.
+  - c) It is disabled with a visible reason when `/control/status.available` is false, and the state is re-read per composer open (a permissions switch change applies without a reload).
+  - d) A chat message and a task are distinguishable before and after sending: `Enter` still sends chat, `Ctrl+Enter` sends as a task, and the panel labels which one a row belongs to.
+  - e) `pnpm biome check . && pnpm exec tsc --noEmit && pnpm test` green (+N tests); no Rust change.
+- how: MODIFY the chat composer component and its tests only (plus the existing `control` API client helper if a typed wrapper is missing). Reuse the panel from 2.4; do not add a second panel and do not touch `agent.py`'s streaming contract.
 ## Implementation Blueprint
 
 ### Data Models

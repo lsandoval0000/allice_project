@@ -10,6 +10,11 @@
  * the two status sources (sidecar transport + `backend.status`) and the control channel's six
  * events (`task.*`, `permission.*`), which go to the read-only task panel — never to a decision
  * handler, because the confirm window is the only place an action is approved.
+ *
+ * The composer has two explicit actions (SP-6 5.4): Enter or Send sends a chat message, while
+ * Ctrl+Enter or "Run as task" posts the same text to `/control/tasks` and lets the panel report
+ * it. There is no intent routing — the person chooses, and the sent row says which was chosen.
+ *
  * The shell itself is mounted without a backend by the DOM tests, which keeps them network-free.
  *
  * Text is only ever inserted through `textContent` / text nodes: user input and model output
@@ -22,9 +27,11 @@ import type {
   BackendStatus,
   BackendStatusEvent,
   ChatHistoryEntry,
+  ControlClient,
+  ControlStatusSnapshot,
 } from "../../shared/api";
-import { backendClient } from "../../shared/api";
-import { attachTaskPanel, TASK_PANEL_ID } from "./taskPanel";
+import { backendClient, controlClient } from "../../shared/api";
+import { attachTaskPanel, showTaskRefusal, TASK_PANEL_ID } from "./taskPanel";
 
 export const APP_NAME = "Allice";
 
@@ -46,6 +53,28 @@ export const STATUS_ID = "backend-status";
 export const NOTICE_ID = "backend-notice";
 export const MESSAGE_LIST_ID = "chat-messages";
 export const COMPOSER_ID = "chat-composer";
+export const TASK_ACTION_ID = "composer-task";
+export const TASK_STATE_ID = "composer-task-state";
+
+/** The composer's secondary action: the same text, sent to the control planner (SP-6 5.4). */
+export const TASK_ACTION_TEXT = "Run as task";
+
+/**
+ * What a sent row's tag says it was.
+ *
+ * Both paths carry one, so which request the person made is readable after the fact instead of
+ * inferable from the absence of a tag — and a refused start is not allowed to claim it ran.
+ */
+export const CHAT_ROW_LABEL = "chat";
+export const TASK_ROW_LABEL = "task";
+export const TASK_ROW_REFUSED_LABEL = "task not started";
+
+/** Shown while the availability read (/control/status) is in flight. */
+export const TASK_CHECKING_TEXT = "Checking whether computer control is available…";
+/** Shell-only mount: there is no control channel in this window to start a task on. */
+export const TASK_NO_CLIENT_TEXT = "Computer control is not connected to this window";
+/** Only used if the sidecar answers `available:false` without a reason of its own. */
+export const TASK_UNAVAILABLE_TEXT = "computer control is unavailable";
 
 /** Marks the element a delta appends its text into. */
 const MESSAGE_TEXT_ATTR = "data-message-text";
@@ -84,9 +113,25 @@ export interface ChatOptions {
    * the shell-only DOM tests rely on.
    */
   readonly backend?: ChatBackend;
+  /**
+   * Control channel behind the composer's "Run as task" action. `null`/absent is the shell-only
+   * mode: the action is drawn disabled with the reason, because there is nothing to start a task
+   * on. Kept separate from {@link ChatBackend} so the chat wire's fakes do not grow members.
+   */
+  readonly control?: ControlClient | null;
 }
 
 let localMessageCounter = 0;
+
+/**
+ * Each mounted composer's status re-reader, keyed by its own form element.
+ *
+ * The composer can mount before the sidecar answers (the window boots faster than the Python
+ * process), and only the transport knows when that changes. A `WeakMap` rather than a module
+ * singleton keeps this per-mount and collectable, so repeated mounts in the DOM tests cannot
+ * refresh a form that is no longer on screen.
+ */
+const composerRefreshers = new WeakMap<HTMLFormElement, () => void>();
 
 /**
  * Id for a message this window composed itself. Server ids come from the backend, so a
@@ -197,6 +242,28 @@ export function renderMessage(init: MessageInit): HTMLElement {
 }
 
 /**
+ * Tags a sent row with the request it made ("chat" or "task"), replacing any earlier tag.
+ *
+ * The tag is a visible chip, not a data attribute: the person must be able to tell a chat
+ * message from a control task without reading the panel, and `data-kind` is only there so a test
+ * can assert the same fact without matching copy.
+ */
+function labelKind(messageId: string, kind: "chat" | "task", text: string, warn = false): void {
+  const message = document.getElementById(messageId);
+  if (message === null || message.dataset.role === undefined) {
+    return;
+  }
+  message.dataset.kind = kind;
+  message.querySelector(".message__kind")?.remove();
+  const chip = element("span", "message__kind", text);
+  chip.title = kind === "task" ? "Sent as a computer-control task" : "Sent as a chat message";
+  if (warn) {
+    chip.classList.add("message__kind--warn");
+  }
+  message.append(chip);
+}
+
+/**
  * Appends `text` to the message `msgId`, creating the message on first use.
  *
  * This is the seam the core-chat sub-plan drives from SSE: it does not know or care whether
@@ -216,7 +283,21 @@ export function renderDelta(msgId: string, text: string): HTMLElement {
   return message;
 }
 
-function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTMLFormElement {
+/**
+ * Builds the composer: the chat path (Send / Enter) and the task path (Run as task / Ctrl+Enter).
+ *
+ * The two actions are separate requests on purpose — a chat message is `POST /chat` and a task is
+ * `POST /control/tasks`, and there is no intent routing between them (SP-6 5.4). The task action
+ * is only enabled by a `/control/status` answer that says control is available; when the answer
+ * says it is not, the sidecar's own `detail` is drawn next to the action instead of a generic
+ * "unavailable".
+ */
+function buildComposer(
+  root: ParentNode,
+  list: HTMLElement,
+  backend: ChatBackend | undefined,
+  control: ControlClient | null,
+): HTMLFormElement {
   const label = element("label", "visually-hidden", "Message");
   label.setAttribute("for", COMPOSER_ID);
 
@@ -230,17 +311,82 @@ function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTM
   const send = element("button", "button", "Send");
   send.type = "submit";
 
+  const task = element("button", "button button--task", TASK_ACTION_TEXT);
+  task.type = "button";
+  task.id = TASK_ACTION_ID;
+  task.title = "Send this as a computer-control task (Ctrl+Enter)";
+  task.setAttribute("aria-describedby", TASK_STATE_ID);
+  // Nothing may start before the status read says it can — and never without a client.
+  task.disabled = true;
+
   const hint = element(
     "p",
     "composer__hint",
-    "Enter sends · Shift+Enter adds a line. Replies stream from the local Allice core.",
+    "Enter sends chat · Ctrl+Enter runs it as a task · Shift+Enter adds a line.",
   );
   hint.id = "composer-hint";
 
-  const form = element("form", "composer");
-  form.append(label, composer, send, hint);
+  const taskState = element(
+    "p",
+    "composer__task-state",
+    control === null ? TASK_NO_CLIENT_TEXT : TASK_CHECKING_TEXT,
+  );
+  taskState.id = TASK_STATE_ID;
+  taskState.setAttribute("role", "status");
+  taskState.setAttribute("aria-live", "polite");
+  taskState.dataset.state = control === null ? "unavailable" : "checking";
 
-  const submit = (): void => {
+  const footer = element("div", "composer__footer");
+  footer.append(hint, taskState);
+
+  const form = element("form", "composer");
+  form.append(label, composer, send, task, footer);
+  form.dataset.control = control === null ? "unavailable" : "checking";
+
+  /** Draws one `/control/status` answer: the action's enabled state and the reason when not. */
+  const applyStatus = (snapshot: ControlStatusSnapshot): void => {
+    const available = control !== null && snapshot.available;
+    task.disabled = !available;
+    form.dataset.control = available ? "available" : "unavailable";
+    taskState.dataset.state = available ? "available" : "unavailable";
+    if (available) {
+      taskState.textContent = "";
+      taskState.hidden = true;
+      return;
+    }
+    taskState.textContent = snapshot.detail ?? TASK_UNAVAILABLE_TEXT;
+    taskState.hidden = false;
+  };
+
+  /**
+   * Re-reads `/control/status`; a slower answer can never overwrite a newer one.
+   *
+   * The state is read per composer open rather than once at boot, which is what makes a
+   * permissions switch change apply without a reload (5.4 c). A read failure is drawn as an
+   * unavailability reason — never thrown at an event handler.
+   */
+  let latestRead = 0;
+  const refresh = (): void => {
+    if (control === null) {
+      return;
+    }
+    const read = latestRead + 1;
+    latestRead = read;
+    void control.status().then(
+      (snapshot) => {
+        if (read === latestRead) {
+          applyStatus(snapshot);
+        }
+      },
+      (error: unknown) => {
+        if (read === latestRead) {
+          applyStatus({ available: false, enabled: false, detail: messageOf(error) });
+        }
+      },
+    );
+  };
+
+  const submitChat = (): void => {
     const text = composer.value;
     if (text.trim().length === 0) {
       return;
@@ -250,6 +396,7 @@ function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTM
     // Snapshot before the new message joins the list: the backend wants the *prior* turns.
     const history = backend === undefined ? [] : conversationHistory(list);
     renderMessage({ id, role: "user", text });
+    labelKind(id, "chat", CHAT_ROW_LABEL);
     composer.value = "";
     composer.focus();
 
@@ -258,20 +405,97 @@ function buildComposer(list: HTMLElement, backend: ChatBackend | undefined): HTM
     }
   };
 
+  const submitTask = (): void => {
+    const text = composer.value;
+    if (text.trim().length === 0 || control === null || task.disabled) {
+      return;
+    }
+
+    const id = nextLocalMessageId();
+    renderMessage({ id, role: "user", text });
+    labelKind(id, "task", TASK_ROW_LABEL);
+    composer.value = "";
+    composer.focus();
+
+    void (async () => {
+      let refusal: string | null = null;
+      try {
+        const started = await control.startTask(text);
+        if (!started.ok || !started.available) {
+          refusal = started.detail ?? TASK_UNAVAILABLE_TEXT;
+        }
+      } catch (error) {
+        refusal = messageOf(error);
+      }
+      if (refusal === null) {
+        // The task is running: `task.started`/`task.step` paint the existing panel (2.4).
+        return;
+      }
+      // The sidecar's own wording, verbatim, in the panel — never a generic "something failed".
+      showTaskRefusal(root, refusal);
+      labelKind(id, "task", TASK_ROW_REFUSED_LABEL, true);
+      // A refusal is usually the availability having changed under us; re-read so the action's
+      // enabled state and reason agree with it.
+      refresh();
+    })();
+  };
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    submit();
+    submitChat();
   });
 
-  // Enter sends, Shift+Enter inserts a newline, and IME composition never submits mid-word.
+  // The explicit action next to Send: the same submitTask path as Ctrl+Enter.
+  task.addEventListener("click", submitTask);
+
+  // Enter sends chat, Ctrl+Enter runs the same text as a task, Shift+Enter inserts a newline,
+  // and IME composition never submits mid-word. The modifier is checked *after* the shift guard,
+  // so Ctrl+Shift+Enter is still a newline rather than a surprise task.
   composer.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing) {
       return;
     }
     event.preventDefault();
-    submit();
+    if (event.ctrlKey) {
+      if (task.disabled) {
+        // The reason is already on screen; refreshing means a switch flipped in Settings applies
+        // without the person reopening the window.
+        refresh();
+        return;
+      }
+      submitTask();
+      return;
+    }
+    submitChat();
   });
 
+  // "Composer open" is two signals, mirroring `attachComposerFocus`: the composer taking the
+  // keyboard (click, tab) and the native window coming back from Settings. Both are cheap reads
+  // of one loopback route, and both are dropped once a remount has replaced this form.
+  const stopWatchingOpen = (): void => {
+    window.removeEventListener("focus", onWindowFocus);
+    document.removeEventListener("visibilitychange", onVisibility);
+  };
+  const onWindowFocus = (): void => {
+    if (!form.isConnected) {
+      stopWatchingOpen();
+      return;
+    }
+    refresh();
+  };
+  const onVisibility = (): void => {
+    if (document.visibilityState === "visible") {
+      onWindowFocus();
+    }
+  };
+  form.addEventListener("focusin", refresh);
+  if (control !== null) {
+    window.addEventListener("focus", onWindowFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+  }
+  composerRefreshers.set(form, refresh);
+
+  refresh();
   return form;
 }
 
@@ -500,6 +724,15 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
     }),
     backend.onStatus((status) => {
       renderStatus(root, status);
+      // The composer's task action is gated by a REST read that may run before the sidecar is
+      // up (the window boots faster than the Python process). Re-reading on "connected" is what
+      // makes the action light up on its own once the backend is reachable (5.4 c).
+      if (status.state === "connected") {
+        const form = root.querySelector<HTMLFormElement>("form.composer");
+        if (form !== null) {
+          composerRefreshers.get(form)?.();
+        }
+      }
     }),
     // The control channel's six names (SP-6 node 2.4(e)): authorised the moment they are listed
     // in CHAT_EVENT_NAMES and decoded above the chat guard, and rendered read-only. They are
@@ -516,8 +749,12 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
 }
 
 /** Mounts the window and connects it to the real sidecar. The app's entry point. */
-export function startChat(root: HTMLElement, backend: ChatBackend = backendClient): HTMLElement {
-  const list = mountChat(root, { backend });
+export function startChat(
+  root: HTMLElement,
+  backend: ChatBackend = backendClient,
+  control: ControlClient = controlClient,
+): HTMLElement {
+  const list = mountChat(root, { backend, control });
   attachBackend(root, backend);
   // Page-lifetime listener, like the backend binding above: the window lives as long as the
   // process, so the detach is deliberately dropped. Registered here and not in `mountChat`,
@@ -588,7 +825,12 @@ export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLEle
   list.append(empty);
 
   const shell = element("div", "chat");
-  shell.append(header, panel, list, buildComposer(list, options.backend));
+  shell.append(
+    header,
+    panel,
+    list,
+    buildComposer(root, list, options.backend, options.control ?? null),
+  );
 
   root.replaceChildren(shell);
   return list;

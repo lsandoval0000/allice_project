@@ -35,6 +35,9 @@ export const SHOW_CONFIRM_COMMAND = "show_confirm";
 export const PENDING_PERMISSION_TEXT =
   "Waiting for confirmation — answer in the confirmation window";
 
+/** The heading in front of the sidecar's own wording when a task never started (5.4 a). */
+export const TASK_REFUSED_HEADING = "Task not started";
+
 /** The six names the panel renders. Every one of them is subscribed in `attachTaskPanel`. */
 export type TaskEventName =
   | "task.started"
@@ -137,6 +140,38 @@ function startTask(panel: HTMLElement, text: string, taskId: string): void {
 
 function detailsOf(panel: HTMLElement): HTMLDetailsElement | null {
   return panel.querySelector<HTMLDetailsElement>("details.task-panel__details");
+}
+
+/**
+ * Announces that a task the person asked for did not start, in the sidecar's own words (5.4 a).
+ *
+ * The detail is inserted verbatim as text: a refusal is not a generic failure, and "computer
+ * control is switched off in Settings" is the only thing that tells the person what to change.
+ * The row is **additive** — `task.started` replaces the panel's content, so the next task clears
+ * it, and a refusal that arrives while another task is running does not wipe that task's steps
+ * (which would also break `task.step`'s "the task I saw start" check).
+ */
+export function showTaskRefusal(root: ParentNode, detail: string): void {
+  const panel = panelOrNull(root);
+  if (panel === null) {
+    return;
+  }
+  panel.hidden = false;
+  panel.querySelector(".task-panel__refusal")?.remove();
+
+  const refusal = element("p", "task-panel__refusal");
+  refusal.setAttribute("role", "alert");
+  refusal.append(
+    element("span", "task-panel__refusal-heading", `${TASK_REFUSED_HEADING} — `),
+    element("span", "task-panel__refusal-detail", detail),
+  );
+
+  // Only claim the panel's state when there is no task on screen to lose. A running task keeps
+  // `data-state="running"`, because that is what lets its next step through.
+  if (detailsOf(panel) === null) {
+    panel.dataset.state = "refused";
+  }
+  panel.append(refusal);
 }
 
 function stepListOf(panel: HTMLElement): HTMLOListElement | null {

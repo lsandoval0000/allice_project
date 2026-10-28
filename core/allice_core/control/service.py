@@ -487,8 +487,10 @@ class ControlService:
 
         When the accessibility tree is unusable — or the read itself failed — the policy grounds the
         screen instead (4.2 a): one screenshot and one vision request, with the answer's boxes
-        attached as ``targets`` so the model can click one by id. The three ways that can end are
-        the three raises below; everything else is data.
+        attached as ``targets`` so the model can click one by id. A locator that matched nothing
+        (``target_missing``) is **not** one of those cases: it is handed back unchanged so the model
+        can try another name. The three ways grounding can end are the three raises below;
+        everything else is data.
 
         Raises:
             UiaUnusableError: there is no grounded fallback for this window (switched off, or the
@@ -684,6 +686,11 @@ class ControlService:
         The coordinates are the *denormalised* ones: the box came back from
         :func:`~allice_core.control.grounding.describe` in physical screen pixels, so the centre is
         arithmetic on those and nothing here rescales anything again.
+
+        A box with no area is refused before the pointer moves. :func:`grounding.describe` already
+        drops degenerate boxes, so this is the second of the two guards the input path needs: an
+        empty rectangle must never become a click at the corner of the screen, which is what armed
+        pyautogui's failsafe in the measured live run (node 5.1(b)).
         """
         state = self._grounding.get(task_id)
         target = state.targets.get(target_id) if state is not None else None
@@ -695,6 +702,25 @@ class ControlService:
                     "this task has no grounded target with that id: use an id from the most recent "
                     "observation's `targets` list"
                 ),
+            )
+        if target.w <= 0 or target.h <= 0:
+            return Observation(
+                status="error",
+                summary=f"grounded target {target_id} has no clickable area",
+                detail=(
+                    f"grounded target {target_id} ({target.label!r}) is at ({target.x},{target.y}) "
+                    f"with size {target.w}x{target.h}: nothing was clicked, because an empty box "
+                    "cannot aim the pointer"
+                ),
+                data={
+                    "target": target_id,
+                    "label": target.label,
+                    "x": target.x,
+                    "y": target.y,
+                    "w": target.w,
+                    "h": target.h,
+                    "clicked": False,
+                },
             )
         return await input_layer.click_at(
             target.x + target.w // 2,
@@ -846,17 +872,24 @@ MAX_HINT_CHARS: Final = 300
 def _needs_grounding(observation: Observation, tool: str) -> bool:
     """Whether this observation is one the model cannot act on (4.2 a).
 
-    Two cases, both about the *accessibility tree*:
+    Two cases, both about the *accessibility tree* being read and found empty:
 
     * ``tree_unusable`` — the tree came back with fewer than three lines or no named control at all
       (``uia.uia_tree`` sets it), so there is nothing to click by name;
     * a failed read — ``uia.read_tree`` answering ``error``/``timeout`` means the window could not
       be read at all, which is the same problem one step earlier.
 
+    A **missing target** is deliberately neither: a title or control that matched nothing is the
+    model's own mistake, and the observation already tells it what was searched. Grounding on it
+    would spend a screenshot (and, with grounding off, end the task) because a name was misspelled —
+    the measured cause of the failed live Notepad run (node 5.1(a)).
+
     Deliberately keyed on the tool name, not on every ``status="error"``: a failed click or a
     PowerShell command that exits non-zero is a result the model reasons about, and grounding the
     screen for it would spend a request on a step that has nothing to do with vision.
     """
+    if observation.target_missing:
+        return False
     if observation.tree_unusable:
         return True
     return tool == "uia.read_tree" and observation.status in {"error", "timeout"}

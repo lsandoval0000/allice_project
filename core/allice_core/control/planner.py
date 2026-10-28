@@ -21,21 +21,50 @@ types plus ``ctx`` and ``str``) explicitly. The result is the schema 3.6(a) asks
 excluded, and the model never sees a ``*args, **kwargs`` blob.
 
 **Order is the contract, once per call** (3.6 b): cancel check → step budget → gate → dispatch →
-audit → ``task.step`` → the model. The cancel check comes first because a cancelled task must not
-touch the machine; the budget second because a runaway loop must stop before it does anything else;
-the gate third because that is the only thing allowed to refuse a call. The *decision* row is
-written by the gate before the action runs — that is what makes a decision accountable — and the
-*outcome* row is written here after dispatch, with the status and the duration.
+charge → audit → ``task.step`` → the model. The cancel check comes first because a cancelled task
+must not touch the machine; the budget second because a runaway loop must stop before it does
+anything else; the gate third because that is the only thing allowed to refuse a call. The
+*decision* row is written by the gate before the action runs — that is what makes a decision
+accountable — and the *outcome* row is written here after dispatch, with the status and the
+duration. The charge sits between dispatch and the row because only a call that actually ran spends
+an action (GR-023).
 
-**Two hard stops, plus the two the observation policy decides.** :class:`StepBudgetExceeded` (the
-call after :data:`MAX_TASK_STEPS`), cancellation, and — from node 4.2 — the two endings that mean
+**The budget bounds *actions that ran*, not calls (GR-020, refined for the shell by GR-021, and for
+refusals by GR-023).** A read-only discovery call — ``uia.read`` (a window list, a tree) and
+``screen.capture`` — costs nothing, because looking is what makes an action correct: the measured
+Notepad save needed thirteen calls, four of them reads, and the twelfth-call ceiling fired before
+``enter``. The same is true of an *allowlisted* ``shell.run``: ``Get-Item``, ``Test-Path`` and their
+family only look, so GR-021 makes them free exactly like a tree read. What the budget counts is
+:data:`BUDGETED_CAPABILITIES` (``uia.act``, ``input.send``, ``shell.run``, ``proc.run``, ``fs.*``)
+minus an allowlisted read-only ``shell.run`` — and, since GR-023, **minus every refused call**: a
+refusal never executed, so charging it made the plan pay twice for one decision (measured, the final
+Explorer run: four of twelve charges were refusals that sent no input and changed no file). Both
+kinds of refusal are covered, because both are "nothing ran": the **gate's** (a denied policy or an
+unanswered confirmation, decided before dispatch) and the **tool's own** (``shell.run`` answers
+``status="denied"`` for a command outside the read-only allowlist, before anything is spawned).
+GR-020's "every denial costs a step" clause is therefore reversed. ``uia.act``, ``input.send``,
+``proc.run`` and ``fs.*`` stay charged whenever they actually execute, and so does
+``shell.run_irreversible`` (an irreversible spec is never free).
+
+**A refusal is free, but not unbounded (GR-023).** The loop bound the denial charge used to provide
+moves to :data:`MAX_TASK_REFUSALS`, counted per task: after that many refusals the task ends with
+:class:`RefusalBudgetExceeded` and its own ``budget`` row, so a model cannot spin on refusals, and
+it cannot spend actions it does not have. Every individual refusal still audits
+``decision="denied"``. So a task may look as often as it needs, may act only
+:data:`MAX_TASK_STEPS` times, and may be refused at most :data:`MAX_TASK_REFUSALS` times.
+:func:`_charged` decides *whether a call would spend an action if it ran*; the increment itself
+happens after the call, so a refusal can never spend one.
+
+**Three hard stops, plus the two the observation policy decides.** :class:`StepBudgetExceeded` (the
+action after :data:`MAX_TASK_STEPS`), :class:`RefusalBudgetExceeded` (the refusal after
+:data:`MAX_TASK_REFUSALS`), cancellation, and — from node 4.2 — the two endings that mean
 "the machine cannot be observed any more": :class:`GroundingBudgetExceeded` (the 7th grounding call
 of one task) and :class:`UiaUnusableError` (an unusable accessibility tree with no grounded targets
 to fall back on). Both are raised from
 :meth:`~allice_core.control.service.ControlService.observe`, caught here and published as
 ``task.error``, because a task that cannot see has to stop rather than guess a coordinate.
-Everything else — a denial, a UIA timeout, a tool that raises, a window that does not exist — is an
-``Observation`` or a denial the model reads.
+Everything else — a refusal (free, but counted), a UIA timeout, a tool that raises, a window that
+does not exist — is an ``Observation`` or a denial the model reads.
 
 **``input.click_target`` is not a declared tool.** It exists only for a task started with
 ``permissions.grounding`` on, because it clicks *that task's* grounded targets:
@@ -61,9 +90,10 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, RunContext
 
 from allice_core.config import SettingsProvider
+from allice_core.control import apps, shell, uia
 from allice_core.control import input as input_layer
-from allice_core.control import shell, uia
 from allice_core.control.audit import AuditLog, AuditRecord
+from allice_core.control.capabilities import Capability
 from allice_core.control.gate import Gate, policy_for
 from allice_core.control.redact import redact_text, task_summary
 from allice_core.control.registry import (
@@ -86,14 +116,17 @@ from allice_core.ipc.events import (
 from allice_core.llm.opencode import RoutedModel
 
 __all__ = [
+    "BUDGETED_CAPABILITIES",
     "CLICK_TARGET_TOOL_NAME",
     "GROUNDED_TARGETS_NOTE",
     "MAX_OBSERVATION_CHARS",
+    "MAX_TASK_REFUSALS",
     "MAX_TASK_STEPS",
     "PLANNER_PROMPT",
     "ControlDeps",
     "GroundingBudgetExceeded",
     "ObservationPolicy",
+    "RefusalBudgetExceeded",
     "StepBudgetExceeded",
     "StepCounter",
     "TaskCancelled",
@@ -108,10 +141,44 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: How many tool calls one task may make (node 3.6 c, Implementation Notes). A constant rather than
-#: a settings field: naming a planner model and a budget would mean a whole ``control`` section, a
-#: migration and a tab for two knobs (R-012, ESC-4 — closed). The call after this raises.
+#: How many **actions** one task may take (node 3.6 c, Implementation Notes; GR-020). A constant
+#: rather than a settings field: naming a planner model and a budget would mean a whole ``control``
+#: section, a migration and a tab for two knobs (R-012, ESC-4 — closed). The action after this
+#: raises; a read never does (GR-020), and neither does a refusal (GR-023, see the module doc).
+#:
+#: **Unchanged at 12 under GR-023**, and the arithmetic is on the record: with refusals free and the
+#: degenerate zero-area item no longer offered, the measured Explorer plan charges 10 (its `enter`
+#: included) and the measured three-app plan charges 11 — one action of headroom each.
 MAX_TASK_STEPS: Final = 12
+
+#: How many **refusals** one task may collect before it is stopped (GR-023). Refusals are free of
+#: :data:`MAX_TASK_STEPS` now, so the loop bound they used to provide has to live somewhere, and
+#: this is it: a model that keeps asking for something the gate or a tool will not do is ended
+#: rather than allowed to spin. Six is deliberately generous next to the two or three a legitimate
+#: plan spends (the measured runs: four in the Explorer plan, three in the three-app one) and small
+#: enough that a spin cannot become a request storm. Counted per task and never reset — the *task*
+#: is the unit that has a budget, not the call.
+MAX_TASK_REFUSALS: Final = 6
+
+#: The capabilities a call must spend a step on (GR-020). Everything that *changes* the machine is
+#: here — a click, a keystroke, a shell command, a process launch, a file operation — and the
+#: read-only capabilities (``uia.read``, ``screen.capture``) are deliberately absent, because an
+#: observation is what a correct action is made of. ``fs.read`` is listed because GR-020 says
+#: ``fs.*``; no shipped tool uses it, and a future one would be an action by that ruling.
+#:
+#: ``shell.run`` stays in this set even though GR-021 makes an allowlisted read-only command free:
+#: the set is the *capability* rule, and :func:`_charged` subtracts the free shell calls. Keeping
+#: the capability here is what keeps every other shell-shaped call charged by default — including
+#: one the allowlist refuses, which stays "charged" for the pre-gate check and then costs nothing
+#: once the refusal is a fact (GR-023).
+BUDGETED_CAPABILITIES: Final[frozenset[Capability]] = frozenset(
+    {"fs.delete", "fs.read", "fs.write", "input.send", "proc.run", "shell.run", "uia.act"}
+)
+
+#: The one tool whose calls may be free, because the tool itself classifies its argument as a read
+#: (GR-021). Named rather than inferred from capabilities: ``shell.run_irreversible`` carries the
+#: same capability and must stay charged, so the distinction cannot live in the capability set.
+READ_ONLY_SHELL_TOOL: Final = "shell.run"
 
 #: Longest observation string handed to the model. Bounded because a UIA tree, a PowerShell stdout
 #: or a capture summary can be kilobytes, and a task's fifth step would otherwise spend its context
@@ -121,7 +188,23 @@ MAX_OBSERVATION_CHARS: Final = 500
 #: The reduction ladder the renderer climbs when an observation does not fit: (string characters,
 #: list items). Coarse first so the head of a tree keeps its names, then finer, so a very chatty
 #: payload degrades instead of disappearing.
-_FIT_STEPS: Final[tuple[tuple[int, int], ...]] = ((120, 8), (80, 6), (40, 3), (24, 2), (12, 1))
+#:
+#: The rungs in the middle are what a *tree of short lines* needs: a dialog's controls are ~45
+#: characters each, so trading line length for line count is what keeps the field that finishes the
+#: task inside the budget (measured live 2026-10-28: the old ladder fell straight from 6 items to
+#: 3, and the third line was still the dialog's chrome). Every rung narrows both, so the ladder is
+#: still monotone and always terminates.
+_FIT_STEPS: Final[tuple[tuple[int, int], ...]] = (
+    (120, 12),
+    (90, 9),
+    (70, 7),
+    (55, 6),
+    (40, 5),
+    (30, 4),
+    (24, 3),
+    (16, 2),
+    (12, 1),
+)
 
 #: Longest user-visible failure line in ``task.error``.
 MAX_ERROR_CHARS: Final = 200
@@ -147,15 +230,38 @@ How to work:
 
 
 class StepBudgetExceeded(RuntimeError):
-    """The task asked for one step more than :data:`MAX_TASK_STEPS` allows.
+    """The task asked for one action more than :data:`MAX_TASK_STEPS` allows.
 
     Raised inside the tool wrapper, so it unwinds the agent run and ends the task with
-    ``task.error`` — the budget is one of the two hard stops (the other is cancellation).
+    ``task.error`` — the budget is one of the hard stops (the others are the refusal ceiling and
+    cancellation). Since GR-020 the budget counts *actions*; since GR-021 an allowlisted read-only
+    ``shell.run`` is not an action; and since GR-023 a refusal is not one either, so neither a read,
+    a lookup nor a refusal raises this. ``limit`` is read from the constant so the detail can never
+    disagree with the number that produced it.
     """
 
     def __init__(self, limit: int = MAX_TASK_STEPS) -> None:
         super().__init__(f"step budget exhausted after {limit} steps")
         self.limit = limit
+
+
+class RefusalBudgetExceeded(RuntimeError):
+    """The task collected :data:`MAX_TASK_REFUSALS` refusals without acting (GR-023).
+
+    The second hard stop, and the one that replaced "a denial costs a step": refusals no longer
+    spend the action budget, so a model that loops on them has to be stopped by a count of its own.
+    Raised on the refusal that reaches the ceiling, *after* that refusal's own ``denied`` audit row
+    and *after* its ``budget`` row is written here, so the trail shows both the repeated decision
+    and the stop it bought.
+    """
+
+    def __init__(self, limit: int = MAX_TASK_REFUSALS, tool: str = "") -> None:
+        detail = f"refused {limit} times without acting — stopping"
+        if tool:
+            detail += f" (the last was {tool})"
+        super().__init__(detail)
+        self.limit = limit
+        self.tool = tool
 
 
 class TaskCancelled(RuntimeError):
@@ -206,13 +312,27 @@ class TaskOutcome(BaseModel):
 
 @dataclass(slots=True)
 class StepCounter:
-    """The mutable per-task step count.
+    """The mutable per-task call, action and refusal counts.
+
+    Three numbers, because they answer three different questions:
+
+    * ``count`` — every call, reads and refusals included. It numbers the panel rows and the audit
+      steps, and it is what ``task.done`` reports, so a person sees every step the agent took.
+    * ``actions`` — the calls the budget actually bounds: everything in
+      :data:`BUDGETED_CAPABILITIES` (less an allowlisted read-only ``shell.run``, GR-021) that the
+      gate allowed **and whose tool did not refuse** (GR-023). A refused call never ran, so it
+      spends nothing.
+    * ``refusals`` — the calls the gate refused, or whose tool refused them after the gate allowed
+      the call. Bounded by :data:`MAX_TASK_REFUSALS`, which is the loop guarantee the old
+      "denials are charged" rule provided.
 
     An ``int`` field on the deps would be a copy in every tool wrapper that read it; the counter has
-    to be one object the wrappers increment, so the budget is shared by every call of the task.
+    to be one object the wrappers increment, so the budgets are shared by every call of the task.
     """
 
     count: int = 0
+    actions: int = 0
+    refusals: int = 0
 
 
 @dataclass(slots=True)
@@ -278,6 +398,25 @@ class ObservationPolicy(Protocol):
 # registry); a click on a "Delete" button is undoable up to the moment a shell command performs the
 # deletion, and classifying every click as destructive would make the computer unusable through
 # confirmations while leaving the one irreversible path (`shell.run_irreversible`) no safer.
+#
+# The launcher is first because it is what makes a later step possible: the planner opens the app it
+# needs, then reads the window that appeared. Its only argument is an alias from a closed table
+# (`control/apps.py`), so no model-supplied text can become a command line.
+
+
+@control_tool(
+    name="app.launch",
+    description=(
+        "Open an application by name, before you look for its window. The accepted names are: "
+        f"{', '.join(apps.ALLOWED_ALIASES)}. Nothing else is accepted — no executable names, no "
+        "paths, no arguments. If the app is already open this starts nothing and tells you which "
+        "window to use."
+    ),
+    capabilities=["proc.run"],
+)
+async def launch_app(name: str) -> Observation:
+    """Open one allowlisted application by alias."""
+    return await apps.launch(name)
 
 
 @control_tool(
@@ -541,9 +680,9 @@ async def run_task(
     The caller announces ``task.started`` before this runs (the service does, before the first
     model request could happen); this function owns the two terminal events:
 
-    * ``task.error`` — the step budget ran out, the grounding budget ran out, the window could not
-      be observed, the model produced unusable output twice, or the run failed. No action is taken
-      from a guess.
+    * ``task.error`` — the step budget ran out, the refusal ceiling was reached, the grounding
+      budget ran out, the window could not be observed, the model produced unusable output twice, or
+      the run failed. No action is taken from a guess.
     * ``task.done`` — the model finished (``ok`` says whether the goal was reached) or the task was
       cancelled (``ok: false``).
 
@@ -559,6 +698,12 @@ async def run_task(
         )
         return None
     except StepBudgetExceeded as exc:
+        await deps.bus.publish(TASK_ERROR, TaskError(taskId=deps.task_id, detail=str(exc)))
+        return None
+    except RefusalBudgetExceeded as exc:
+        # The other count-based stop (GR-023): the task kept asking for what nobody would do. The
+        # audit row is already on disk (written where the count lives), and the detail names the
+        # repetition for the panel.
         await deps.bus.publish(TASK_ERROR, TaskError(taskId=deps.task_id, detail=str(exc)))
         return None
     except GroundingBudgetExceeded as exc:
@@ -658,55 +803,70 @@ async def _run_tool(
     service: ObservationPolicy,
     kwargs: Mapping[str, object],
 ) -> str:
-    """The one path every tool call takes: cancel → budget → gate → dispatch → audit → event.
+    """The one path every call takes: cancel → budget → gate → dispatch → charge → audit → event.
 
-    A denial returns ``{"denied": true, "reason": …}`` so the model can re-plan (3.6 b); the gate
+    A refusal returns ``{"denied": true, "reason": …}`` so the model can re-plan (3.6 b); the gate
     has already written the decision row for it. A successful call writes its own outcome row and
     announces ``task.step`` with a panel-safe target — never the raw arguments.
+
+    The budget has one gate and one charge, and GR-023 is why they are no longer the same moment.
+    The **gate** is before the permission question, because asking a person to confirm an action
+    that cannot run is worse than not asking; it answers "would this call spend an action if it
+    ran?" (:func:`_charged`). The **charge** happens after the call, because only then is it known
+    that anything ran at all: a call the gate refused, and a call whose own tool refused it (the
+    shell allowlist answering ``status="denied"``), spend nothing. Both of those instead count
+    against :data:`MAX_TASK_REFUSALS`, which is what keeps a refusal loop bounded now that a refusal
+    is free. A read that is allowed is charged nothing at all, and since GR-021 so is an allowlisted
+    read-only ``shell.run``.
     """
     deps = ctx.deps
     if deps.cancel.is_set():
         raise TaskCancelled(deps.task_id)
-    if deps.steps.count >= MAX_TASK_STEPS:
-        # The row that makes an exhausted budget visible in the trail: the model may have stopped
-        # for any reason, but a budget stop has its own name (3.6 c, `audit.DECISIONS`).
-        deps.audit.append(
-            AuditRecord(
-                task_id=deps.task_id,
-                tool=spec.name,
-                decision="budget",
-                step=deps.steps.count + 1,
-                capabilities=tuple(sorted(spec.capabilities)),
-                args=kwargs,
-                outcome="budget",
-                detail=str(StepBudgetExceeded()),
-            )
-        )
+    budgeted = _charged(spec, kwargs)
+    if budgeted and deps.steps.actions >= MAX_TASK_STEPS:
+        _record_budget_stop(deps, spec, step=deps.steps.count + 1, args=kwargs)
         raise StepBudgetExceeded()
 
-    # A denied call is a step too: the panel shows the attempt, and the budget bounds attempts
-    # rather than successes, so a model that loops on a denial cannot run forever.
     deps.steps.count += 1
     step = deps.steps.count
     summary = task_summary(spec.name, kwargs)
-    if not await gate.allow(spec, task_id=deps.task_id, summary=summary, args=kwargs, step=step):
+    allowed = await gate.allow(
+        spec, task_id=deps.task_id, summary=summary, args=kwargs, step=step
+    )
+    if not allowed:
+        # A gate refusal never dispatched: no action is spent, and the refusal count is the bound.
         reason = _refusal(spec, deps)
+        _count_refusal(deps, spec, step=step, args=kwargs)
         await _announce_step(deps, spec, step=step, status="denied", detail=reason)
         return _dumps({"denied": True, "reason": reason})
 
     started = time.perf_counter()
     observation = await deps.registry.dispatch(spec, dict(kwargs))
     duration_ms = round((time.perf_counter() - started) * 1000.0, 1)
+    # ``status="denied"`` from a dispatched tool is its own refusal (the shell allowlist refuses a
+    # command before spawning anything): nothing ran, so it is free too — and it counts against the
+    # refusal ceiling for exactly the reason the gate's does.
+    refused = observation.status == "denied"
+    if budgeted and not refused:
+        deps.steps.actions += 1
     deps.audit.append(
         AuditRecord(
             task_id=deps.task_id,
             tool=spec.name,
-            decision="allow",
+            # A tool may refuse the *call* after the gate allowed it (the shell allowlist does):
+            # recording that as `decision="allow"` would claim an approval that never happened
+            # (measured, node 5.1(b) steps 9/6).
+            decision=_outcome_decision(observation),
             step=step,
             capabilities=tuple(sorted(spec.capabilities)),
             args=kwargs,
             outcome=observation.status,
-            detail=observation.summary,
+            # The detail is what happened; the summary is what it was about. An abort has to be
+            # able to explain itself in `audit.jsonl` (a failsafe detail names the corner and the
+            # escape), and a primitive that bothers to say more must not be reduced to its label.
+            # The fallback keeps a primitive with no detail from leaving an empty column; the
+            # audit's own `clip_value` still bounds and the record's `to_wire` still redacts it.
+            detail=observation.detail or observation.summary,
             duration_ms=duration_ms,
         )
     )
@@ -718,6 +878,8 @@ async def _run_tool(
         detail=observation.detail,
         args=kwargs,
     )
+    if refused:
+        _count_refusal(deps, spec, step=step, args=kwargs)
     # The policy is the last thing between the tool and the model: it may attach grounded targets,
     # and it may end the task (no observation source, or the grounding budget is spent). Both of
     # those raise: see ``ObservationPolicy``.
@@ -725,6 +887,115 @@ async def _run_tool(
         observation, task_id=deps.task_id, tool=spec.name, step=step
     )
     return _render(payload)
+
+
+def _budgeted(spec: ToolSpec) -> bool:
+    """Whether this call is one the step budget bounds (GR-020).
+
+    A tool with *any* mutating capability is an action. A tool with only read capabilities
+    (``uia.read``, ``screen.capture``) is discovery and is free — that is the whole point of the
+    change: a model that looks before it acts must not be punished for looking.
+
+    Kept as the capability rule alone; :func:`_charged` is what a call site asks.
+    """
+    return bool(spec.capabilities & BUDGETED_CAPABILITIES)
+
+
+def _charged(spec: ToolSpec, args: Mapping[str, object]) -> bool:
+    """Whether this call would spend one of the task's :data:`MAX_TASK_STEPS` actions if it ran.
+
+    The **pre-gate** half of the accounting (GR-023): it decides whether the call has to be stopped
+    *before* the gate is asked, and whether an allowed, executed call is charged. It says nothing
+    about refusals — those are settled after the call, in :func:`_run_tool`, and they are free.
+
+    GR-020 charges every capability in :data:`BUDGETED_CAPABILITIES`; **GR-021 refines it for
+    ``shell.run`` and nothing else.** An allowlisted read-only command — the one
+    :func:`allice_core.control.shell.is_allowlisted` accepts, i.e. ``Get-*``, ``Test-Path``,
+    ``Resolve-Path`` and their family, with no separator or redirect — only *looks*, so it is free
+    exactly like ``uia.read`` and ``screen.capture``. Measured: the Explorer rename spent four or
+    five such queries and was then cut one charged action short of its own rename.
+
+    Everything else stays charged *when it runs*, without exception:
+
+    * ``uia.act``, ``input.send``, ``proc.run`` and ``fs.*`` — the mutating capabilities, always;
+    * ``shell.run_irreversible`` — an irreversible spec is never free, whatever its command, so
+      ``Get-Date`` through the confirmed path still costs a step;
+    * any ``shell.run`` the allowlist would refuse — it is checked here so that a command outside
+      the read-only table is treated as the action it is asking to be; the tool's refusal then makes
+      it free again (GR-023), because nothing spawned. Keeping it "charged" here is what stops a
+      mutating ``Remove-Item`` from being mistaken for a lookup by the pre-gate check.
+
+    The decision lives in one function so the rule cannot drift between the pre-gate check and the
+    post-call charge.
+    """
+    if not _budgeted(spec):
+        return False
+    if spec.name == READ_ONLY_SHELL_TOOL and not spec.irreversible:
+        cmdlet = args.get("cmdlet")
+        return not (isinstance(cmdlet, str) and shell.is_allowlisted(cmdlet))
+    return True
+
+
+def _record_budget_stop(
+    deps: ControlDeps,
+    spec: ToolSpec,
+    *,
+    step: int,
+    args: Mapping[str, object],
+    detail: str = "",
+) -> None:
+    """Write the ``budget`` row for a call that will not run (3.6 c, GR-023).
+
+    The row that makes an exhausted budget visible in the trail: the model may have stopped for any
+    reason, but a budget stop has its own name (``audit.DECISIONS``) and its own detail, verbatim.
+    ``detail`` lets the refusal ceiling write its own sentence through the same shape — the two
+    stops are the same kind of event, so they must not become two audit schemas. Both details are
+    derived from the constants that produced them, never hand-written.
+    """
+    deps.audit.append(
+        AuditRecord(
+            task_id=deps.task_id,
+            tool=spec.name,
+            decision="budget",
+            step=step,
+            capabilities=tuple(sorted(spec.capabilities)),
+            args=args,
+            outcome="budget",
+            detail=detail or str(StepBudgetExceeded()),
+        )
+    )
+
+
+def _count_refusal(
+    deps: ControlDeps,
+    spec: ToolSpec,
+    *,
+    step: int,
+    args: Mapping[str, object],
+) -> None:
+    """Count one refusal and stop the task when it reaches :data:`MAX_TASK_REFUSALS` (GR-023).
+
+    Called only where a refusal is a fact: after the gate said no, or after a dispatched tool
+    answered ``status="denied"``. The ceiling row is written here, next to the count that decided
+    it, so ``task.error`` and the trail cannot disagree about why the task ended.
+    """
+    deps.steps.refusals += 1
+    if deps.steps.refusals >= MAX_TASK_REFUSALS:
+        stopped = RefusalBudgetExceeded(tool=spec.name)
+        _record_budget_stop(deps, spec, step=step, args=args, detail=str(stopped))
+        raise stopped
+
+
+def _outcome_decision(observation: Observation) -> str:
+    """What the outcome row's ``decision`` column must say.
+
+    Normally ``allow``: the gate let the call through and the tool ran (or failed). But a tool can
+    refuse the work *after* the gate approved the call — ``shell.run`` answers ``status="denied"``
+    for a command outside the read-only allowlist — and recording that as an approval is a claim
+    that never happened (measured: node 5.1(b) steps 9 and 6). The column then says ``denied``,
+    which is what the refusal was.
+    """
+    return "denied" if observation.status == "denied" else "allow"
 
 
 def _refusal(spec: ToolSpec, deps: ControlDeps) -> str:
@@ -779,8 +1050,9 @@ def _render(payload: Mapping[str, object]) -> str:
 
     The budget is spent by *reducing* content, never by cutting the string: a truncated JSON object
     is unparseable and would teach the model to distrust every observation. Reduction is staged so
-    the useful part survives — a 200-line tree is cut to its **head** (the model keeps the first
-    controls plus a "… (+N more)" marker) and a long stdout is shortened, rather than ``data`` being
+    the useful part survives — a 200-line tree is cut to its **head** (the tree renderer has already
+    spread that head across control classes, so the model keeps a form field, a list row and a
+    button plus a "… (+N more)" marker) and a long stdout is shortened, rather than ``data`` being
     dropped wholesale and the model being left with a summary and no content. Only a payload that
     cannot fit even after every ladder rung loses its data.
     """
@@ -856,6 +1128,7 @@ def _declared(function: Callable[..., object]) -> ToolSpec:
 
 #: The tools, in the order the model reads them.
 _DEFAULT_TOOLS: Final[tuple[ToolSpec, ...]] = (
+    _declared(launch_app),
     _declared(list_windows),
     _declared(read_tree),
     _declared(click_control),

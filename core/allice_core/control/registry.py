@@ -47,9 +47,19 @@ class Observation:
     """The result of one tool call, in a shape the planner can always read.
 
     A failure is an ``Observation``, never an exception: the planner has to be able to tell the
-    model "that failed, try another way" instead of crashing a task. ``tree_unusable`` is the
-    signal the grounding policy reads (a UIA tree with nothing in it), and it exists here rather
-    than in a UIA module because the planner must branch on it without importing that module.
+    model "that failed, try another way" instead of crashing a task. Two failure *kinds* are carried
+    as separate flags because they mean opposite things to the planner, and conflating them once
+    ended a live task over a mistyped window name (node 5.1(a)):
+
+    * ``target_missing`` — the locator (a window title, a control name) matched nothing. That is a
+      recoverable mistake by the model: the observation goes back to it so it can look again. It is
+      **not** evidence that the accessibility tree is unusable.
+    * ``tree_unusable`` — a tree that was read and has nothing in it (fewer than three lines, or not
+      one named control). That is the signal the grounding policy reads, because there is genuinely
+      nothing to click by name.
+
+    They exist here rather than in the UIA module because the planner must branch on them without
+    importing it.
     """
 
     status: ObservationStatus
@@ -57,6 +67,7 @@ class Observation:
     detail: str = ""
     data: Mapping[str, object] = field(default_factory=dict)
     tree_unusable: bool = False
+    target_missing: bool = False
 
 
 @dataclass(frozen=True, slots=True)

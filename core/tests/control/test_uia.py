@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import json
 import subprocess
 import sys
 import time
@@ -21,7 +22,9 @@ from typing import Final
 
 import pytest
 
+from allice_core.control import planner as planner_module
 from allice_core.control import uia
+from allice_core.control.planner import MAX_OBSERVATION_CHARS
 from allice_core.control.registry import Observation
 
 #: Module root (``core/``) so the subprocess below can import ``allice_core`` the way pytest does.
@@ -55,6 +58,9 @@ class _FakeInfo:
     name: str = ""
     automation_id: str = ""
     rectangle: _FakeRect = field(default_factory=_FakeRect)
+    #: What ``element_info.parent`` returns: wired by ``_FakeNode`` so the listing-ancestry rule
+    #: (GR-021) can be exercised offline, the way pywinauto's ``UIAElementInfo.parent`` answers.
+    parent: _FakeInfo | None = None
 
 
 class _FakeNode:
@@ -64,12 +70,59 @@ class _FakeNode:
         self.element_info = info
         self._children = list(children or ())
         self._title = info.name
+        for child in self._children:
+            child.element_info.parent = info
+        #: Recorders: the point of a click test is that nothing reached the pointer.
+        self.clicks = 0
+        self.focused = 0
+        #: What a write left behind, and which path it took (``set_edit_text`` vs ``type_keys``).
+        self.value = ""
+        self.typed = 0
 
     def children(self) -> list[_FakeNode]:
         return self._children
 
+    def descendants(self) -> list[_FakeNode]:
+        """Every element below this one, breadth-first (what pywinauto's wrapper returns)."""
+        found: list[_FakeNode] = []
+        queue = list(self._children)
+        while queue:
+            node = queue.pop(0)
+            found.append(node)
+            queue.extend(node._children)
+        return found
+
     def window_text(self) -> str:
         return self._title
+
+    def click_input(self) -> None:
+        self.clicks += 1
+
+    def set_focus(self) -> None:
+        self.focused += 1
+
+    def set_edit_text(self, text: str) -> None:
+        """The ValuePattern write (``EditWrapper.set_text`` is an alias of this)."""
+        self.value = text
+
+    def get_value(self) -> str:
+        """The ValuePattern read."""
+        return self.value
+
+    def type_keys(self, text: str, **_kwargs: object) -> None:
+        """The documented fallback: types at the caret, so it appends."""
+        self.value += text
+        self.typed += 1
+
+
+class _FakeDesktop:
+    """A stand-in for ``Desktop(backend="uia")``: only ``windows()`` is ever used."""
+
+    def __init__(self, windows: list[_FakeNode]) -> None:
+        self._windows = windows
+
+    def windows(self) -> list[_FakeNode]:
+        return list(self._windows)
 
 
 def _node(
@@ -101,10 +154,16 @@ def _render(
     *,
     max_lines: int = uia.MAX_TREE_LINES,
     max_depth: int = uia.MAX_TREE_DEPTH,
+    nested: bool = False,
 ) -> Observation:
     """Run the tree job against a fake window (no worker: only the renderer is under test)."""
-    monkeypatch.setattr(uia, "_find_window", lambda title: root)
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(root, nested=nested))
     return uia._tree_job("Fake", max_lines, max_depth)
+
+
+def _desktop_with(*windows: _FakeNode) -> _FakeDesktop:
+    """A fake desktop whose ``windows()`` lists exactly ``windows``, in Z-order."""
+    return _FakeDesktop(list(windows))
 
 
 def _lines(outcome: Observation) -> list[str]:
@@ -243,9 +302,12 @@ def test_a_named_container_keeps_its_line(monkeypatch: pytest.MonkeyPatch) -> No
 
     lines = _lines(_render(_window([pane]), monkeypatch))
 
-    assert lines[1:] == [
-        '  Pane "Explorer body" [] (0,0,10,10)',
+    # Both lines are rendered with their real depths. The button comes first because a window's
+    # lines are a spread across classes (GR-020 rider 2) and an actionable control outranks chrome —
+    # the indentation still says where the button sits.
+    assert sorted(lines[1:]) == [
         '    Button "OK" [] (0,0,10,10)',
+        '  Pane "Explorer body" [] (0,0,10,10)',
     ]
 
 
@@ -300,6 +362,681 @@ def test_two_lines_or_fewer_is_unusable(monkeypatch: pytest.MonkeyPatch) -> None
 
     assert outcome.data["lineCount"] == 2
     assert outcome.tree_unusable is True
+
+
+# ------------------------------------------------------------------ dialogs and locator failures
+#
+# The two live failures of 2026-10-28 (node 5.1) are reproduced here with fake element trees, which
+# is what makes them regression tests: (a) the Save As dialog is a *descendant* of the window that
+# owns it, so a top-level-only title search cannot see it; (b) a tree that is empty is a different
+# fact from a title that matched nothing, and only the first one means "UIA cannot see this window".
+
+
+def _save_as_dialog(name: str = "Save As") -> _FakeNode:
+    """A file dialog shaped like the measured one: chrome above the field that finishes the task.
+
+    The shape is copied from the real tree measured on 2026-10-28 (170 lines, re-measured for
+    GR-021): a ``Pane`` named ``Shell Folder View`` holding a ``List`` whose column header is a
+    ``SplitButton "Name" [System.ItemNameDisplay]`` followed by ``Edit`` column cells
+    (``Name``/``Date modified``/``Type``/``Size``), then one ``ListItem`` per file carrying the same
+    cells — and, below all of that, the ``Edit "File name:" [1001]`` that the task needs. That is
+    exactly why the field is hoisted, why a listing is rendered last behind a marker, and why a cell
+    is refused as a write target.
+
+    Every row gets its *own* cell nodes, the way the real tree does: sharing one list of cells
+    between parents would make ``descendants()`` return an element twice and give it one parent.
+    """
+
+    def _cells() -> list[_FakeNode]:
+        return [
+            _node("Edit", "Name", "System.ItemNameDisplay"),
+            _node("Edit", "Date modified", "System.DateModified"),
+            _node("Edit", "Type", "System.ItemTypeText"),
+            _node("Edit", "Size", "System.Size"),
+        ]
+
+    listing = _node(
+        "Pane",
+        "Shell Folder View",
+        "listview",
+        children=[
+            _node(
+                "List",
+                "Items View",
+                children=[
+                    _node(
+                        "Header",
+                        "Header",
+                        children=[
+                            # The real header cell is not an Edit: it is the sortable column button,
+                            # and it carries the same automation id as every row's name cell.
+                            _node("SplitButton", "Name", "System.ItemNameDisplay"),
+                            *(_cells()[1:]),
+                        ],
+                    ),
+                    *(
+                        _node(
+                            "ListItem",
+                            f"document {index}",
+                            str(index),
+                            children=[
+                                *_cells(),
+                                # An ordinary id: only its container says it is a listing cell.
+                                _node("Edit", "Status", "StatusColumn"),
+                            ],
+                        )
+                        for index in range(6)
+                    ),
+                ],
+            )
+        ],
+    )
+    field: _FakeNode = _node(
+        "Edit",
+        "File name:",
+        "1001",
+        rect=_FakeRect(left=891, top=939, right=1682, bottom=956),
+    )
+    for level in range(8):
+        field = _node("Pane", f"host {level}", children=[field])
+    return _node(
+        "Window",
+        name,
+        "",
+        rect=_FakeRect(left=755, top=510, right=1715, bottom=1050),
+        children=[
+            # The measured shadow: the label that names the field is a *Text* with the same name,
+            # and it comes first in tree order — which is why "the first exact match" was a label.
+            _node("Text", "File name:", "SaveDialogLabel"),
+            _node("Pane", "Command Module", "FolderBandModuleInner", children=[
+                _node("Button", "&Help", "HelpButton"),
+                _node("Button", "New folder", "NewFolder"),
+            ]),
+            listing,
+            field,
+            _node("ComboBox", "File name:", "FileNameControlHost"),
+            _node("ComboBox", "Save as type:", "FileTypeControlHost"),
+            _node("Button", "&Save", "1"),
+            _node("Button", "Cancel", "2"),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("dialog_title", "requested"),
+    [
+        ("Save As", "Save As"),  # English Windows
+        ("Guardar como", "guardar como"),  # Spanish Windows, and case-insensitively
+        ("Save As", "SAVE AS"),
+    ],
+)
+def test_an_owned_dialog_resolves_by_the_title_a_model_would_use(
+    dialog_title: str,
+    requested: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5.1(a) — before: `no top-level window matches 'Save As'` (the dialog is a *descendant*);
+    after: the title resolves to the dialog itself, in English and in Spanish.
+    """
+    dialog = _save_as_dialog(dialog_title)
+    notepad = _node("Window", "Untitled - Notepad", "Notepad", children=[dialog])
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(notepad))
+
+    hit = uia._find_window(requested)
+
+    assert hit.wrapper is dialog, "the title must resolve to the dialog, not to its owner"
+    assert hit.nested is True
+    assert uia._is_dialog(hit) is True
+
+
+def test_an_exact_dialog_title_beats_a_partial_window_title(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A dialog whose name *is* the request outranks a window that merely contains it."""
+    dialog = _save_as_dialog()
+    notepad = _node("Window", "Untitled - Notepad", children=[dialog])
+    other = _node("Window", "Report - Save As notes.txt")
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(other, notepad))
+
+    hit = uia._find_window("Save As")
+
+    assert hit.wrapper is dialog
+
+
+def test_the_owned_dialog_search_stops_at_its_documented_depth_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scan is bounded on purpose: a "dialog" deeper than the bound is a clean miss.
+
+    A miss is the honest answer — the model gets `target_missing` and its re-plan cue — and it costs
+    the search no more than the bound, so a wrong title can never spend the 8 s timeout.
+    """
+    deep: _FakeNode = _node("Window", "Save As")
+    for _level in range(uia._DIALOG_SEARCH_DEPTH + 1):
+        deep = _node("Pane", children=[deep])
+    notepad = _node("Window", "Untitled - Notepad", children=[deep])
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(notepad))
+
+    with pytest.raises(uia._TargetMissing):
+        uia._find_window("Save As")
+
+
+def test_a_missing_title_names_what_was_searched_and_is_not_an_unusable_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5.1(a) — before: a locator miss came back as "UIA is unusable" and ended the task;
+    after: an ordinary ``error`` with ``target_missing`` that names what was searched.
+
+    Both halves are asserted here: a wrong *name* is ``target_missing`` (recoverable, and never a
+    ``tree_unusable`` verdict), and its detail says what was searched so the model can re-plan.
+    """
+    notepad = _node("Window", "Untitled - Notepad")
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(notepad))
+
+    outcome = asyncio.run(uia.uia_tree("Guardar como"))
+
+    assert outcome.status == "error"
+    assert outcome.target_missing is True
+    assert outcome.tree_unusable is False, "a bad name is not evidence that the tree is unreadable"
+    assert "'Guardar como'" in outcome.summary
+    assert "1 top-level window(s)" in outcome.detail
+    assert "the dialogs inside them" in outcome.detail
+    assert "uia.list_windows" in outcome.detail
+
+
+def test_a_dialog_renders_the_field_that_finishes_the_task_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5.1(a) — before: the 200-line/6-deep budget never showed `Edit "File name:"`; after: it
+    is the first hoisted control, ahead of the file list's 52 column cells.
+    """
+    outcome = _render(_save_as_dialog(), monkeypatch, nested=True)
+
+    assert outcome.status == "ok"
+    assert outcome.data["dialog"] is True
+    lines = _lines(outcome)
+    assert lines[0].startswith('Window "Save As"'), lines[0]
+    # The field is the first hoisted control, ahead of the pickers, the buttons and the file list.
+    assert lines[1].startswith('  Edit "File name:" [1001]'), lines[:4]
+    # The listing's column cells are Edits too, and they are not hoisted: the head is a form.
+    assert not any("Date modified" in line for line in lines[1:6]), lines[:6]
+    # The raised depth floor is what makes the eight-pane walk reach the field at all: read as an
+    # ordinary window (depth 6) the same tree stops above it.
+    window_view = _lines(_render(_save_as_dialog(), monkeypatch, nested=False))
+    assert not any('Edit "File name:"' in line for line in window_view), window_view
+
+
+def test_the_model_actually_receives_the_file_name_field_of_a_dialog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of the chain: the observation the planner hands the model names the field.
+
+    Without the controls-first rendering the 500-character budget keeps the dialog's *chrome* (its
+    file-list column cells and header) and drops the field, which is the third measured cause of the
+    failed live save (node 5.1(a)).
+    """
+    outcome = _render(_save_as_dialog(), monkeypatch, nested=True)
+    payload: dict[str, object] = {
+        "status": outcome.status,
+        "summary": outcome.summary,
+        "data": dict(outcome.data),
+    }
+
+    rendered = planner_module._render(payload)
+
+    assert len(rendered) <= MAX_OBSERVATION_CHARS
+    parsed = json.loads(rendered)
+    assert any("File name" in line for line in parsed["data"]["lines"]), rendered
+    assert not any("Date modified" in line for line in parsed["data"]["lines"]), rendered
+
+
+# ------------------------------------------------------- GR-021: a listing is not a form
+#
+# The measured failure (node 5.1(a), third pass): the Save As dialog's own
+# `Edit "File name:" [1001]` was the first hoisted line and the model still aimed a write at
+# `System.ItemNameDisplay` — the *column cell* of the file list (and, on the real tree, its
+# sortable header). The leaf accepted the synthetic keys, answered `ok`, and kept nothing:
+# "wrote 8 character(s) … via type_keys", read back 4. The render now puts the whole listing last
+# behind a marker, and a listing cell is refused as a write target with the dialog's own field named
+# in the refusal.
+
+
+def test_a_dialogs_listing_is_rendered_last_behind_a_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: cells sat between the field and the buttons; after: one labelled block at the tail.
+
+    Three positions are asserted, not just their presence: the field comes first, the marker comes
+    after every form control, and nothing that is a field or a button follows the marker — which is
+    what makes a cell impossible to mistake for a place to type a name.
+    """
+    lines = _lines(_render(_save_as_dialog(), monkeypatch, nested=True))
+
+    field = next(
+        index for index, line in enumerate(lines) if 'Edit "File name:" [1001]' in line
+    )
+    marker = lines.index(uia._LISTING_MARKER)
+    first_cell = next(
+        index for index, line in enumerate(lines) if "System.ItemNameDisplay" in line
+    )
+    assert field < marker < first_cell, lines[:8]
+    # Everything after the marker is listing content at its real depth: no *hoisted* form line — the
+    # renderer prints form controls at exactly one indent level — can follow it.
+    hoisted = [
+        line for line in lines[marker:] if line.startswith("  ") and not line.startswith("   ")
+    ]
+    assert not hoisted, hoisted
+    assert not any('ComboBox "' in line for line in lines[marker:]), lines[marker:]
+    assert not any('Edit "File name:"' in line for line in lines[marker:]), lines[marker:]
+    # The listing keeps its real depths, and its container is part of the labelled block.
+    assert any('List "Items View"' in line for line in lines[marker:]), lines[marker:]
+
+
+def test_the_dialog_payload_reaches_the_model_with_the_field_ahead_of_every_cell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of the chain: whatever the 500-character budget keeps, the field precedes a cell."""
+    outcome = _render(_save_as_dialog(), monkeypatch, nested=True)
+    rendered = planner_module._render(
+        {"status": outcome.status, "summary": outcome.summary, "data": dict(outcome.data)}
+    )
+
+    assert len(rendered) <= MAX_OBSERVATION_CHARS
+    lines = json.loads(rendered)["data"]["lines"]
+    field = next(index for index, line in enumerate(lines) if "File name" in line)
+    for index, line in enumerate(lines):
+        if "System.ItemNameDisplay" in line or line == uia._LISTING_MARKER:
+            assert index > field, lines
+
+
+def test_a_write_to_a_listing_cell_is_refused_and_names_the_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: ``status="ok"``, ``wrote 8 character(s) … via type_keys``, nothing kept. Now: error.
+
+    The target is the automation id the live run used. On the real dialog it resolves to the
+    listing's sortable header (``SplitButton "Name"``); in this fixture the same id resolves the
+    same way, which is what makes "the write reports success and keeps nothing" reproducible
+    offline.
+    """
+    dialog = _save_as_dialog()
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(dialog, nested=True))
+
+    outcome = uia._set_text_job("Save As", "System.ItemNameDisplay", "direct_set.txt")
+
+    assert outcome.status == "error"
+    assert outcome.data["written"] is False
+    assert outcome.data["listingCell"] is True
+    resolved = outcome.data["resolved"]
+    assert isinstance(resolved, dict), resolved
+    assert resolved["automationId"] == "System.ItemNameDisplay"
+    assert 'Edit "File name:" [1001]' in outcome.detail, outcome.detail
+    assert "listing cell" in outcome.detail
+    assert outcome.summary == '"System.ItemNameDisplay" is a listing cell, not a form field'
+    # Nothing was focused and nothing was typed, anywhere in the dialog.
+    assert all(node.typed == 0 and node.value == "" for node in dialog.descendants()), (
+        "a write landed"
+    )
+    assert all(node.focused == 0 for node in dialog.descendants()), "a refusal must not focus"
+
+
+def test_a_listing_cell_with_an_ordinary_id_is_refused_through_its_container(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The shell id is one signal, not the rule: a cell is recognised by its ``List`` too."""
+    dialog = _save_as_dialog()
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(dialog, nested=True))
+
+    outcome = uia._set_text_job("Save As", "StatusColumn", "en curso")
+
+    assert outcome.status == "error"
+    assert "listing cell" in outcome.detail
+    assert 'Edit "File name:" [1001]' in outcome.detail
+
+
+def test_reading_a_listing_cell_is_still_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only *writing* is refused: a row's value is a legitimate read, verified like any other."""
+    dialog = _save_as_dialog()
+    cell = next(
+        node
+        for node in dialog.descendants()
+        if node.element_info.automation_id == "StatusColumn"
+    )
+    cell.value = "en curso"
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(dialog, nested=True))
+
+    outcome = uia._get_text_job("Save As", "StatusColumn")
+
+    assert outcome.status == "ok"
+    assert outcome.data["text"] == "en curso"
+
+
+def test_a_window_row_is_still_a_write_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard is a *dialog* rule: nothing changes for a window's list a task may act on."""
+    row = _node("ListItem", "hola.txt", "System.ItemNameDisplay")
+    root = _window([row])
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(root, nested=False))
+
+    outcome = uia._set_text_job("Fake Window", "System.ItemNameDisplay", "hola.txt")
+
+    assert outcome.status == "ok"
+    assert row.value == "hola.txt"
+
+
+def test_a_zero_area_control_is_refused_before_the_pointer_moves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """5.1(b) — before: clicking `TreeItem "Desktop" [] (0,0,0,0)` put the cursor at (0,0) and armed
+    the failsafe; after: an ``error`` naming the control and the rect, with no focus and no click.
+
+    The refusal is the fix for the *armed failsafe*: nothing focuses, nothing clicks, and the
+    pointer never learns about the empty rectangle.
+    """
+    empty = _node(
+        "TreeItem", "Desktop", rect=_FakeRect(left=0, top=0, right=0, bottom=0)
+    )
+    root = _window([empty, _node("Button", "OK")])
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(root, nested=False))
+
+    outcome = uia._click_job("Fake Window", "Desktop")
+
+    assert outcome.status == "error"
+    assert outcome.data["clicked"] is False
+    assert outcome.data["emptyRect"] is True
+    assert outcome.data["rect"] == {"left": 0, "top": 0, "right": 0, "bottom": 0}
+    assert '"Desktop"' in outcome.detail
+    assert "0x0" in outcome.detail
+    assert (empty.clicks, empty.focused, root.focused) == (0, 0, 0)
+
+
+def test_a_control_with_area_still_clicks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard must not refuse a real control: a 10x10 button is clicked once, after focusing."""
+    button = _node("Button", "OK")
+    root = _window([button])
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(root, nested=False))
+
+    outcome = uia._click_job("Fake Window", "OK")
+
+    assert outcome.status == "ok"
+    assert outcome.data["clicked"] is True
+    assert (button.clicks, root.focused) == (1, 1)
+
+
+# ------------------------------------------------------- GR-020 rider 1: exact-name tie-breaks
+#
+# The measured failure (node 5.1(a)): the Save As dialog carries ``Text "File name:"``
+# (``SaveDialogLabel``) *and* ``Edit "File name:" [1001]``, and the label comes first in tree order.
+# ``_find_control`` returned the first exact match, so ``uia.set_text`` typed into a label and
+# reported success, and the model's ``uia.get_text`` verify read the label back as the value.
+
+
+def test_an_exact_name_tie_prefers_the_control_that_holds_the_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: `_find_control(dialog, "File name:")` → the ``Text`` label; after: the ``Edit``.
+
+    The fixture is :func:`_save_as_dialog`, which is the measured shape: the label is a direct child
+    of the dialog (so it is first in breadth-first order) and the field is the real
+    ``Edit "File name:" [1001]``, eight panes down.
+    """
+    dialog = _save_as_dialog()
+
+    resolved = uia._find_control(dialog, "File name:")
+
+    assert resolved.element_info.control_type == "Edit", resolved.element_info
+    assert resolved.element_info.automation_id == "1001"
+
+
+def test_a_label_is_still_resolved_when_it_is_the_only_match() -> None:
+    """The preference is a tie-break, not a ban: a lone ``Text`` stays readable (and clickable)."""
+    label = _node("Text", "Status:", "StatusLabel")
+    root = _window([label])
+
+    assert uia._find_control(root, "Status:") is label
+
+
+def test_a_write_and_its_verify_read_the_same_element(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Before: the write hit the label (``type_keys``) and the verify read the label back — a write
+    and a check that agreed on the wrong element. After: one resolution, one element, one value.
+
+    Both halves are asserted, because "the right element was chosen" and "the value landed there"
+    are different facts: ``data["resolved"]`` is identical for the two calls, the ``Edit`` holds the
+    text, and the label was never touched.
+    """
+    dialog = _save_as_dialog()
+    label = next(
+        node
+        for node in dialog.descendants()
+        if node.element_info.automation_id == "SaveDialogLabel"
+    )
+    field = next(
+        node for node in dialog.descendants() if node.element_info.automation_id == "1001"
+    )
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(dialog, nested=True))
+
+    wrote = asyncio.run(uia.uia_set_text("Save As", "File name:", "direct_set.txt"))
+    read = asyncio.run(uia.uia_get_text("Save As", "File name:"))
+
+    assert wrote.status == "ok", wrote.detail
+    assert wrote.data["path"] == "set_edit_text"
+    assert wrote.data["resolved"] == {
+        "controlType": "Edit",
+        "name": "File name:",
+        "automationId": "1001",
+    }
+    assert read.status == "ok", read.detail
+    assert read.data["resolved"] == wrote.data["resolved"], "the verify read the written element"
+    assert read.data["text"] == "direct_set.txt"
+    assert field.value == "direct_set.txt"
+    assert (label.value, label.typed, label.focused) == ("", 0, 0), "the label was never touched"
+
+
+# ------------------------------------------------------------ GR-020 rider 2: the window spread
+#
+# The measured failure (node 5.1(b)): Explorer's 198-line tree reduced to 458 characters of
+# ``Window "File Explorer"``, three nested ``Pane "Ribbon"`` rows, ``ToolBar "Quick Access
+# Toolbar"`` and ``… (+192 more)`` — the address bar, the file list and "New folder" all past the
+# reduction. A window's lines are now spread across control classes, so the head is a sample of what
+# the window can do rather than one corner of its chrome.
+
+
+def _explorer_window() -> _FakeNode:
+    """An Explorer-shaped window: ribbon chrome first, then the parts a scenario needs.
+
+    The order copies the measured tree: the ribbon panes are the first thing in document order (that
+    is the defect), and the address band, the navigation tree, the items view and the command bar
+    come after them.
+
+    The navigation tree also carries the **degenerate** item the live run measured: a
+    ``TreeItem "Desktop"`` that reports ``(0,0,0,0)``. It is in this fixture on purpose — it was the
+    first thing every Explorer task clicked and it cost a charged action each time (node 5.1(b)) —
+    so the renderer's zero-area filter is asserted against the shape that produced the failure.
+    """
+
+    def _rows(count: int) -> list[_FakeNode]:
+        return [
+            _node("ListItem", f"sp6_51_folder_{index}", str(100 + index))
+            for index in range(count)
+        ]
+
+    ribbon: _FakeNode = _node(
+        "ToolBar",
+        "Quick Access Toolbar",
+        "1001",
+        children=[_node("Button", "New", "AppCommand"), _node("Button", "Undo", "AppCommand2")],
+    )
+    for level in range(3):
+        ribbon = _node("Pane", "Ribbon", f"RibbonDock{level}", children=[ribbon])
+    return _node(
+        "Window",
+        "File Explorer",
+        "",
+        rect=_FakeRect(left=-8, top=-8, right=1928, bottom=1058),
+        children=[
+            _node("Pane", "UIRibbonDockTop", "UIRibbonDockTop", children=[ribbon]),
+            _node(
+                "ToolBar",
+                "Address band root",
+                "AddressBandRoot",
+                children=[
+                    _node("Edit", "Address: Este equipo", "AddressEdit"),
+                    _node("Button", "Refresh", "RefreshButton"),
+                ],
+            ),
+            _node(
+                "Pane",
+                "Navigation",
+                "NavigationPane",
+                children=[
+                    _node(
+                        "Tree",
+                        "Navigation",
+                        "Treeview",
+                        children=[
+                            _node(
+                                "TreeItem",
+                                "Desktop",
+                                "",
+                                # The measured degenerate rectangle: (0,0) with no area at all.
+                                rect=_FakeRect(left=0, top=0, right=0, bottom=0),
+                            ),
+                            _node("TreeItem", "Este equipo", "0"),
+                            _node("TreeItem", "Escritorio", "1"),
+                        ],
+                    )
+                ],
+            ),
+            _node(
+                "Pane",
+                "Items View host",
+                "ItemsViewHost",
+                children=[
+                    _node("List", "Items View", "listview", children=_rows(40)),
+                ],
+            ),
+            _node(
+                "ToolBar",
+                "Command bar",
+                "CommandBar",
+                children=[
+                    _node("Button", "New folder", "NewFolderButton"),
+                    _node("MenuItem", "New", "NewMenuItem"),
+                    _node("Button", "Rename", "RenameButton"),
+                ],
+            ),
+        ],
+    )
+
+
+def test_a_window_tree_is_spread_across_control_classes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three ribbon panes can no longer crowd out the field, the rows and the buttons."""
+    outcome = _render(_explorer_window(), monkeypatch)
+
+    lines = _lines(outcome)
+    assert lines[0].startswith('Window "File Explorer"')
+    head = lines[1:7]
+    assert sum(1 for line in head if "Pane \"Ribbon\"" in line) <= 1, head
+    assert any('Edit "Address' in line for line in head), head
+    assert any("ListItem" in line for line in head), head
+    assert any('Button "' in line for line in head), head
+    # The spread is deterministic and repeats only once every class present has had a turn.
+    assert lines == _lines(_render(_explorer_window(), monkeypatch))
+
+
+def test_every_spread_class_is_one_of_the_rendered_ones() -> None:
+    """The mapping and the order cannot drift apart: an unmapped class would be silently dropped."""
+    assert set(uia._SPREAD_CLASS.values()) <= set(uia._SPREAD_ORDER)
+    assert uia._spread_class("SomethingNew") == "structure"
+
+
+def test_the_explorer_payload_carries_its_address_bar_and_its_file_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The end of the chain, inside the model's 500-character budget.
+
+    Before (measured, 2026-10-28): 458 characters of ribbon panes, a toolbar and ``… (+192 more)``.
+    After: the address bar, a folder row and a command-bar button survive the reduction, with the
+    ``… (+N more)`` tail still telling the model the tree continues.
+    """
+    outcome = _render(_explorer_window(), monkeypatch)
+    payload: dict[str, object] = {
+        "status": outcome.status,
+        "summary": outcome.summary,
+        "data": dict(outcome.data),
+    }
+
+    rendered = planner_module._render(payload)
+
+    assert len(rendered) <= MAX_OBSERVATION_CHARS
+    lines = json.loads(rendered)["data"]["lines"]
+    assert any("Address: Este equipo" in line for line in lines), rendered
+    assert any("sp6_51_folder_" in line for line in lines), rendered
+    assert any('Button "' in line for line in lines), rendered
+    assert sum(1 for line in lines if "Pane \"Ribbon\"" in line) <= 1, rendered
+    assert lines[-1].startswith("… (+"), rendered
+
+
+# --------------------------------------------- GR-023: a zero-area item is not an offer
+# The measured failure (node 5.1(b)): Explorer's navigation tree carries a degenerate
+# `TreeItem "Desktop"` that reports `(0,0,0,0)`. `uia.click` refused it correctly (3.2's guard from
+# the previous pass), but the model only learned that by trying, and the attempt cost a charged
+# action in every Explorer run. The renderer now leaves such an element out of the model-facing
+# lines, while the machine-readable record keeps it — and the click guard stays exactly as strict.
+
+
+def test_a_zero_area_tree_item_is_hidden_from_the_lines_but_kept_in_the_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GR-023 (c): the degenerate item is not rendered, is still in ``data``, and the count is said.
+
+    Three assertions, one per clause of the fix: no line offers it (`lines` is what the model reads
+    as the tree), `data["hiddenZeroArea"]` still carries it in the same compact format (the
+    machine-readable tree stays complete), and the summary — model-facing, always present — says how
+    many were hidden. The real controls around it are untouched.
+    """
+    outcome = _render(_explorer_window(), monkeypatch)
+
+    lines = _lines(outcome)
+    assert not any('"Desktop"' in line for line in lines), lines
+    hidden = outcome.data["hiddenZeroArea"]
+    assert isinstance(hidden, list), hidden
+    assert len(hidden) == 1, hidden
+    assert str(hidden[0]).strip() == 'TreeItem "Desktop" [] (0,0,0,0)', hidden
+    assert outcome.data["hiddenZeroAreaCount"] == 1
+    assert "zero-area item hidden" in outcome.summary, outcome.summary
+    # The evidence item is the *only* thing removed: the navigation rows beside it still render.
+    assert any('TreeItem "Escritorio"' in line for line in lines), lines
+
+    # And the end of the chain: the model's 500-character payload still fits and still says nothing
+    # about a clickable "Desktop" row inside `lines`.
+    rendered = planner_module._render(
+        {"status": outcome.status, "summary": outcome.summary, "data": dict(outcome.data)}
+    )
+    assert len(rendered) <= MAX_OBSERVATION_CHARS
+    body = json.loads(rendered)["data"]
+    assert not any('"Desktop"' in line for line in body["lines"]), rendered
+    assert "zero-area item" in json.loads(rendered)["summary"], rendered
+
+
+def test_a_zero_area_item_hidden_from_the_tree_is_still_refused_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The filter is a rendering rule, never a relaxation: 3.2's click guard still says no.
+
+    A model can still name the element itself (a guess, or a stale tree), and the answer must stay
+    the one that protects the pointer: an ``error`` naming the control and its rectangle, no focus
+    and no click.
+    """
+    root = _explorer_window()
+    monkeypatch.setattr(uia, "_find_window", lambda title: uia._Hit(root, nested=False))
+
+    outcome = uia._click_job("File Explorer", "Desktop")
+
+    assert outcome.status == "error"
+    assert outcome.data["clicked"] is False
+    assert outcome.data["emptyRect"] is True
+    assert outcome.data["rect"] == {"left": 0, "top": 0, "right": 0, "bottom": 0}
+    assert all(node.clicks == 0 and node.focused == 0 for node in root.descendants())
 
 
 @pytest.mark.parametrize(

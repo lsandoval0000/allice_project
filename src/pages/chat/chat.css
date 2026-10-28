@@ -261,6 +261,26 @@ body {
   outline-offset: 1px;
 }
 
+/* A task that never started (5.4 a). It sits outside the <details> so it is visible even when the
+   step log is collapsed — it is the answer to the person's click, not history. */
+.task-panel__refusal {
+  margin: 0 0 4px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  color: var(--text);
+}
+
+.task-panel__refusal-heading {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.task-panel__refusal-detail {
+  overflow-wrap: anywhere;
+}
+
 .task-panel__footer {
   margin: 8px 0 0;
   color: var(--text-muted);
@@ -357,6 +377,21 @@ body {
   letter-spacing: 0.02em;
 }
 
+/* A sent row's tag: the same text can be a chat message or a control task, and the person must be
+   able to tell which without opening the panel. */
+.message__kind {
+  align-self: flex-start;
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.message__kind--warn {
+  color: var(--warning);
+}
+
 .message--error {
   border-color: color-mix(in srgb, #f7768e 45%, transparent);
   background: color-mix(in srgb, #f7768e 9%, var(--surface));
@@ -376,9 +411,9 @@ body {
 .composer {
   display: grid;
   grid-template-areas:
-    "input send"
-    "hint hint";
-  grid-template-columns: minmax(0, 1fr) auto;
+    "input send task"
+    "footer footer footer";
+  grid-template-columns: minmax(0, 1fr) auto auto;
   gap: 8px 10px;
   padding: 12px 20px 14px;
   border-top: 1px solid var(--border);
@@ -406,10 +441,30 @@ body {
 }
 
 .composer__hint {
-  grid-area: hint;
   margin: 0;
   color: var(--text-muted);
   font-size: 11.5px;
+}
+
+/* Hint and the task-availability reason share one row: the reason only appears when the action
+   is disabled, and it is the whole point of that state. */
+.composer__footer {
+  grid-area: footer;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+
+.composer__task-state {
+  margin: 0;
+  color: var(--warning);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.composer__task-state[hidden] {
+  display: none;
 }
 
 .button {
@@ -427,6 +482,24 @@ body {
 
 .button:hover {
   background: var(--accent);
+}
+
+/* The task action is secondary: same row as Send, quieter surface, and never the default. */
+.button--task {
+  grid-area: task;
+  border-color: var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.button--task:hover:not(:disabled) {
+  background: var(--border);
+}
+
+.button--task:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .composer__input:focus-visible,

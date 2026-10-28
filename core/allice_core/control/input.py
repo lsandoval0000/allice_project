@@ -4,8 +4,11 @@
 :class:`pyautogui.FailSafeException` as soon as the cursor touches a screen corner, and that is the
 only thing that can stop a runaway click without a second process. It is therefore re-asserted on
 every lazy load and never exposed as a switch: a triggered failsafe comes back as
-``Observation(status="aborted")`` carrying :data:`FAILSAFE_ABORT_DETAIL`, which the Permissions tab
-copy quotes and the planner reads as "a person grabbed the machine", not as a bug.
+``Observation(status="aborted")`` carrying :data:`FAILSAFE_ABORT_MESSAGE` — the frozen
+:data:`FAILSAFE_ABORT_DETAIL` prefix plus :data:`FAILSAFE_ABORT_HINT` — which the Permissions tab
+copy quotes and the planner reads as "a person grabbed the machine", not as a bug. The hint is
+deliberate (GR-018): a pointer parked in a corner is the one abort the person can undo in a second,
+and a detail that names only the corner leaves them guessing.
 
 **ASCII is typed, everything else is pasted.** ``pyautogui.write`` drives the keyboard mapping and
 cannot produce any character outside it, so ``"ñandú"`` would arrive as garbage or raise. Any text
@@ -45,6 +48,8 @@ __all__ = [
     "BUTTONS",
     "CAPABILITIES",
     "FAILSAFE_ABORT_DETAIL",
+    "FAILSAFE_ABORT_HINT",
+    "FAILSAFE_ABORT_MESSAGE",
     "PYAUTOGUI_PAUSE",
     "click_at",
     "hotkey",
@@ -59,9 +64,21 @@ logger = logging.getLogger(__name__)
 #: declares this set and the gate asks ``permissions.computerControl`` about it.
 CAPABILITIES: Final[frozenset[Capability]] = frozenset({"input.send"})
 
-#: What a triggered failsafe is reported as. Exported because the Permissions tab copy quotes it
-#: (node 3.3 c) and the text must not drift between the observation and the settings page.
+#: The stable first half of a triggered failsafe's detail. Frozen on purpose: the Permissions tab
+#: copy quotes it (node 3.3 c) and a person learned to read it, so the hint below is *appended* to
+#: it rather than replacing it — the observation, the panel and the settings page all build on
+#: this one value and never hold a second, driftable copy of the sentence.
 FAILSAFE_ABORT_DETAIL: Final = "mouse failsafe triggered (cursor in a screen corner)"
+
+#: The actionable half: the single abort a person can undo in a second. Branch 4's live run lost a
+#: click to a pointer parked at ``(0, 0)`` and the observation named the corner but not the escape
+#: (GR-018), so the detail says what to do instead of leaving the operator to infer it.
+FAILSAFE_ABORT_HINT: Final = "move the pointer away from a screen corner and retry"
+
+#: What an aborted observation actually carries: prefix and hint assembled once, here. This is the
+#: string the observation, the task panel and any settings copy read — one source of truth, so a
+#: reworded hint cannot leave a stale second copy behind.
+FAILSAFE_ABORT_MESSAGE: Final = f"{FAILSAFE_ABORT_DETAIL} — {FAILSAFE_ABORT_HINT}"
 
 #: pyautogui's inter-action pause, lowered from its 0.1 s default: SendInput already serialises
 #: events, and 0.1 s per action makes a ten-tab task feel broken.
@@ -176,6 +193,11 @@ async def hotkey(*keys: str) -> Observation:
     ``hotkey("ctrl", "s")`` is one keyboard event pair, not two presses: that is what makes it
     usable for accelerators. Keys are pyautogui's names (``ctrl``, ``shift``, ``alt``, ``enter``,
     ``f5``, single characters…).
+
+    Key *names* are not secrets, so they reach the audit trail in the clear (``{"keys": ["ctrl",
+    "s"]}``): a keystroke row that reads ``"[redacted]"`` cannot be audited, which is what the
+    measured live run showed (node 5.1, defect 5). The text :func:`type_text` types is the opposite
+    case and stays masked, because it may be a password.
     """
     try:
         chord = _chord(keys)
@@ -206,8 +228,9 @@ async def type_text(text: str) -> Observation:
 async def _run(summary: str, job: Callable[[], Mapping[str, object]]) -> Observation:
     """Run one blocking input action off the loop and turn every outcome into an ``Observation``.
 
-    A failsafe trigger is ``aborted`` with :data:`FAILSAFE_ABORT_DETAIL`; any other exception is an
-    ``error`` whose detail is redacted; a success carries the job's own data plus how long it took.
+    A failsafe trigger is ``aborted`` with :data:`FAILSAFE_ABORT_MESSAGE`; any other exception is
+    an ``error`` whose detail is redacted; a success carries the job's own data plus how long it
+    took.
     """
     started = time.perf_counter()
     try:
@@ -221,7 +244,7 @@ async def _run(summary: str, job: Callable[[], Mapping[str, object]]) -> Observa
             return Observation(
                 status="aborted",
                 summary="input aborted by the mouse failsafe",
-                detail=FAILSAFE_ABORT_DETAIL,
+                detail=FAILSAFE_ABORT_MESSAGE,
                 data={"failsafe": True},
             )
         logger.debug("input action %r failed", summary, exc_info=True)

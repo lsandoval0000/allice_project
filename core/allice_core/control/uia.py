@@ -29,6 +29,54 @@ pretending it cancelled anything.
 control and a timed-out call all come back as an ``Observation`` whose detail is redacted by
 :func:`allice_core.control.redact.redact_text`.
 
+**A title is resolved against windows *and* the dialogs inside them.** A modal dialog is an owned
+window, and in the UIA tree it is a *descendant* of the window that owns it. Measured live on
+2026-10-28: after Notepad's ``ctrl+s`` the Save As dialog was on screen and focused, yet
+``Desktop.windows()`` listed 14 top-level windows and none of them was it, while the Notepad
+wrapper's own tree carried ``Window "Save As"`` as its second line. :func:`_find_window` therefore
+resolves in four steps — top-level exact, descendant exact, top-level substring, descendant
+substring — and the descendant walk (which only runs when nothing matched at the top level) is
+bounded by :data:`_DIALOG_SEARCH_DEPTH` and :data:`_DIALOG_SCAN_LIMIT`. A dialog is then rendered
+with its own, larger budget and its editable controls first, because a file dialog's
+``Edit "File name"`` sits below the chrome that is drawn above it (see :func:`_dialog_lines`).
+
+**A window is rendered as a spread, a dialog as a form.** The two shapes answer two different
+questions. A dialog is asked "where do I write?", so its fields come first; measured live, its
+``Edit "File name:"`` sits under an address bar, a navigation tree and 52 column cells, and head-
+first document order lost it. A window is asked "what can I do here?", so its lines are spread
+across control classes — one form field, one list row, one actionable control, then one piece of
+static/toolbar text and one of the window's own structure — because Explorer's 198-line tree opened
+with three nested ribbon panes and its address bar, file list and buttons never reached the model at
+all (see :func:`_window_lines`).
+
+**In a dialog, a listing is not a form.** Fields first is not enough on its own: measured live on
+2026-10-28, the Save As dialog's own ``Edit "File name:" [1001]`` was the first hoisted line and the
+model still aimed ``uia.set_text`` at ``System.ItemNameDisplay`` — a *column cell* of the file list,
+which accepted the synthetic keystrokes, answered ``ok`` and kept nothing. Two guards now hold at
+once (GR-021): the dialog's listing subtree is rendered **last**, behind an explicit
+:data:`_LISTING_MARKER` line, so a reader cannot mistake a cell for a field; and
+:func:`_set_text_job` refuses a listing cell outright when the same dialog exposes a real field,
+naming the field and its automation id in the detail (see :func:`_is_listing_cell`). Reading a
+listing cell stays legitimate — ``uia.get_text`` is how a model checks what a row says.
+
+**A name that matches two controls resolves to the one that holds a value.** A file dialog labels
+its field ``Text "File name:"`` *and* names the field ``Edit "File name:" [1001]``; tree order puts
+the label first, and returning it made a write land in a label and a verify read the label back as
+the value (see :func:`_find_control`).
+
+**A control with no area is not an offer.** Explorer's navigation tree carries a degenerate
+``TreeItem "Desktop"`` that reports ``(0,0,0,0)``; it was the first thing every Explorer task
+clicked, because it read like a real row and it was the first line of the tree. :func:`_tree_job`
+now leaves any element with a zero-width or zero-height rectangle out of the model-facing lines
+(GR-023) — the machine-readable list stays complete in ``data["hiddenZeroArea"]``, and
+:func:`_click_job` still refuses one resolved by name, because a name can be asked for directly.
+
+**A locator that matched nothing is not an unreadable window.** The two failures look alike in
+``status="error"`` but mean opposite things to a planner: a wrong *name* is the model's own mistake
+and is answered with a normal ``Observation(target_missing=True)`` it can re-plan around, while a
+tree that exists but has nothing in it sets ``tree_unusable`` — the signal the grounding policy
+reads. Conflating them meant one mistyped window name ended a task (measured, node 5.1(a)).
+
 Units: every rectangle is a **physical** pixel, in screen coordinates, exactly as UIA reports it.
 ``control/__init__.py`` has already made the process per-monitor DPI aware before this module is
 imported, which is what keeps those numbers comparable with the input and capture layers.
@@ -42,14 +90,17 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Final, TypedDict
 
 from allice_core.control.redact import redact_text
 from allice_core.control.registry import Observation
 
 __all__ = [
+    "DIALOG_TREE_DEPTH",
+    "DIALOG_TREE_LINES",
     "MAX_TREE_DEPTH",
     "MAX_TREE_LINES",
     "UIA_TIMEOUT_DETAIL",
@@ -85,6 +136,28 @@ MAX_TREE_DEPTH: Final = 6
 #: Longest quoted name or automation id in one tree line.
 MAX_FIELD_CHARS: Final = 80
 
+#: A dialog's own tree budget, deliberately **larger** than a window's. Measured live 2026-10-28:
+#: Notepad's Save As is a descendant of the Notepad wrapper, and its ``Edit "File name"`` sits below
+#: the chrome a file dialog draws above it — a dialog read as an ordinary window loses the field
+#: that finishes the task. ``uia_tree``'s ``max_lines``/``max_depth`` are *floors* for a dialog,
+#: never a ceiling: a caller may ask for more, never for less.
+DIALOG_TREE_LINES: Final = 400
+DIALOG_TREE_DEPTH: Final = 10
+
+#: Control types a *nested* dialog can present as in the UIA tree: a Win32/common dialog is a
+#: ``Window``, a WinUI one can be a ``Dialog``, and an owned popup is sometimes wrapped in a
+#: ``Pane``. Only these are candidates for "this title names a dialog inside a window".
+_DIALOG_TYPES: Final = frozenset({"Window", "Dialog", "Pane"})
+
+#: How far below a top-level window the owned-dialog search looks. A modal dialog is a child (or a
+#: grandchild, under the titled wrapper that hosts it) of the window that owns it.
+_DIALOG_SEARCH_DEPTH: Final = 4
+
+#: How many elements one owned-dialog search may visit across *all* top-level windows. UIA
+#: enumeration is a COM round trip per container, and this search only runs when a title matched
+#: nothing at the top level — the bound keeps a wrong window name from spending the 8 s timeout.
+_DIALOG_SCAN_LIMIT: Final = 1200
+
 #: Container control types. An unnamed container with no automation id is *collapsed*: it spends no
 #: line of the budget and its children are rendered at its own depth, so a corridor of anonymous
 #: panes cannot crowd the controls a planner needs to see.
@@ -107,6 +180,94 @@ _INTERACTIVE_TYPES: Final = frozenset(
         "TreeItem",
     }
 )
+
+#: Control types that hold a value a planner may have to write. Hoisted to the head of a dialog's
+#: rendering (before even the buttons) because the field that finishes a save or a rename is one of
+#: these, and the model's observation is bounded.
+_EDITABLE_TYPES: Final = frozenset({"ComboBox", "Document", "Edit"})
+
+#: Of the editable types, the ones a model *types into*. Ranked above the choosers: an ``Edit`` is
+#: where a path lands, while a ``ComboBox`` is a picker (and the address bar is a ``ComboBox`` whose
+#: own ``Edit`` is the real field). Both stay in the head; this only decides their order, which
+#: decides what survives when the observation is reduced.
+_TYPED_EDITABLE_TYPES: Final = frozenset({"Document", "Edit"})
+
+#: Containers that *browse* rather than *ask*: a file dialog's listing (and a navigation tree) is a
+#: pile of rows, and every row is made of controls that look editable. Measured on the real Save As
+#: dialog (2026-10-28): 52 ``Edit`` column cells named ``Name``/``Date modified``/``Type``/``Size``
+#: live under ``Pane "Shell Folder View" [listview] → List "Items View"``, and hoisting them buried
+#: the one field that finishes the task. Anything below one of these stays in the tree, at its own
+#: depth, and is never hoisted to the head (GR-020); since GR-021 a dialog's whole listing — the
+#: containers *and* their cells — is rendered last, behind :data:`_LISTING_MARKER`.
+_LISTING_TYPES: Final = frozenset({"DataGrid", "List", "Table", "Tree"})
+
+#: Elements that **are** a row of a listing whatever holds them, so no ancestry walk is needed to
+#: tell them from a field. ``TreeItem`` is here for the same reason a ``List`` is a listing: a
+#: navigation tree is a place to click, never a place to write a file name.
+_LISTING_ITEM_TYPES: Final = frozenset({"DataItem", "ListItem", "TreeItem"})
+
+#: The automation-id namespace the Windows shell gives its property (column) cells. Measured live on
+#: the Save As dialog 2026-10-28: the column header is
+#: ``SplitButton "Name" [System.ItemNameDisplay]`` and every file row's name cell is
+#: ``Edit "Name" [System.ItemNameDisplay]`` — the automation id the live run aimed a write at, which
+#: is exactly the cell this constant exists to recognise.
+_SHELL_CELL_ID_PREFIX: Final = "System."
+
+#: How far up a control's ancestry the listing check climbs. A cell sits two or three levels below
+#: its ``List`` in every file dialog measured; the bound keeps a pathological tree from spending a
+#: chain of COM round trips on one write. The walk also stops at the first window or dialog.
+_LISTING_ANCESTRY_DEPTH: Final = 10
+
+#: The line that separates a dialog's own form from the listing below it (GR-021). Short on
+#: purpose — 24 characters survive the planner's tighter reduction rungs — and imperative, because a
+#: model that reads it must not conclude that a cell under it is a field it can type a name into.
+_LISTING_MARKER: Final = "# listing (not fields):"
+
+#: Types that describe rather than hold a value. On an exact-name tie they lose to a writable
+#: control (GR-020 rider 1): a file dialog labels its field ``Text "File name:"`` and *also* names
+#: the field itself ``Edit "File name:" [1001]``, and the first one in tree order is the label. The
+#: measured consequence (node 5.1(a)) was a write that reported success into a label and a verify
+#: step that read the label back as if it were the value.
+_STATIC_TYPES: Final = frozenset({"Static", "Text"})
+
+#: The classes a **window's** lines are spread across (GR-020 rider 2), and the order one of each is
+#: shown before any class repeats. Document order is what buried Explorer: its 198-line tree begins
+#: with three nested ``Pane "Ribbon"`` rows and a ``ToolBar``, so the head the observation budget
+#: kept was chrome, and the address bar, the file list and every button sat behind
+#: ``… (+192 more)``. Spreading gives the model one row of each kind per pass: the address bar or
+#: another form field, a list row, an actionable control, static/toolbar text, then the window's own
+#: structure. The classes a scenario can *act* on come first because only ~5 rows survive the
+#: 500-character observation; chrome is what the tail is for. Dialogs do **not** use this — a dialog
+#: is a form and keeps :func:`_dialog_lines`' fields-first rendering.
+_SPREAD_ORDER: Final = ("field", "item", "action", "text", "structure")
+
+#: Which class one control type belongs to. Anything unlisted (an anonymous-turned-named ``Pane``, a
+#: ``Group``, an unknown type) is ``structure``: it is context, and one line of it per pass is
+#: enough. ``TreeItem`` is structure too — a navigation tree is chrome next to the file list a
+#: scenario needs, and the rows that matter are the ``ListItem``/``DataItem`` ones.
+_SPREAD_CLASS: Final = {
+    **dict.fromkeys(_EDITABLE_TYPES, "field"),
+    **dict.fromkeys(("DataItem", "ListItem"), "item"),
+    **dict.fromkeys(
+        ("Header", "HeaderItem", "MenuBar", "Static", "Text", "TitleBar", "ToolBar"), "text"
+    ),
+    **dict.fromkeys(
+        (
+            "Button",
+            "CheckBox",
+            "Hyperlink",
+            "Menu",
+            "MenuItem",
+            "RadioButton",
+            "SplitButton",
+            "TabItem",
+        ),
+        "action",
+    ),
+}
+
+
+
 
 #: ``COINIT_APARTMENTTHREADED``: the apartment comtypes/pywinauto expect on a worker thread.
 _COINIT_APARTMENTTHREADED: Final = 0x2
@@ -134,7 +295,26 @@ class WindowInfo(TypedDict):
 
 
 class _TargetMissing(RuntimeError):
-    """No window or control matched what the caller asked for (never reaches the planner)."""
+    """No window or control matched what the caller asked for (never reaches the planner).
+
+    This is a *recoverable* failure: the model named something that is not on the desktop. It is
+    reported as ``target_missing``, which the observation policy deliberately does **not** read as
+    an unreadable window (see the module docstring).
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class _Hit:
+    """What a title resolved to, and where it was found.
+
+    ``nested`` is the part that matters to the tree renderer: an element found *inside* another
+    window is a dialog (that is the only reason this module looks below the top level), and a
+    dialog is rendered with its own budget and its editable controls first.
+    """
+
+    wrapper: Any
+    nested: bool
+
 
 
 #: Characters ``type_keys`` reads as a modifier or the start of a key name, and that therefore have
@@ -282,19 +462,37 @@ async def uia_tree(
     max_lines: int = MAX_TREE_LINES,
     max_depth: int = MAX_TREE_DEPTH,
 ) -> Observation:
-    """Render one window's UIA tree as ``ControlType "name" [auto_id] (x,y,w,h)`` lines.
+    """Render one window's (or dialog's) UIA tree as ``ControlType "name" [auto_id] (x,y,w,h)``.
 
     Args:
-        window: The window's title — case-insensitive, exactly or as a substring.
-        max_lines: Line budget (node 3.2 b's 200). A tree that would be longer is cut and flagged.
-        max_depth: Levels below the window that are expanded (3.2 b's 6).
+        window: The window's title — case-insensitive, exactly or as a substring. A title that
+            names a dialog owned by a window resolves to that dialog (see the module docstring):
+            ``"Save As"`` and ``"Guardar como"`` both reach the dialog that ``ctrl+s`` opened.
+        max_lines: Line budget (node 3.2 b's 200). **A floor for a dialog**, which gets
+            :data:`DIALOG_TREE_LINES` when that is larger: a dialog read as a window loses the field
+            that finishes the task. A tree that would be longer is cut and flagged.
+        max_depth: Levels below the window that are expanded (3.2 b's 6). Also a floor for a dialog
+            (:data:`DIALOG_TREE_DEPTH`).
 
     Returns:
         ``Observation(status="ok")`` with ``data["lines"]``, ``data["lineCount"]``,
-        ``data["truncated"]`` and ``data["window"]`` (the title actually resolved).
+        ``data["truncated"]`` and ``data["window"]`` (the title actually resolved), plus
+        ``data["dialog"] is True`` when the title named a dialog. A dialog's ``lines`` put its
+        editable controls first, then the other actionable controls, then the remaining structure; a
+        window's ``lines`` are spread across control classes, one of each before any class repeats
+        (:func:`_window_lines`), so an actionable control and the address bar cannot be crowded out
+        by chrome.
+
         ``tree_unusable`` is set when the tree has fewer than three lines or not one named control,
-        which is the signal the grounding policy reads (node 4.2). A window that does not exist is
-        ``status="error"`` with the reason — never an exception.
+        which is the signal the grounding policy reads (node 4.2). A title that matches nothing is
+        ``status="error"`` with ``target_missing`` set — an ordinary error the model can re-plan
+        around, never an exception and never an unusable-tree verdict.
+
+        Elements with no area are not rendered (GR-023): ``data["lines"]`` holds only controls a
+        click can land on, ``data["hiddenZeroArea"]`` lists the ones that were left out (in the same
+        line format, so the record stays complete), and ``summary`` says how many there were. The
+        ``lines`` count and ``tree_unusable`` are computed after that filter, because a tree whose
+        only named element is degenerate has nothing to act on.
     """
     lines = max(1, int(max_lines))
     depth = max(0, int(max_depth))
@@ -312,10 +510,22 @@ async def uia_set_text(window: str, control: str, text: str) -> Observation:
     custom-drawn field), and it types at the caret, so it appends rather than replaces. Which path
     ran is reported in ``data["path"]`` — node 3.2 c requires that record rather than a claim.
 
+    A target that is a **listing cell** of the dialog — a row, a column cell, or a shell property
+    cell like ``System.ItemNameDisplay`` — is refused with ``status="error"`` when the dialog
+    exposes a real field, and the detail names the field to write into instead (GR-021, see
+    :func:`_is_listing_cell`). The refusal exists because such a write *reports* success and keeps
+    nothing: the leaf accepts synthetic keys without holding a value.
+
     Args:
         window: The window's title (exactly or as a substring, case-insensitive).
-        control: The control's automation id, exact name, or a substring of its name.
+        control: The control's automation id, exact name, or a substring of its name. On an exact
+            name shared by several controls, the one that holds a value wins (see
+            :func:`_find_control`), so a label and its field are never confused.
         text: The text to write. Not clipped: a document is allowed to be long.
+
+    Returns:
+        ``Observation(status="ok")`` with ``data["path"]`` and ``data["resolved"]`` — or the listing
+        refusal described above, which wrote nothing and says so.
     """
     return await _run(
         f"write into {control!r} in {window!r}",
@@ -328,6 +538,8 @@ async def uia_get_text(window: str, control: str) -> Observation:
 
     The ValuePattern is tried first (what an ``Edit``/``Document`` exposes), then the accessible
     name, which is what a button or a menu item has. An unreadable control is ``status="error"``.
+    ``data["resolved"]`` reports the element that was read, resolved by the same function
+    :func:`uia_set_text` uses — which is what keeps a write and its verification on one element.
     """
     return await _run(
         f"read {control!r} in {window!r}",
@@ -342,6 +554,14 @@ async def uia_click(window: str, control: str) -> Observation:
     substring — the pair ``(window, control)`` is the locator the planner's tool schema carries
     (node 3.6's ``{window, control}`` example). ``data["rect"]`` is where the click landed, in
     physical pixels, so a mis-click is diagnosable from the audit row.
+
+    A control whose rectangle has **no area** is refused before anything is touched: clicking it
+    would put the pointer on the box's origin — measured live on 2026-10-28, a
+    ``TreeItem "Desktop" [] (0,0,0,0)`` moved the cursor to ``(0,0)``, which armed pyautogui's
+    failsafe and aborted the *next* input call. The refusal is an ``error`` naming the control and
+    its rectangle, with no pointer movement and no click. :func:`uia_tree` no longer offers such an
+    element (GR-023), so this guard is for a name the model supplies on its own — a guess, or a
+    stale tree — and it stays exactly as strict as it was.
     """
     return await _run(
         f"click {control!r} in {window!r}",
@@ -373,7 +593,15 @@ async def _run(
         )
     except _TargetMissing as exc:
         reason = str(exc)
-        return Observation(status="error", summary=reason, detail=redact_text(reason))
+        # A locator that matched nothing is the model's mistake, not a window it cannot read:
+        # `target_missing` is what keeps the observation policy from grounding (or ending) a task
+        # over a mistyped title.
+        return Observation(
+            status="error",
+            summary=reason,
+            detail=redact_text(reason),
+            target_missing=True,
+        )
     except Exception as exc:  # a COM failure is data, never a crash in the planner
         logger.debug("UIA call %r failed", summary, exc_info=True)
         return Observation(
@@ -414,20 +642,108 @@ def _windows_job() -> Observation:
 
 
 def _tree_job(window: str, max_lines: int, max_depth: int) -> Observation:
-    """Render the tree of ``window`` within the line and depth budgets."""
-    wrapper = _find_window(window)
+    """Render the tree of ``window`` within the line and depth budgets.
+
+    A title that resolved to a dialog is rendered by :func:`_dialog_lines`: with its own, larger
+    budget and its form fields first (the reasons are in that function's docstring).
+
+    Elements with **no area** are left out of the rendered lines (GR-023): a zero-width or
+    zero-height rectangle is not a click target, and offering one is what made the degenerate
+    ``TreeItem "Desktop"`` the first thing every Explorer task tried (measured, node 5.1(b)). They
+    are not lost — ``data["hiddenZeroArea"]`` lists them exactly as the tree would have rendered
+    them, so the machine-readable tree stays complete — and the summary says how many were hidden.
+    The root line is always kept: it is the window itself, and a window that reports no area is a
+    fact about the window, not a target.
+    """
+    hit = _find_window(window)
+    wrapper = hit.wrapper
     title = _text_of(wrapper, "window_text") or window
-    root = wrapper.element_info
-    lines: list[str] = [_line(root, 0)]
-    # Only *descendants* count as content: a window that shows its own title and nothing inside is
-    # exactly the custom-drawn case the grounding policy exists for (node 4.2).
-    named = 0
+    dialog = _is_dialog(hit)
+    line_budget = max(max_lines, DIALOG_TREE_LINES) if dialog else max_lines
+    depth_budget = max(max_depth, DIALOG_TREE_DEPTH) if dialog else max_depth
+    walked = _entries(wrapper, line_budget=line_budget, depth_budget=depth_budget)
+
+    root, *rest = walked.entries
+    hidden = [entry for entry in rest if not _has_area(entry[0])]
+    visible = [root, *(entry for entry in rest if _has_area(entry[0]))]
+    lines = _dialog_lines(visible) if dialog else _window_lines(visible)
+    # Named *visible* controls: a tree whose only named element was a degenerate one has nothing the
+    # model can act on, so it is exactly as unusable as an empty one (node 4.2 reads the flag). The
+    # root is excluded, exactly as the walk used to exclude it: a window is always named after
+    # itself, and counting it would make "one child, no name" look usable.
+    named = sum(
+        1
+        for info, _depth, _listed in visible[1:]
+        if str(getattr(info, "name", "") or "").strip()
+    )
+    unusable = len(lines) < 3 or named == 0
+    summary = f'{len(lines)} UIA lines from "{title}"'
+    if dialog:
+        summary += " (dialog: form fields first)"
+    if walked.truncated:
+        summary += f" (cut at {line_budget} lines)"
+    if hidden:
+        # One short suffix (~24 characters) rather than a rendered line: it rides inside the summary
+        # the payload already carries, so saying how many were hidden can never displace a control
+        # from ``lines`` — which is what "if it fits the payload" has to mean here.
+        summary += f" ({len(hidden)} zero-area item{'s' if len(hidden) != 1 else ''} hidden)"
+    data: dict[str, object] = {
+        "window": title,
+        "lines": lines,
+        "lineCount": len(lines),
+        "truncated": walked.truncated,
+    }
+    if hidden:
+        # The complete tree, in the same compact format: nothing is dropped from the record, only
+        # from the lines the model is invited to click on.
+        data["hiddenZeroArea"] = [_line(info, depth) for info, depth, _listed in hidden]
+        data["hiddenZeroAreaCount"] = len(hidden)
+    if dialog:
+        data["dialog"] = True
+    return Observation(
+        status="ok",
+        summary=summary,
+        data=data,
+        tree_unusable=unusable,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Walk:
+    """What one bounded depth-first walk of a window's tree collected."""
+
+    #: ``(element_info, depth, listed)`` in document order, the root first.
+    entries: list[tuple[Any, int, bool]]
+    #: Whether the walk stopped at the line budget rather than at the end of the tree.
+    truncated: bool
+
+
+def _entries(root: Any, *, line_budget: int, depth_budget: int) -> _Walk:
+    """Walk ``root``'s descendants in document order inside the line and depth budgets.
+
+    Each entry is ``(element_info, depth, listed)``: the element, its depth below ``root`` (which is
+    0), and whether it lives inside a listing subtree (:data:`_LISTING_TYPES`). ``root`` is the
+    wrapper to walk (its ``children()`` is what pywinauto enumerates); its own ``element_info`` is
+    the first entry. The *element* is kept rather than a rendered line, because a dialog is
+    reordered before anything is formatted — a reordered string would have to re-parse its own
+    indentation.
+
+    Anonymous containers are collapsed (they spend no line and their children take their depth), and
+    only descendants are content: a window that shows its own title and nothing inside is exactly
+    the custom-drawn case the grounding policy exists for (node 4.2).
+
+    The walk deliberately does not decide what is *renderable*: zero-area elements are collected
+    like any other and filtered by :func:`_tree_job`, which is also where ``tree_unusable`` is
+    computed — a count of named entries taken here would include the degenerate ones the model never
+    sees.
+    """
+    entries: list[tuple[Any, int, bool]] = [(root.element_info, 0, False)]
     truncated = False
 
-    def walk(node: Any, depth: int) -> None:
+    def walk(node: Any, depth: int, listed: bool) -> None:
         """Depth-first, document order; a hit budget stops the whole walk."""
-        nonlocal named, truncated
-        if depth > max_depth or truncated:
+        nonlocal truncated
+        if depth > depth_budget or truncated:
             return
         try:
             children = node.children()
@@ -435,44 +751,156 @@ def _tree_job(window: str, max_lines: int, max_depth: int) -> Observation:
             logger.debug("could not enumerate a container's children", exc_info=True)
             return
         for child in children:
-            if len(lines) >= max_lines:
+            if len(entries) >= line_budget:
                 truncated = True
                 return
             info = child.element_info
             name = str(getattr(info, "name", "") or "").strip()
             automation_id = str(getattr(info, "automation_id", "") or "").strip()
-            control_type = str(getattr(info, "control_type", "") or "")
+            control_type = _control_type(info)
             if not name and not automation_id and control_type in _CONTAINER_TYPES:
                 # Collapse: an anonymous pane spends no line, its children take its depth.
-                walk(child, depth)
+                walk(child, depth, listed)
                 continue
+            entries.append((info, depth, listed))
+            walk(child, depth + 1, listed or control_type in _LISTING_TYPES)
+
+    walk(root, 1, False)
+    return _Walk(entries=entries, truncated=truncated)
+
+
+def _window_lines(entries: list[tuple[Any, int, bool]]) -> list[str]:
+    """A window's lines as a **spread**: one of each class before any class repeats.
+
+    Document order is the wrong reduction for a window, and Explorer is the measured proof (node
+    5.1(b)): its 198-line tree opens with three nested ``Pane "Ribbon"`` rows and a ``ToolBar``, so
+    the head the 500-character observation kept was ribbon chrome and the address bar, the file list
+    and every ``Button``/``MenuItem`` were behind ``… (+192 more)``. The model then clicked blind
+    and spent its budget doing it.
+
+    The spread keeps the window's own line first, then takes one line from each class in
+    :data:`_SPREAD_ORDER` per pass: a form field, a list row, an actionable control, static/toolbar
+    text, and the window's structure. What survives the planner's budget is therefore a *sample of
+    the window's capabilities* rather than one corner of its chrome.
+
+    Real depths are kept — the indentation is the only hierarchy the model gets, and a spread line
+    may therefore be printed before its parent, which is the price of not spending the first slot on
+    chrome. The line count is exactly what the walk collected, so the line budget and the
+    ``truncated`` flag are unchanged; the planner's reduction still appends ``… (+N more)`` when it
+    cuts the tail.
+    """
+    root, *rest = entries
+    buckets: dict[str, list[tuple[Any, int, bool]]] = {name: [] for name in _SPREAD_ORDER}
+    for entry in rest:
+        buckets[_spread_class(_control_type(entry[0]))].append(entry)
+    lines = [_line(root[0], root[1])]
+    taken = {name: 0 for name in _SPREAD_ORDER}
+    remaining = len(rest)
+    while remaining:
+        for name in _SPREAD_ORDER:
+            bucket = buckets[name]
+            index = taken[name]
+            if index >= len(bucket):
+                continue
+            info, depth, _listed = bucket[index]
+            taken[name] = index + 1
             lines.append(_line(info, depth))
-            named += 1 if name else 0
-            walk(child, depth + 1)
+            remaining -= 1
+    return lines
 
-    walk(wrapper, 1)
 
-    unusable = len(lines) < 3 or named == 0
-    summary = f'{len(lines)} UIA lines from "{title}"'
-    if truncated:
-        summary += f" (cut at {max_lines} lines)"
-    return Observation(
-        status="ok",
-        summary=summary,
-        data={
-            "window": title,
-            "lines": lines,
-            "lineCount": len(lines),
-            "truncated": truncated,
-        },
-        tree_unusable=unusable,
-    )
+def _spread_class(control_type: str) -> str:
+    """Which spread class a control type belongs to (``structure`` when nothing says otherwise)."""
+    return _SPREAD_CLASS.get(control_type, "structure")
+
+
+def _dialog_lines(entries: list[tuple[Any, int, bool]]) -> list[str]:
+    """A dialog's lines: the dialog, its form fields, its controls, then its listing, last.
+
+    The order is the point, and it is the fix for two measured failures (node 5.1(a), GR-020 and
+    GR-021). A file dialog draws an address bar, a navigation tree, a column header and a file list
+    *above* the ``Edit "File name:"`` that finishes the task, so document order put the one control
+    the model needed far past the observation budget. The rendering therefore goes:
+
+    1. the typed fields (``Edit``/``Document``) — where a path or a name is written;
+    2. the pickers (``ComboBox``) — "Save as type", the encoding;
+    3. the other controls (buttons, menu items);
+    4. the remaining structure, at its real depth;
+    5. the listing — its containers *and* every row and cell below them — behind
+       :data:`_LISTING_MARKER`.
+
+    Step 5 is the second fix. Hoisting the listing's cells above the field buried it (their ``Edit``
+    cells are indistinguishable from a field by type), and leaving them mixed into step 4 let a
+    model aim a write at ``System.ItemNameDisplay`` — a column cell of the file list — which
+    accepted the keystrokes and answered ``ok`` while keeping nothing (measured live, 2026-10-28).
+    Listing content is now one block at the tail, labelled, so the head of the observation is a form
+    and the tail says what it is; :func:`_set_text_job` refuses one of those cells as a write target
+    regardless.
+
+    Two facts from the real dialog shape the rules. Its 52 file-list column cells are ``Edit``
+    controls named ``Name``/``Date modified``/…, so anything inside a listing container is never
+    hoisted (``_LISTING_TYPES``); and the field itself is ``Edit "File name:" [1001]``, nested below
+    the file list, which is why the walk's depth floor for a dialog is :data:`DIALOG_TREE_DEPTH`
+    rather than the window's six.
+
+    Hoisted entries are rendered flat (one level of indent): they are a list of controls, not a
+    hierarchy, and every leading space is a character the model does not spend on a name. The marker
+    and the listing keep their real depths, because there the indentation says what contains what.
+    """
+    root, *rest = entries
+    typed: list[str] = []
+    pickers: list[str] = []
+    controls: list[str] = []
+    structure: list[str] = []
+    listing: list[str] = []
+    for info, depth, listed in rest:
+        control_type = _control_type(info)
+        if listed or control_type in _LISTING_TYPES:
+            listing.append(_line(info, depth))
+        elif control_type not in _EDITABLE_TYPES | _INTERACTIVE_TYPES:
+            structure.append(_line(info, depth))
+        elif control_type in _TYPED_EDITABLE_TYPES:
+            typed.append(_line(info, 1))
+        elif control_type in _EDITABLE_TYPES:
+            pickers.append(_line(info, 1))
+        else:
+            controls.append(_line(info, 1))
+    root_info, root_depth, _root_listed = root
+    return [
+        _line(root_info, root_depth),
+        *typed,
+        *pickers,
+        *controls,
+        *structure,
+        *([_LISTING_MARKER] if listing else []),
+        *listing,
+    ]
+
 
 
 def _set_text_job(window: str, control: str, text: str) -> Observation:
-    """Write into a control through ``set_edit_text``, falling back to ``type_keys``."""
-    wrapper = _find_window(window)
+    """Write into a control through ``set_edit_text``, falling back to ``type_keys``.
+
+    ``data["resolved"]`` names the element the write actually reached (its control type, name and
+    automation id). It is the same element :func:`_find_control` hands :func:`_get_text_job`, so a
+    verify step reads what the write wrote — and when a name is ambiguous (a dialog labels its field
+    with the field's own name) the audit row and the model can both see *which* one was chosen.
+
+    A **listing cell** is refused before anything is focused or typed (GR-021): see
+    :func:`_listing_refusal`. The refusal is a *dialog* rule — a window's list row may legitimately
+    be the thing a task clicks, and nothing here changes that.
+    """
+    hit = _find_window(window)
+    wrapper = hit.wrapper
     node = _find_control(wrapper, control)
+    title = _text_of(wrapper, "window_text") or window
+    if _is_dialog(hit) and _is_listing_cell(node):
+        return _listing_refusal(
+            title=title,
+            control=control,
+            node=node,
+            fields=_dialog_fields(wrapper),
+        )
     _focus(node)
     path = "set_edit_text"
     try:
@@ -487,17 +915,23 @@ def _set_text_job(window: str, control: str, text: str) -> Observation:
         status="ok",
         summary=f'wrote {len(text)} character(s) into "{control}" via {path}',
         data={
-            "window": _text_of(wrapper, "window_text") or window,
+            "window": title,
             "control": control,
             "path": path,
             "chars": len(text),
+            "resolved": _identity(node),
         },
     )
 
 
 def _get_text_job(window: str, control: str) -> Observation:
-    """Read a control's value, falling back to its accessible name."""
-    wrapper = _find_window(window)
+    """Read a control's value, falling back to its accessible name.
+
+    Resolved by the same :func:`_find_control` the write uses, and reported with the same
+    ``data["resolved"]`` shape, so "the value did not change" can never be an artefact of the two
+    steps having picked different elements.
+    """
+    wrapper = _find_window(window).wrapper
     node = _find_control(wrapper, control)
     try:
         text = str(node.get_value())
@@ -514,22 +948,52 @@ def _get_text_job(window: str, control: str) -> Observation:
             "window": _text_of(wrapper, "window_text") or window,
             "control": control,
             "text": text,
+            "resolved": _identity(node),
         },
     )
 
 
 def _click_job(window: str, control: str) -> Observation:
-    """Focus the window, then click the control with a real mouse event."""
-    wrapper = _find_window(window)
+    """Focus the window, then click the control with a real mouse event.
+
+    A control with an empty rectangle is refused **before** the window is focused or the pointer
+    moves: ``click_input`` on a zero-area element aims at the box's origin, which on a UIA element
+    that reports ``(0,0,0,0)`` is the top-left screen corner — where pyautogui's failsafe then
+    aborts the next input call (measured live, node 5.1(b)).
+    """
+    wrapper = _find_window(window).wrapper
     node = _find_control(wrapper, control)
     rect = _rect_of(node.element_info)
+    title = _text_of(wrapper, "window_text") or window
+    width = rect["right"] - rect["left"]
+    height = rect["bottom"] - rect["top"]
+    if width <= 0 or height <= 0:
+        return Observation(
+            status="error",
+            summary=f'"{control}" has no clickable area in "{title}"',
+            detail=redact_text(
+                f'"{control}" reports an empty rectangle at ({rect["left"]},{rect["top"]}) with '
+                f"size {width}x{height}: nothing was clicked, because aiming at a zero-area "
+                "control moves the pointer to the corner of the screen and can trip the "
+                "mouse failsafe"
+            ),
+            data={
+                "window": title,
+                "control": control,
+                "rect": rect,
+                "width": width,
+                "height": height,
+                "clicked": False,
+                "emptyRect": True,
+            },
+        )
     _focus(wrapper)
     node.click_input()
     return Observation(
         status="ok",
-        summary=f'clicked "{control}" in "{_text_of(wrapper, "window_text") or window}"',
+        summary=f'clicked "{control}" in "{title}"',
         data={
-            "window": _text_of(wrapper, "window_text") or window,
+            "window": title,
             "control": control,
             "rect": rect,
             "clicked": True,
@@ -537,32 +1001,247 @@ def _click_job(window: str, control: str) -> Observation:
     )
 
 
-def _find_window(title: str) -> Any:
-    """Resolve a window by title: exact match first, then the first substring match.
+def _find_window(title: str) -> _Hit:
+    """Resolve a window *or an owned dialog* by title, in four steps.
+
+    The order is: a top-level exact title, then an exact title on a dialog inside a window, then a
+    top-level substring, then a dialog substring. Exactness is ranked above containment, and a
+    nested exact match beats a top-level substring because a dialog's title is the whole name the
+    model asked for while a partial window title is only a coincidence (``"Save As"`` vs
+    ``"Notepad - Save As.txt"``).
+
+    The top-level exact hit returns before anything walks a subtree, so the common, correct call
+    costs what it always did. The descendant walk only happens when nothing matched exactly at the
+    top level, and it is bounded twice (:data:`_DIALOG_SEARCH_DEPTH`, :data:`_DIALOG_SCAN_LIMIT`):
+    a title nobody can resolve must not spend the 8 s timeout enumerating a desktop.
 
     Raises:
-        _TargetMissing: nothing matched, which is the planner's cue to look again.
+        _TargetMissing: nothing matched. The message names *what was searched*, because it is the
+            model's only cue for re-planning (node 5.1(a) measured how unhelpful a bare
+            "no top-level window matches" is).
     """
     needle = title.strip().casefold()
     if not needle:
         raise _TargetMissing("no window title was given")
     windows = _desktop().windows()
-    exact: list[Any] = []
-    partial: list[Any] = []
+    top_partial: _Hit | None = None
     for wrapper in windows:
         text = _text_of(wrapper, "window_text")
         if text is None:
             continue
         folded = text.strip().casefold()
         if folded == needle:
-            exact.append(wrapper)
-        elif needle in folded:
-            partial.append(wrapper)
-    if exact:
-        return exact[0]
-    if partial:
-        return partial[0]
-    raise _TargetMissing(f"no top-level window matches {title!r}")
+            return _Hit(wrapper=wrapper, nested=False)
+        if top_partial is None and needle in folded:
+            top_partial = _Hit(wrapper=wrapper, nested=False)
+    nested_exact, nested_partial = _find_nested_dialog(windows, needle)
+    if nested_exact is not None:
+        return nested_exact
+    if top_partial is not None:
+        return top_partial
+    if nested_partial is not None:
+        return nested_partial
+    raise _TargetMissing(
+        f"no window or dialog matches {title!r}: searched {len(windows)} top-level window(s) and "
+        "the dialogs inside them; call uia.list_windows for the titles that are actually open"
+    )
+
+
+def _find_nested_dialog(
+    windows: list[Any], needle: str
+) -> tuple[_Hit | None, _Hit | None]:
+    """Find a dialog titled ``needle`` inside any top-level window: exact first, then substring.
+
+    A modal dialog is an owned window and the UIA tree presents it as a descendant of its owner, so
+    this is the only way a title like ``"Save As"`` can be resolved at all (measured 2026-10-28:
+    ``Desktop.windows()`` listed 14 windows with no Save As while Notepad's own tree carried
+    ``Window "Save As"``).
+
+    Returns:
+        ``(exact, partial)``; either may be ``None``. The walk stops at the first exact match.
+    """
+    partial: _Hit | None = None
+    budget = [_DIALOG_SCAN_LIMIT]
+    for wrapper in windows:
+        for node in _containers(wrapper, budget):
+            info = node.element_info
+            if _control_type(info) not in _DIALOG_TYPES:
+                continue
+            name = str(getattr(info, "name", "") or "").strip()
+            if not name:
+                continue
+            folded = name.casefold()
+            if folded == needle:
+                return _Hit(wrapper=node, nested=True), None
+            if partial is None and needle in folded:
+                partial = _Hit(wrapper=node, nested=True)
+    return None, partial
+
+
+def _containers(node: Any, budget: list[int], depth: int = 0) -> Iterator[Any]:
+    """Yield the elements below ``node``, descending only into containers, within ``budget``.
+
+    Descending only into containers is what makes the search affordable: a button, an edit or a
+    text label cannot own a dialog, so their subtrees are never enumerated. ``budget`` is one shared
+    counter (a one-item list) so a single desktop-wide search cannot exceed the bound.
+    """
+    if depth > _DIALOG_SEARCH_DEPTH or budget[0] <= 0:
+        return
+    try:
+        children = node.children()
+    except Exception:  # a window that closes mid-search is not a failure of the search
+        logger.debug("could not enumerate a window's children", exc_info=True)
+        return
+    for child in children:
+        if budget[0] <= 0:
+            return
+        budget[0] -= 1
+        yield child
+        info = child.element_info
+        if _control_type(info) in _CONTAINER_TYPES:
+            yield from _containers(child, budget, depth + 1)
+
+
+def _is_dialog(hit: _Hit) -> bool:
+    """Whether a resolved element is a dialog: anything found inside a window, or a ``Dialog``."""
+    if hit.nested:
+        return True
+    return _control_type(hit.wrapper.element_info) == "Dialog"
+
+
+# ------------------------------------------------------------------- listing cells vs form fields
+# GR-021. The live Save As failure was not a label winning a name tie (that was GR-020 rider 1): the
+# model was handed a *cell of the file list* that looks like a place to type a name, wrote into it,
+# and was told "ok" — the leaf accepts synthetic keys without holding a value. These three helpers
+# are the one place that decides what a listing is, so the renderer and the write guard cannot
+# disagree about it.
+
+
+def _parent_info(info: Any) -> Any | None:
+    """An element's parent ``element_info``, or ``None`` when it has none or refuses to say."""
+    try:
+        return getattr(info, "parent", None)
+    except Exception:  # an element that closed mid-walk is not a failed write
+        logger.debug("an element refused its parent", exc_info=True)
+        return None
+
+
+def _is_listing_cell(node: Any) -> bool:
+    """Whether ``node`` is a row or a cell of a listing rather than a form field.
+
+    Three signals, cheapest first:
+
+    * its control type *is* a row — :data:`_LISTING_ITEM_TYPES` (``ListItem``, ``DataItem``,
+      ``TreeItem``) — a row is a place to click, never a place to write a file name;
+    * its automation id is in the shell's property namespace — ``System.ItemNameDisplay`` and its
+      siblings are the column cells of a file list (measured live 2026-10-28);
+    * it sits below a :data:`_LISTING_TYPES` container — the general form of the same fact, which is
+      what catches a cell whose id says nothing (a ``List`` in an ordinary app).
+
+    The ancestry walk is bounded by :data:`_LISTING_ANCESTRY_DEPTH` and stops at the first window or
+    dialog, so it can never climb out of the dialog it was asked about.
+    """
+    info = node.element_info
+    if _control_type(info) in _LISTING_ITEM_TYPES:
+        return True
+    if str(getattr(info, "automation_id", "") or "").startswith(_SHELL_CELL_ID_PREFIX):
+        return True
+    current = _parent_info(info)
+    for _ in range(_LISTING_ANCESTRY_DEPTH):
+        if current is None:
+            return False
+        control_type = _control_type(current)
+        if control_type in _LISTING_TYPES:
+            return True
+        if control_type in {"Dialog", "Window"}:
+            return False
+        current = _parent_info(current)
+    return False
+
+
+def _dialog_fields(wrapper: Any) -> list[tuple[str, str, str]]:
+    """The dialog's **own** value-bearing controls as ``(control_type, name, automation_id)``.
+
+    "Own" is the word that matters: anything inside a listing subtree is excluded exactly as the
+    renderer excludes it, and a shell property cell is excluded even when the walk did not reach its
+    container, so a file row's name cell can never be reported as *the* field a write should use.
+    Typed editable controls come first (an ``Edit`` is where a name is written), then ``ComboBox``
+    pickers — the order :func:`_dialog_lines` hoists them in, so the name in the refusal is the
+    first line the model already saw.
+    """
+    walked = _entries(wrapper, line_budget=DIALOG_TREE_LINES, depth_budget=DIALOG_TREE_DEPTH)
+    typed: list[tuple[str, str, str]] = []
+    pickers: list[tuple[str, str, str]] = []
+    for info, _depth, listed in walked.entries[1:]:
+        control_type = _control_type(info)
+        if listed or control_type not in _EDITABLE_TYPES:
+            continue
+        automation_id = str(getattr(info, "automation_id", "") or "").strip()
+        if automation_id.startswith(_SHELL_CELL_ID_PREFIX):
+            continue
+        field = (
+            control_type,
+            _clip(_one_line(str(getattr(info, "name", "") or ""))),
+            _clip(_one_line(automation_id)),
+        )
+        (typed if control_type in _TYPED_EDITABLE_TYPES else pickers).append(field)
+    return [*typed, *pickers]
+
+
+def _field_label(field: tuple[str, str, str]) -> str:
+    """One field named the way a tree line names it: ``Edit "File name:" [1001]``."""
+    control_type, name, automation_id = field
+    return f'{control_type} "{name}" [{automation_id}]'
+
+
+def _listing_refusal(
+    *,
+    title: str,
+    control: str,
+    node: Any,
+    fields: list[tuple[str, str, str]],
+) -> Observation:
+    """The honest answer to a write aimed at a listing cell (GR-021).
+
+    Before this, the leaf answered ``ok``: it accepted ``type_keys`` and held nothing, so the write
+    and the verify that followed disagreed with a straight face (measured live 2026-10-28 — 8
+    characters written, 4 read back). Nothing is focused and nothing is typed here, and the detail
+    names the element that was *actually* resolved plus the field to use instead, so the model can
+    re-plan from the refusal without another read.
+    """
+    resolved = _identity(node)
+    inside = _field_label(
+        (
+            str(resolved["controlType"]),
+            str(resolved["name"]),
+            str(resolved["automationId"]),
+        )
+    )
+    if fields:
+        # The *first* field is named in the detail, in the order the renderer hoists them: a
+        # `redact_text` detail is clipped at 200 characters, so the instruction comes before the
+        # explanation and the whole list stays in `data["fields"]` for the model and the audit row.
+        advice = f"write into {_field_label(fields[0])} instead"
+    else:
+        advice = "read the cell with uia.get_text, or type with input.type_text"
+    detail = redact_text(
+        f"listing cell, not a form field: {advice}. "
+        f'"{control}" is {inside}; nothing was written in "{title}".'
+    )
+    return Observation(
+        status="error",
+        summary=f'"{control}" is a listing cell, not a form field',
+        detail=detail,
+        data={
+            "window": title,
+            "control": control,
+            "resolved": resolved,
+            "listingCell": True,
+            "fields": [_field_label(field) for field in fields],
+            "written": False,
+        },
+    )
+
 
 
 def _find_control(window: Any, control: str) -> Any:
@@ -573,6 +1252,16 @@ def _find_control(window: Any, control: str) -> Any:
     first *interactive* control wins (a button before the static label that repeats its text) and
     tree order decides after that.
 
+    **An exact-name tie is decided by what the control is for**, not by tree order (GR-020 rider 1).
+    A file dialog labels its field ``Text "File name:"`` and names the field itself
+    ``Edit "File name:" [1001]``; the label happens to come first, so returning "the first exact
+    match" is what made ``uia.set_text`` type into a label (reporting success) and ``uia.get_text``
+    read the label back as if it were the value — a write/verify pair that agreed on the wrong
+    element (measured, node 5.1(a)). The ranking is
+    :func:`_preference`: typed editable (``Edit``/``Document``), then a ``ComboBox``, then anything
+    else, then static text. Both tools resolve through this one function, so a write and its verify
+    cannot disagree about which element they mean.
+
     Raises:
         _TargetMissing: the window has no such control.
     """
@@ -580,10 +1269,17 @@ def _find_control(window: Any, control: str) -> Any:
     if not needle:
         raise _TargetMissing("no control was given")
     nodes = window.descendants()
-    for attribute in ("automation_id", "name"):
-        for node in nodes:
-            if str(getattr(node.element_info, attribute, "") or "").casefold() == needle:
-                return node
+    for node in nodes:
+        if str(getattr(node.element_info, "automation_id", "") or "").casefold() == needle:
+            return node
+    exact = [
+        node
+        for node in nodes
+        if str(getattr(node.element_info, "name", "") or "").casefold() == needle
+    ]
+    if exact:
+        # ``min`` is stable, so the earliest node wins among equally preferred types.
+        return min(exact, key=_preference)
     interactive: list[Any] = []
     named: list[Any] = []
     for node in nodes:
@@ -601,6 +1297,23 @@ def _find_control(window: Any, control: str) -> Any:
     raise _TargetMissing(f'no control matching "{control}" is inside this window')
 
 
+def _preference(node: Any) -> int:
+    """How well a control type can *hold* a value; lower wins on an exact-name tie.
+
+    ``Document``/``Edit`` first (a path or a name is written there), then ``ComboBox`` (the pickers,
+    and the host a file dialog's edit sometimes hides inside), then every other control, and static
+    text last — a label is a description of a field, never the field.
+    """
+    control_type = _control_type(node.element_info)
+    if control_type in _TYPED_EDITABLE_TYPES:
+        return 0
+    if control_type in _EDITABLE_TYPES:
+        return 1
+    if control_type in _STATIC_TYPES:
+        return 3
+    return 2
+
+
 def _focus(node: Any) -> None:
     """Best-effort focus: a window that refuses it is still clickable, so this never raises."""
     try:
@@ -612,7 +1325,7 @@ def _focus(node: Any) -> None:
 def _line(info: Any, depth: int) -> str:
     """One compact tree line: ``ControlType "name" [auto_id] (x,y,w,h)``, clipped and quoted."""
     left, top, right, bottom = _bounds(info)
-    control_type = str(getattr(info, "control_type", "") or "Unknown")
+    control_type = _control_type(info) or "Unknown"
     name = _clip(_one_line(str(getattr(info, "name", "") or "")))
     automation_id = _clip(_one_line(str(getattr(info, "automation_id", "") or "")))
     return (
@@ -620,6 +1333,25 @@ def _line(info: Any, depth: int) -> str:
         f'"{name}" [{automation_id}] '
         f"({left},{top},{right - left},{bottom - top})"
     )
+
+
+def _identity(node: Any) -> dict[str, object]:
+    """Which element a call actually resolved: enough to tell two same-named controls apart.
+
+    The shape mirrors :func:`_line` (control type, name, automation id) minus the rectangle, because
+    it answers "which one did you touch?" and not "where is it?".
+    """
+    info = node.element_info
+    return {
+        "controlType": _control_type(info),
+        "name": _clip(_one_line(str(getattr(info, "name", "") or ""))),
+        "automationId": _clip(_one_line(str(getattr(info, "automation_id", "") or ""))),
+    }
+
+
+def _control_type(info: Any) -> str:
+    """An element's UIA control type, or ``""`` when the element refuses to report one."""
+    return str(getattr(info, "control_type", "") or "")
 
 
 def _clip(text: str) -> str:
@@ -636,6 +1368,18 @@ def _one_line(text: str) -> str:
     ``"`` would make the quoted field ambiguous to read back.
     """
     return " ".join(text.replace('"', "'").split())
+
+
+def _has_area(info: Any) -> bool:
+    """Whether an element's rectangle has both a width and a height (GR-023).
+
+    The filter behind :func:`_tree_job`: a zero-width or zero-height element cannot be clicked —
+    :func:`_click_job` refuses it for exactly that reason — so rendering it only invites the model
+    to spend a step discovering that. A missing rectangle reads as ``(0,0,0,0)`` (:func:`_bounds`),
+    so an element that refuses to say where it is counts as no area: unverifiable is not clickable.
+    """
+    left, top, right, bottom = _bounds(info)
+    return right > left and bottom > top
 
 
 def _rect_of(info: Any) -> Rect:

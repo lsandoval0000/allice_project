@@ -104,6 +104,10 @@ def test_the_five_primitives_are_async_and_exported() -> None:
     assert control_input.FAILSAFE_ABORT_DETAIL == (
         "mouse failsafe triggered (cursor in a screen corner)"
     )
+    # The reported detail is the prefix plus the hint, assembled from the two constants: composing
+    # it here is what proves there is no second, hand-typed copy of the sentence to drift (GR-018).
+    composed = f"{control_input.FAILSAFE_ABORT_DETAIL} — {control_input.FAILSAFE_ABORT_HINT}"
+    assert composed == control_input.FAILSAFE_ABORT_MESSAGE
     assert control_input.PYAUTOGUI_PAUSE == 0.02
     assert {"left", "middle", "right"} == control_input.BUTTONS
 
@@ -255,8 +259,43 @@ async def test_a_failsafe_is_an_aborted_observation_with_the_exported_detail(
     outcome = await control_input.click_at(0, 0)
 
     assert outcome.status == "aborted"
-    assert outcome.detail == control_input.FAILSAFE_ABORT_DETAIL
+    assert outcome.detail == control_input.FAILSAFE_ABORT_MESSAGE
     assert outcome.data["failsafe"] is True
+
+
+async def test_a_failsafe_abort_names_the_corner_and_the_escape_and_keeps_the_estop_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Node 3.3 c reopened by GR-018: the abort says what blocks the click and how to clear it.
+
+    The failed live run left a row that read only "input aborted by the mouse failsafe", so the
+    detail now carries the hint; and because a person can be in that state with the pointer in a
+    corner for minutes, the assertion also proves the error path leaves the e-stop armed rather
+    than passing through it disarmed.
+    """
+    module = types.ModuleType("pyautogui")
+
+    def trip_failsafe(**kwargs: object) -> None:
+        raise FailSafeException("cursor in a corner")
+
+    module.__dict__["FAILSAFE"] = False  # a caller turned the e-stop off before the action
+    module.__dict__["PAUSE"] = 0.1
+    module.__dict__["click"] = trip_failsafe
+    monkeypatch.setitem(sys.modules, "pyautogui", module)
+
+    outcome = await control_input.click_at(0, 0)
+
+    assert outcome.status == "aborted"
+    assert outcome.detail == control_input.FAILSAFE_ABORT_MESSAGE
+    # The stable prefix is intact, so the Permissions-tab copy that quotes it still matches …
+    assert outcome.detail.startswith(control_input.FAILSAFE_ABORT_DETAIL)
+    # … and the appended half is the actionable part: name the pointer, ask for a retry.
+    assert control_input.FAILSAFE_ABORT_HINT in outcome.detail
+    assert {"pointer", "retry"} <= set(control_input.FAILSAFE_ABORT_HINT.split())
+    assert outcome.data["failsafe"] is True
+    # The lazy load inside the failing job re-asserted both globals: the e-stop survives the abort.
+    assert module.__dict__["FAILSAFE"] is True
+    assert module.__dict__["PAUSE"] == control_input.PYAUTOGUI_PAUSE
 
 
 async def test_an_unexpected_library_failure_is_a_redacted_error(

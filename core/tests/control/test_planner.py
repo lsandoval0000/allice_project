@@ -42,11 +42,14 @@ from allice_core.app import create_app
 from allice_core.config import Settings, SettingsProvider
 from allice_core.control import grounding as grounding_module
 from allice_core.control import input as input_module
+from allice_core.control import planner as planner_module
 from allice_core.control import service as service_module
+from allice_core.control import shell as shell_module
 from allice_core.control.audit import AuditLog, audit_path
 from allice_core.control.gate import Gate, policy_for
 from allice_core.control.planner import (
     MAX_OBSERVATION_CHARS,
+    MAX_TASK_REFUSALS,
     MAX_TASK_STEPS,
     ControlDeps,
     StepCounter,
@@ -78,6 +81,7 @@ from allice_core.llm.opencode import KEY_ENV_VAR, RoutedModel
 
 #: The tools the shipped registry declares, in the order the model must read them (3.6 a).
 DECLARED_ORDER: tuple[str, ...] = (
+    "app.launch",
     "uia.list_windows",
     "uia.read_tree",
     "uia.click",
@@ -228,6 +232,47 @@ def _delete_registry(calls: list[str]) -> Registry:
             description="Delete a file.",
             capabilities=frozenset({"fs.delete"}),
             callable=remove,
+            irreversible=True,
+            destructive=True,
+        )
+    )
+    return registry
+
+
+def _shell_registry(calls: list[str], *, refused: bool = False) -> Registry:
+    """The two shipped shell tools' **names and flags** over stub callables that spawn nothing.
+
+    GR-021's charge rule is decided by the tool's name, its ``irreversible`` flag and
+    :func:`allice_core.control.shell.is_allowlisted` — the real classification, on the real
+    argument. Only the dispatch is a stub, because an offline test may not start PowerShell;
+    everything the budget reads is the shipping shape.
+    """
+
+    async def run(cmdlet: str) -> Observation:
+        calls.append(f"run:{cmdlet}")
+        if refused:
+            return Observation(status="denied", summary="refused", data={"allowlisted": False})
+        return Observation(status="ok", summary="stub read-only", data={"exitCode": 0})
+
+    async def run_irreversible(cmdlet: str) -> Observation:
+        calls.append(f"irreversible:{cmdlet}")
+        return Observation(status="ok", summary="stub confirmed", data={"exitCode": 0})
+
+    registry = Registry()
+    registry.register(
+        ToolSpec(
+            name="shell.run",
+            description="Run one read-only PowerShell command.",
+            capabilities=frozenset({"shell.run"}),
+            callable=run,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="shell.run_irreversible",
+            description="Run any PowerShell command after a confirmation.",
+            capabilities=frozenset({"shell.run"}),
+            callable=run_irreversible,
             irreversible=True,
             destructive=True,
         )
@@ -452,6 +497,87 @@ async def test_a_tool_call_is_gated_dispatched_audited_announced_and_observed(
     assert observation["data"] == {"clicked": True}
 
 
+async def test_the_outcome_row_records_the_observation_detail_and_falls_back_to_the_summary(
+    tmp_path: Path,
+) -> None:
+    """GR-018: the audit row says what happened — the detail when there is one, else the summary.
+
+    The failsafe abort is the case that forced this. Its ``summary`` is a label ("input aborted by
+    the mouse failsafe") and only its ``detail`` explains the corner and the escape, so an outcome
+    row that recorded the summary left `audit.jsonl` unable to say why the action did not happen.
+    The fallback is asserted on the same task rather than trusted: a primitive that says nothing
+    more must not end up with an empty column either.
+
+    Nothing here trips a live failsafe: the abort is an ``Observation`` handed to the planner, so
+    this test is about which field the row records, not about pyautogui.
+    """
+    calls: list[str] = []
+
+    async def click_at(x: int, y: int) -> Observation:
+        calls.append(f"click_at:{x}/{y}")
+        # What ``input.click_at`` really answers when the e-stop trips: the frozen prefix plus the
+        # hint, composed once in ``control/input.py`` — the string GR-018 asks the audit to carry.
+        return Observation(
+            status="aborted",
+            summary="input aborted by the mouse failsafe",
+            detail=input_module.FAILSAFE_ABORT_MESSAGE,
+            data={"failsafe": True},
+        )
+
+    async def type_text(text: str) -> Observation:
+        calls.append(f"type_text:{text}")
+        # No detail: this primitive has nothing to add beyond its summary.
+        return Observation(status="ok", summary=f"typed {len(text)} characters")
+
+    registry = Registry()
+    registry.register(
+        ToolSpec(
+            name="input.click_at",
+            description="Click a physical pixel.",
+            capabilities=frozenset({"input.send"}),
+            callable=click_at,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="input.type_text",
+            description="Type text.",
+            capabilities=frozenset({"input.send"}),
+            callable=type_text,
+        )
+    )
+
+    rig = _rig(tmp_path, registry=registry)
+    model = _scripted(
+        [
+            _call("input.click_at", {"x": 0, "y": 0}),
+            _call("input.type_text", {"text": "hola"}),
+            _final("hecho", False),
+        ]
+    )
+
+    await run_task(
+        rig.deps(), _routed(model), text="pulsa y escribe", gate=rig.gate, service=rig.service
+    )
+
+    assert calls == ["click_at:0/0", "type_text:hola"]
+    # The gate's decision rows say "allowed"; these two are the planner's outcome rows.
+    outcomes = [row for row in rig.rows() if row["outcome"] != "allowed"]
+    assert [row["tool"] for row in outcomes] == ["input.click_at", "input.type_text"]
+
+    # The detail, verbatim — not the summary, and both halves the hint was added for.
+    assert outcomes[0]["outcome"] == "aborted"
+    assert outcomes[0]["detail"] == input_module.FAILSAFE_ABORT_MESSAGE
+    assert outcomes[0]["detail"] != "input aborted by the mouse failsafe"
+    detail = outcomes[0]["detail"]
+    assert isinstance(detail, str)
+    assert "screen corner" in detail and "retry" in detail
+
+    # No detail on the observation: the summary is what the column records.
+    assert outcomes[1]["outcome"] == "ok"
+    assert outcomes[1]["detail"] == "typed 4 characters"
+
+
 async def test_a_huge_observation_stays_valid_json_inside_the_budget(tmp_path: Path) -> None:
     """A tree or a stdout can be kilobytes; the model gets a bounded, parseable line."""
     observation = Observation(
@@ -587,13 +713,21 @@ async def test_a_refused_confirmation_is_reported_as_a_denial_not_an_error(
 
 
 # --------------------------------------------------------------------------- (c) the budget
+#
+# GR-020: the budget bounds *actions*, not calls. Reads (``uia.read``/``screen.capture``) are the
+# first difference: the measured Notepad save needed thirteen calls, four of them reads, and the
+# twelfth-call ceiling fired before ``enter``. GR-023 adds the second: a **refused** call never ran,
+# so it is free too, and the loop bound that the old "denials are charged" rule provided moves to
+# ``MAX_TASK_REFUSALS``. The 13th **action** must still stop the task with the same audit row and
+# the same verbatim detail, and a refusal loop must still be bounded — by its own ceiling, with its
+# own detail.
 
 
-async def test_the_call_after_the_budget_stops_the_task_with_a_budget_row(tmp_path: Path) -> None:
-    """3.6 (c): ``MAX_TASK_STEPS`` tool calls, then ``StepBudgetExceeded`` and an audit row."""
+async def test_the_thirteenth_action_stops_the_task_with_a_budget_row(tmp_path: Path) -> None:
+    """3.6 (c) as GR-020 amends it: ``MAX_TASK_STEPS`` actions, then ``StepBudgetExceeded``."""
     rig = _rig(tmp_path)
-    # The same call forever: a model that never finishes must be stopped by the budget, not by hope.
-    model = _scripted([_call("uia.read_tree", {"window": "Notepad"})])
+    # The same action forever: a model that never finishes must be stopped by the budget, not hope.
+    model = _scripted([_call("uia.click", {"window": "Notepad", "control": "Save"})])
 
     assert MAX_TASK_STEPS == 12
     with rig.bus.subscribe() as queue:
@@ -603,7 +737,7 @@ async def test_the_call_after_the_budget_stops_the_task_with_a_budget_row(tmp_pa
         events = _drain(queue)
 
     assert outcome is None
-    assert len(rig.calls) == MAX_TASK_STEPS  # the 13th call never reached dispatch
+    assert len(rig.calls) == MAX_TASK_STEPS  # the 13th action never reached dispatch
     assert [event.name for event in events][-1] == TASK_ERROR
     assert events[-1].payload == {
         "taskId": "task-1",
@@ -614,6 +748,677 @@ async def test_the_call_after_the_budget_stops_the_task_with_a_budget_row(tmp_pa
     assert rows[-1]["outcome"] == "budget"
     assert rows[-1]["step"] == MAX_TASK_STEPS + 1
     assert rows[-1]["detail"] == "step budget exhausted after 12 steps"
+
+
+async def test_thirteen_reads_do_not_spend_the_budget(tmp_path: Path) -> None:
+    """GR-020: discovery is free, so a read-heavy plan of 13 calls finishes.
+
+    This is the measured shape of the Notepad save: launch, read, write, hotkey, read the dialog,
+    write the field, verify, ``enter`` — 13 calls, of which the reads are what make the actions
+    correct. Before GR-020 the twelfth call was refused and ``enter`` never arrived.
+    """
+    rig = _rig(tmp_path)
+    reads = [_call("uia.read_tree", {"window": "Notepad"}) for _ in range(13)]
+    model = _scripted([*reads, _final("guardado", True)])
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="guarda", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome == TaskOutcome(summary="guardado", ok=True)
+    assert len(rig.calls) == 13, "every read ran"
+    assert deps.steps.count == 13, "the panel numbers every call"
+    assert deps.steps.actions == 0, "no action was taken, so no step was spent"
+    assert [event.name for event in events][-1] == TASK_DONE
+    assert events[-1].payload == {"taskId": "task-1", "ok": True, "steps": 13}
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_thirteen_free_reads_and_one_action_complete(tmp_path: Path) -> None:
+    """GR-023's exact clause: 13 read-only free calls plus 1 charged call still finish.
+
+    The point is the *sum*, not either half: a plan may look as much as it needs and still have its
+    twelve actions. A model that read thirteen times before its first click is exactly the Explorer
+    shape the live runs measured.
+    """
+    rig = _rig(tmp_path)
+    reads = [_call("uia.read_tree", {"window": "File Explorer"}) for _ in range(13)]
+    model = _scripted(
+        [*reads, _call("uia.click", {"window": "File Explorer", "control": "New folder"}), _final()]
+    )
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps, _routed(model), text="crea una carpeta", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome == TaskOutcome(summary="done", ok=True)
+    assert deps.steps.count == 14
+    assert deps.steps.actions == 1, "one mutating call, thirteen free reads"
+    assert deps.steps.refusals == 0
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_a_read_heavy_plan_of_thirteen_calls_completes(tmp_path: Path) -> None:
+    """The delivered plan mixes both: 8 reads and 5 actions in 13 calls, and it finishes.
+
+    The counts are the contract, not the tools: the five actions are five of the twelve steps, and
+    the eight reads cost nothing (GR-020).
+    """
+    rig = _rig(tmp_path)
+    script: list[ModelResponse] = []
+    for _ in range(4):
+        script.append(_call("uia.read_tree", {"window": "Save As"}))
+        script.append(_call("uia.read_tree", {"window": "Notepad"}))
+        script.append(_call("uia.click", {"window": "Save As", "control": "Save"}))
+    script.append(_call("uia.click", {"window": "Notepad", "control": "Save"}))
+    assert len(script) == 13
+    model = _scripted([*script, _final("guardado", True)])
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps, _routed(model), text="guarda hola.txt", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome == TaskOutcome(summary="guardado", ok=True), "13 calls, 5 actions"
+    assert deps.steps.count == 13
+    assert deps.steps.actions == 5
+    assert len(rig.calls) == 13
+
+
+async def test_twenty_refusals_stop_at_the_refusal_ceiling_not_the_action_ceiling(
+    tmp_path: Path,
+) -> None:
+    """GR-023: a refusal is free, so its bound is ``MAX_TASK_REFUSALS`` — not the action budget.
+
+    The model is given twenty refused calls, alternating a mutating tool and a read-only one: the
+    capability must not matter any more, because neither call ran. Before, this loop spent the
+    twelve actions and died as ``step budget exhausted``; now it spends **no** actions, stops at the
+    refusal ceiling, and says so in its own words. The gate's ``denied`` row is still written for
+    every one of them, so the trail shows six decisions and then the stop they bought.
+    """
+    rig = _rig(tmp_path, computerControl=False)
+    script = [
+        _call(
+            "uia.click" if index % 2 == 0 else "uia.read_tree",
+            {"window": "Notepad", "control": "Save"} if index % 2 == 0 else {"window": "Notepad"},
+        )
+        for index in range(20)
+    ]
+    model = _scripted([*script, _final("no hice nada", False)])
+    deps = rig.deps()
+
+    assert MAX_TASK_REFUSALS == 6
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="bucle denegado", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome is None, "the refusal ceiling is a hard stop, not a result the model may claim"
+    assert deps.steps.actions == 0, "a refusal never ran, so it never spent an action"
+    assert deps.steps.refusals == MAX_TASK_REFUSALS
+    assert deps.steps.count == MAX_TASK_REFUSALS, "the loop stopped on the sixth refusal"
+    assert rig.calls == [], "nothing was dispatched"
+    assert [event.name for event in events][-1] == TASK_ERROR
+    assert events[-1].payload == {
+        "taskId": "task-1",
+        "detail": "refused 6 times without acting — stopping (the last was uia.read_tree)",
+    }
+    rows = rig.rows()
+    assert [row["decision"] for row in rows] == ["denied"] * MAX_TASK_REFUSALS + ["budget"]
+    assert rows[-1]["outcome"] == "budget"
+    assert rows[-1]["step"] == MAX_TASK_REFUSALS
+    assert rows[-1]["detail"] == events[-1].payload["detail"]
+
+
+# ------------------------------------------------------------------ GR-021: the shell's free reads
+#
+# The measured failure (node 5.1(b), third pass): the Explorer rename spent four or five allowlisted
+# read-only cmdlets, then the action budget cut it one charged action short of the rename, although
+# the folder itself had been created. GR-021 makes an allowlisted read-only `shell.run` free — it
+# only looks — while everything mutating, every refusal and `shell.run_irreversible` stay charged.
+
+
+def _spec(registry: Registry, name: str) -> ToolSpec:
+    """One spec by name (asserting it exists, for the type checker and the reader)."""
+    spec = registry.get(name)
+    assert spec is not None, name
+    return spec
+
+
+def test_the_charge_rule_is_one_predicate_over_the_shipped_specs() -> None:
+    """The rule, stated once: only an allowlisted read-only ``shell.run`` is free.
+
+    Every case is the *shipped* definition (names, capabilities, the irreversible flag) so the test
+    cannot pass against a registry that only looks like the product's.
+    """
+    registry = default_registry()
+    run = _spec(registry, "shell.run")
+    confirmed = _spec(registry, "shell.run_irreversible")
+
+    # Read-only and allowlisted: free, exactly like a tree read.
+    assert planner_module._charged(run, {"cmdlet": "Get-Item C:\\hola.txt"}) is False
+    assert planner_module._charged(run, {"cmdlet": "Test-Path C:\\hola.txt"}) is False
+    # Mutating, injected, blank or missing: charged *if it runs* — the pre-gate predicate has to
+    # treat a command outside the read-only table as the action it is asking to be, otherwise the
+    # 13th `Remove-Item` would slip past the ceiling. The tool's own refusal then makes the call
+    # free again (GR-023), which is what the next two tests measure.
+    assert planner_module._charged(run, {"cmdlet": "Remove-Item C:\\hola.txt"}) is True
+    assert planner_module._charged(run, {"cmdlet": "Get-Item x; Remove-Item y"}) is True
+    assert planner_module._charged(run, {"cmdlet": "Get-Item x | Remove-Item"}) is True
+    assert planner_module._charged(run, {"cmdlet": ""}) is True
+    assert planner_module._charged(run, {}) is True
+    # The confirmed path never becomes free, whatever the command reads like.
+    assert planner_module._charged(confirmed, {"cmdlet": "Get-Item C:\\hola.txt"}) is True
+    # And the rest of the rule is untouched.
+    assert planner_module._charged(_spec(registry, "uia.click"), {"window": "w", "control": "c"})
+    assert planner_module._charged(_spec(registry, "uia.read_tree"), {"window": "w"}) is False
+    assert planner_module._charged(_spec(registry, "app.launch"), {"name": "notepad"}) is True
+
+
+async def test_thirteen_read_only_shell_calls_do_not_spend_the_budget(tmp_path: Path) -> None:
+    """GR-021: the measured Explorer shape — many lookups, then the rename — fits.
+
+    Before: four or five ``Get-*`` queries were charged, and the task was cut one action short.
+    After: thirteen lookups cost nothing, ``uia.act`` still does, and the task finishes.
+    """
+    calls: list[str] = []
+    registry = _shell_registry(calls)
+    for spec in default_registry().specs():
+        if spec.name in {"uia.click", "uia.read_tree"}:
+            registry.register(spec)
+    rig = _rig(tmp_path, registry=registry)
+    script = [
+        _call("shell.run", {"cmdlet": f"Get-Item C:\\folder\\file{index}.txt"})
+        for index in range(13)
+    ]
+    model = _scripted([*script, _final("listado", True)])
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="renombra la carpeta", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome == TaskOutcome(summary="listado", ok=True)
+    assert len(calls) == 13, "every lookup ran"
+    assert deps.steps.count == 13, "the panel still numbers every call"
+    assert deps.steps.actions == 0, "an allowlisted read-only cmdlet is not an action"
+    assert events[-1].payload == {"taskId": "task-1", "ok": True, "steps": 13}
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_the_thirteenth_mutating_shell_command_stops_the_task_with_the_verbatim_detail(
+    tmp_path: Path,
+) -> None:
+    """The 3.6(c) guarantee is unchanged for a command that **runs**: the 13th raises, with its row.
+
+    ``Remove-Item`` is outside the read-only allowlist, so :func:`_charged` treats each call as an
+    action and the pre-gate check stops the thirteenth. The stub runs (``refused=False``), which is
+    the case GR-023 keeps charged: it executed, so it spends. The next test is the same plan where
+    the allowlist refuses instead — free, and bounded by the refusal ceiling.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_shell_registry(calls))
+    model = _scripted([_call("shell.run", {"cmdlet": "Remove-Item C:\\hola.txt"})])
+    deps = rig.deps()
+
+    assert MAX_TASK_STEPS == 12
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="borra hola.txt", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome is None
+    assert len(calls) == MAX_TASK_STEPS, "the 13th mutating call never reached dispatch"
+    assert deps.steps.actions == MAX_TASK_STEPS, "every executed mutating call was charged"
+    assert deps.steps.refusals == 0
+    assert [event.name for event in events][-1] == TASK_ERROR
+    assert events[-1].payload == {
+        "taskId": "task-1",
+        "detail": "step budget exhausted after 12 steps",
+    }
+    rows = rig.rows()
+    assert rows[-1]["decision"] == "budget"
+    assert rows[-1]["outcome"] == "budget"
+    assert rows[-1]["step"] == MAX_TASK_STEPS + 1
+    assert rows[-1]["detail"] == "step budget exhausted after 12 steps"
+    assert rows[-1]["tool"] == "shell.run"
+
+
+async def test_a_shell_allowlist_refusal_is_free_and_stops_at_the_refusal_ceiling(
+    tmp_path: Path,
+) -> None:
+    """GR-023: the tool refused, so nothing spawned, so nothing is charged — but it is still bound.
+
+    The measured Explorer plan spent two of its twelve charges on exactly this (an
+    ``[Environment]::`` call and a ``|`` pipeline): the gate allowed them and
+    :func:`allice_core.control.shell.run` refused them before PowerShell ever started. That is a
+    refusal like the gate's, so it costs no action and counts against ``MAX_TASK_REFUSALS``; the
+    loop cannot run forever, it just stops for the honest reason. Every one of those steps still
+    audits ``decision="denied"``.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_shell_registry(calls, refused=True))
+    model = _scripted([_call("shell.run", {"cmdlet": "Remove-Item C:\\hola.txt"})])
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="borra hola.txt", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome is None
+    assert len(calls) == MAX_TASK_REFUSALS, "the refusal ceiling stopped it, not the action budget"
+    assert deps.steps.actions == 0, "the tool refused before anything ran"
+    assert deps.steps.refusals == MAX_TASK_REFUSALS
+    assert [event.name for event in events][-1] == TASK_ERROR
+    assert events[-1].payload["detail"] == (
+        "refused 6 times without acting — stopping (the last was shell.run)"
+    )
+    rows = rig.rows()
+    # One gate row per refusal — and, for the tool's own refusal, its outcome row too: the gate
+    # allowed the call and the shell refused the work (GR-020 rider 3), so `allow` + `denied` is
+    # the honest pair. Every refusal says `denied` somewhere, and then the stop says `budget`.
+    decisions = [row["decision"] for row in rows]
+    assert decisions == ["allow", "denied"] * MAX_TASK_REFUSALS + ["budget"], decisions
+    assert rows[-1]["detail"] == events[-1].payload["detail"]
+
+
+async def test_a_gate_denied_read_only_shell_call_is_free_but_never_unbounded(
+    tmp_path: Path,
+) -> None:
+    """A gate refusal is free whatever the capability — and the refusal ceiling is what bounds it.
+
+    With computer control switched off every call is refused before dispatch. Before GR-023 that
+    cost an action per refusal; now it costs none, and a model that loops on ``Get-Item`` is stopped
+    by the refusal count instead of by the action budget it was never spending.
+    """
+    rig = _rig(tmp_path, registry=_shell_registry([]), computerControl=False)
+    model = _scripted([_call("shell.run", {"cmdlet": "Get-Item C:\\hola.txt"})])
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="bucle", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome is None
+    assert deps.steps.actions == 0, "a refusal never ran, so it spent no action"
+    assert deps.steps.refusals == MAX_TASK_REFUSALS
+    assert deps.steps.count == MAX_TASK_REFUSALS
+    assert [event.name for event in events][-1] == TASK_ERROR
+    assert events[-1].payload["detail"] == (
+        "refused 6 times without acting — stopping (the last was shell.run)"
+    )
+
+
+async def test_an_approved_irreversible_shell_command_still_costs_a_step(tmp_path: Path) -> None:
+    """``shell.run_irreversible`` is never free, even when its command is a read.
+
+    The exemption is about the *tool*, not about how the command reads: the confirmed path keeps its
+    cost, so a model cannot launder a mutating action into a free lookup by confirming "Get-Date".
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_shell_registry(calls), timeout=5.0)
+    service = rig.service
+    model = _scripted(
+        [_call("shell.run_irreversible", {"cmdlet": "Get-Date"}), _final("hecho", True)]
+    )
+    deps = rig.deps()
+
+    async def approve() -> None:
+        for _ in range(400):
+            if service.pending:
+                assert service.resolve(service.pending[0].requestId, "approved") == "resolved"
+                return
+            await asyncio.sleep(0.005)
+        raise AssertionError("the gate never asked for a confirmation")
+
+    with rig.bus.subscribe() as queue:
+        outcome, _ = await asyncio.gather(
+            run_task(deps, _routed(model), text="mira la fecha", gate=rig.gate, service=service),
+            approve(),
+        )
+        events = _drain(queue)
+
+    assert outcome == TaskOutcome(summary="hecho", ok=True)
+    assert calls == ["irreversible:Get-Date"]
+    assert deps.steps.actions == 1, "the confirmed path is an action however its command reads"
+    assert [event.name for event in events] == [
+        PERMISSION_REQUEST,
+        PERMISSION_RESOLVED,
+        TASK_STEP,
+        TASK_DONE,
+    ]
+
+
+# --------------------------------------------- GR-023: the two measured plans, re-costed
+#
+# The ruling's (d) asks for arithmetic, not a guess: the two live plans are replayed call by call
+# against the *shipped* declarations (names, capabilities, flags — only the dispatch is a stub), and
+# the charged count each one produces is asserted against the ceiling. Refusals are free, the
+# degenerate zero-area item is never offered, and the numbers below are what the audit rows add up
+# to once both fixes are in.
+
+#: Scenario (b)'s measured plan — 24 calls in the final run — minus the one call fix (c) removes:
+#: step 4, ``uia.click("File Explorer", "Desktop")``, the degenerate ``TreeItem "Desktop"`` that
+#: reported ``(0,0,0,0)``. ``uia_tree`` no longer renders it, so the model never sees it to try it,
+#: and the charged action it cost is gone with it (GR-023 b).
+#:
+#: **Charged (10).** ``app.launch`` · ``uia.click`` Address · ``input.type_text`` ·
+#: ``input.hotkey`` enter · ``uia.click`` Address · ``input.type_text`` · ``input.hotkey`` enter ·
+#: ``uia.click`` "New folder" · ``input.type_text`` ``sp6_51_a`` · ``input.hotkey`` enter — that
+#: last ``enter`` being the call the budget denied, which is the whole point of the pass.
+#:
+#: **Free (11).** ``uia.list_windows`` 3 · ``uia.read_tree`` 4 (one of them the recoverable read
+#: that came back ``target_missing``) · ``Get-ChildItem`` · ``Test-Path`` 2 · ``Resolve-Path``.
+#:
+#: **Refused, and free (2).** ``[Environment]::GetFolderPath('Desktop')`` and the
+#: ``Get-ItemProperty … | Select-Object`` pipeline: both outside the read-only allowlist, so the
+#: shell refused them before PowerShell started.
+#:
+#: 10 charged against ``MAX_TASK_STEPS = 12`` leaves **two actions of headroom**.
+EXPLORER_PLAN: list[tuple[str, dict[str, object]]] = [
+    ("app.launch", {"name": "explorer"}),
+    ("uia.list_windows", {}),
+    ("uia.read_tree", {"window": "File Explorer"}),
+    ("uia.click", {"window": "File Explorer", "control": "Address"}),
+    ("input.type_text", {"text": "C:\\Users\\Luis\\Desktop"}),
+    ("input.hotkey", {"keys": ["enter"]}),
+    ("shell.run", {"cmdlet": "[Environment]::GetFolderPath('Desktop')"}),
+    ("uia.read_tree", {"window": "File Explorer"}),
+    ("uia.list_windows", {}),
+    ("shell.run", {"cmdlet": "Get-ChildItem Users -Directory"}),
+    ("shell.run", {"cmdlet": "Test-Path $env:USERPROFILE\\Desktop"}),
+    ("shell.run", {"cmdlet": "Get-ItemProperty $env:USERPROFILE | Select-Object Name"}),
+    ("shell.run", {"cmdlet": "Resolve-Path $env:USERPROFILE\\Desktop"}),
+    ("shell.run", {"cmdlet": "Test-Path sp6_51_a"}),
+    ("uia.click", {"window": "Public Desktop", "control": "Address"}),
+    ("input.type_text", {"text": "C:\\Users\\Public\\Desktop"}),
+    ("input.hotkey", {"keys": ["enter"]}),
+    ("uia.list_windows", {}),
+    ("uia.read_tree", {"window": "Desktop"}),
+    ("uia.click", {"window": "Desktop", "control": "New folder"}),
+    ("uia.read_tree", {"window": "Desktop"}),
+    ("input.type_text", {"text": "sp6_51_a"}),
+    ("input.hotkey", {"keys": ["enter"]}),
+]
+
+#: Scenario (g)'s measured plan — 22 calls — with the same subtraction (its step 19 was the same
+#: degenerate ``Desktop`` click) plus the two calls the budget denied: the address-bar ``enter`` and
+#: ``app.launch("calculadora")``, the third application the run never reached.
+#:
+#: **Charged (11).** Notepad: ``app.launch`` · ``uia.set_text`` · ``ctrl+s`` · ``uia.set_text``
+#: (File name) · ``uia.set_text`` (path) · ``enter``. Explorer: ``app.launch`` · ``ctrl+l`` ·
+#: ``input.type_text`` · ``enter``. Calculator: ``app.launch`` — the step that makes it three apps.
+#:
+#: **Free (9).** ``uia.list_windows`` 3 · ``uia.read_tree`` 4 · ``Test-Path`` 2.
+#:
+#: **Refused, and free (2).** The same two shell shapes as (b).
+#:
+#: 11 charged against ``MAX_TASK_STEPS = 12`` leaves **one action of headroom**.
+THREE_APP_PLAN: list[tuple[str, dict[str, object]]] = [
+    ("app.launch", {"name": "bloc de notas"}),
+    ("uia.list_windows", {}),
+    ("uia.read_tree", {"window": "Untitled - Notepad"}),
+    ("uia.set_text", {"window": "Untitled - Notepad", "control": "Text Editor", "text": "hola"}),
+    ("input.hotkey", {"keys": ["ctrl", "s"]}),
+    ("uia.list_windows", {}),
+    ("uia.read_tree", {"window": "Untitled - Notepad"}),
+    ("shell.run", {"cmdlet": "[Environment]::GetFolderPath('Desktop')"}),
+    ("uia.read_tree", {"window": "Save As"}),
+    ("uia.set_text", {"window": "Save As", "control": "File name:", "text": "tres_apps.txt"}),
+    ("shell.run", {"cmdlet": "Get-ChildItem $env:USERPROFILE | Select-Object Name"}),
+    ("shell.run", {"cmdlet": "Test-Path $env:USERPROFILE\\Desktop"}),
+    ("uia.set_text", {"window": "Save As", "control": "File name:", "text": "C:\\Users\\tres.txt"}),
+    ("input.hotkey", {"keys": ["enter"]}),
+    ("shell.run", {"cmdlet": "Test-Path $env:USERPROFILE\\Desktop\\tres_apps.txt"}),
+    ("app.launch", {"name": "explorer"}),
+    ("uia.list_windows", {}),
+    ("uia.read_tree", {"window": "File Explorer"}),
+    ("input.hotkey", {"keys": ["ctrl", "l"]}),
+    ("input.type_text", {"text": "C:\\Users\\Luis\\Desktop"}),
+    ("input.hotkey", {"keys": ["enter"]}),
+    ("app.launch", {"name": "calculadora"}),
+]
+
+
+def _shipped(name: str, stub: Callable[..., object]) -> ToolSpec:
+    """One *shipped* declaration with a stub in place of its primitive.
+
+    The arithmetic is a property of the declarations — which capability a call carries, which spec
+    is irreversible, which cmdlet the allowlist accepts — so the replay borrows all of them from
+    ``default_registry()`` and replaces only the dispatch. Re-typing the names by hand here would
+    turn "the measured plan fits" into a claim about the test.
+    """
+    spec = _spec(default_registry(), name)
+    return ToolSpec(
+        name=spec.name,
+        description=spec.description,
+        capabilities=spec.capabilities,
+        callable=stub,
+        irreversible=spec.irreversible,
+        destructive=spec.destructive,
+    )
+
+
+def _measured_registry(calls: list[str]) -> Registry:
+    """The tools both plans used, recording every dispatch instead of touching a desktop."""
+
+    async def launch(name: str) -> Observation:
+        calls.append(f"app.launch:{name}")
+        return Observation(status="ok", summary=f"started {name}")
+
+    async def list_windows() -> Observation:
+        calls.append("uia.list_windows")
+        return Observation(status="ok", summary="7 top-level windows", data={"windows": []})
+
+    async def read_tree(window: str) -> Observation:
+        calls.append(f"uia.read_tree:{window}")
+        return Observation(
+            status="ok",
+            summary=f'8 UIA lines from "{window}"',
+            data={"window": window, "lines": [f'Window "{window}" [] (0,0,800,600)']},
+        )
+
+    async def click(window: str, control: str) -> Observation:
+        calls.append(f"uia.click:{window}/{control}")
+        return Observation(status="ok", summary=f'clicked "{control}"', data={"clicked": True})
+
+    async def set_text(window: str, control: str, text: str) -> Observation:
+        calls.append(f"uia.set_text:{window}/{control}")
+        return Observation(status="ok", summary="wrote", data={"chars": len(text)})
+
+    async def type_text(text: str) -> Observation:
+        calls.append("input.type_text")
+        return Observation(status="ok", summary="typed")
+
+    async def hotkey(keys: list[str]) -> Observation:
+        calls.append(f"input.hotkey:{'+'.join(keys)}")
+        return Observation(status="ok", summary="pressed")
+
+    async def run(cmdlet: str) -> Observation:
+        calls.append(f"shell.run:{cmdlet}")
+        if not shell_module.is_allowlisted(cmdlet):
+            # The shipped allowlist's refusal: it answers before PowerShell starts, so nothing ran
+            # — the exact shape the two live plans spent two charges on (GR-023 a).
+            return Observation(
+                status="denied",
+                summary="the command is outside the read-only allowlist",
+                data={"allowlisted": False},
+            )
+        return Observation(status="ok", summary="read-only command ran", data={"exitCode": 0})
+
+    registry = Registry()
+    registry.register(_shipped("app.launch", launch))
+    registry.register(_shipped("uia.list_windows", list_windows))
+    registry.register(_shipped("uia.read_tree", read_tree))
+    registry.register(_shipped("uia.click", click))
+    registry.register(_shipped("uia.set_text", set_text))
+    registry.register(_shipped("input.type_text", type_text))
+    registry.register(_shipped("input.hotkey", hotkey))
+    registry.register(_shipped("shell.run", run))
+    return registry
+
+
+def _plan(plan: list[tuple[str, dict[str, object]]]) -> list[ModelResponse]:
+    """A plan as the model's script, one tool call per request."""
+    return [_call(tool, args) for tool, args in plan]
+
+
+async def test_the_measured_explorer_plan_fits_the_action_ceiling(tmp_path: Path) -> None:
+    """GR-023 (d): scenario (b)'s audited plan costs 10 of the 12 actions, so the ceiling stays.
+
+    The two fixes that buy it are visible in the counts: the two shell refusals cost nothing
+    (``refusals == 2``, ``actions`` unaffected), and the degenerate ``Desktop`` click is not in the
+    plan at all because the tree no longer renders it. The call the live run was denied — the
+    rename's ``enter`` — is the last charged action and it runs.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_measured_registry(calls))
+    model = _scripted([*_plan(EXPLORER_PLAN), _final("carpeta creada y renombrada", True)])
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps,
+        _routed(model),
+        text="crea en el escritorio una carpeta sp6_51_a",
+        gate=rig.gate,
+        service=rig.service,
+    )
+
+    assert outcome == TaskOutcome(summary="carpeta creada y renombrada", ok=True)
+    assert len(EXPLORER_PLAN) == 23
+    assert deps.steps.count == 23, "every call is numbered"
+    assert deps.steps.actions == 10, "the charged calls are the ten listed above"
+    assert deps.steps.refusals == 2, "the two shell refusals are free"
+    assert deps.steps.actions <= MAX_TASK_STEPS - 1, "at least one action of headroom"
+    assert calls[-1] == "input.hotkey:enter", "the rename's enter is the call that now runs"
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_the_measured_three_app_plan_fits_the_action_ceiling(tmp_path: Path) -> None:
+    """GR-023 (d): scenario (g)'s audited plan costs 11 of the 12 actions, so the ceiling stays.
+
+    One action of headroom, and it is the one the run was missing: ``app.launch("calculadora")``,
+    the third application, is the last charged call and the task completes.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_measured_registry(calls))
+    model = _scripted([*_plan(THREE_APP_PLAN), _final("tres aplicaciones", True)])
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps,
+        _routed(model),
+        text="tres aplicaciones en una tarea",
+        gate=rig.gate,
+        service=rig.service,
+    )
+
+    assert outcome == TaskOutcome(summary="tres aplicaciones", ok=True)
+    assert len(THREE_APP_PLAN) == 22
+    assert deps.steps.count == 22
+    assert deps.steps.actions == 11, "the charged calls are the eleven listed above"
+    assert deps.steps.refusals == 2
+    assert deps.steps.actions <= MAX_TASK_STEPS - 1, "at least one action of headroom"
+    assert calls[-1] == "app.launch:calculadora", "the third app is the call that now runs"
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+# ------------------------------------------------------------------ GR-020 rider 3: the audit rows
+#
+# Two measured defects in one place: a shell refusal claimed an approval that never happened, and a
+# write step's masked text left the trail unable to say whether anything was written.
+
+
+async def test_a_tool_refusal_is_audited_as_denied_not_as_an_approval(tmp_path: Path) -> None:
+    """Before: ``decision:"allow"`` + ``outcome:"denied"``; after: ``decision:"denied"``.
+
+    ``shell.run`` refuses a command outside the read-only allowlist *after* the gate allowed the
+    call, and the outcome row used to copy the gate's word for it — a refusal recorded as an
+    approval (measured, node 5.1(b) steps 9 and 6). Nothing is spawned: the allowlist answers first.
+    """
+    rig = _rig(tmp_path, registry=default_registry())
+    requests: list[list[ModelMessage]] = []
+    model = _scripted(
+        [
+            _call("shell.run", {"cmdlet": "Remove-Item hola.txt"}),
+            _final("no pude borrar", False),
+        ],
+        requests=requests,
+    )
+
+    outcome = await run_task(
+        rig.deps(), _routed(model), text="borra hola.txt", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome == TaskOutcome(summary="no pude borrar", ok=False)
+    rows = rig.rows()
+    # Two rows, as always: the gate's decision (the call was allowed to run) and the outcome.
+    assert [row["decision"] for row in rows] == ["allow", "denied"]
+    assert [row["outcome"] for row in rows] == ["allowed", "denied"]
+    assert "read-only commands" in str(rows[-1]["detail"])
+    # And the model is told, so it can re-plan instead of retrying the same command.
+    observation = json.loads(_tool_returns(requests[-1])[0])
+    assert observation["status"] == "denied"
+
+
+async def test_a_write_step_records_masked_text_and_its_length(tmp_path: Path) -> None:
+    """GR-020 rider 3 end-to-end: both rows say how much was written, neither says what."""
+    written: list[str] = []
+    registry = Registry()
+
+    async def set_text(window: str, control: str, text: str) -> Observation:
+        written.append(text)
+        return Observation(
+            status="ok",
+            summary=f'wrote {len(text)} character(s) into "{control}"',
+            data={"chars": len(text)},
+        )
+
+    registry.register(
+        ToolSpec(
+            name="uia.set_text",
+            description="Write text into one control.",
+            capabilities=frozenset({"uia.act"}),
+            callable=set_text,
+        )
+    )
+    rig = _rig(tmp_path, registry=registry)
+    path = r"C:\Users\Luis\Desktop\hola.txt"
+    model = _scripted(
+        [
+            _call("uia.set_text", {"window": "Save As", "control": "File name:", "text": path}),
+            _final("guardado", True),
+        ]
+    )
+
+    await run_task(
+        rig.deps(), _routed(model), text="guarda hola.txt", gate=rig.gate, service=rig.service
+    )
+
+    assert written == [path], "the tool received the real text"
+    rows = rig.rows()
+    assert len(rows) == 2
+    for row in rows:
+        assert row["args"] == {
+            "window": "Save As",
+            "control": "File name:",
+            "text": "[redacted]",
+            "textLength": len(path),
+        }
+    trail = rig.audit.path.read_text(encoding="utf-8")
+    assert "hola.txt" not in trail and "Luis" not in trail
 
 
 # --------------------------------------------------------------------------- (e) the cancel
@@ -1439,6 +2244,165 @@ async def test_clicking_an_unknown_target_is_an_error_observation_not_a_click(
     answered = json.loads(_tool_returns(requests[-1])[-1])
     assert answered["status"] == "error"
     assert "no grounded target 99" in answered["summary"]
+
+
+#: What a *locator* failure looks like: the model named something that is not on the desktop. It is
+#: an ordinary error (`target_missing`), which is what node 5.1(a) needed and did not have.
+MISSING_TARGET: Observation = Observation(
+    status="error",
+    summary="no window or dialog matches 'Guardar como': searched 14 top-level window(s) and the "
+    "dialogs inside them; call uia.list_windows for the titles that are actually open",
+    detail="no window or dialog matches 'Guardar como': searched 14 top-level window(s) ...",
+    target_missing=True,
+)
+
+
+def _tree_registry(observations: Sequence[Observation]) -> Registry:
+    """A registry whose ``uia.read_tree`` answers from ``observations``, one per call."""
+    calls: list[str] = []
+
+    async def read_tree(window: str) -> Observation:
+        calls.append(window)
+        index = min(len(calls), len(observations)) - 1
+        return observations[index]
+
+    registry = Registry()
+    registry.register(
+        ToolSpec(
+            name="uia.read_tree",
+            description="Read a window's tree.",
+            capabilities=frozenset({"uia.read"}),
+            callable=read_tree,
+        )
+    )
+    return registry
+
+
+async def test_a_locator_miss_is_replanned_not_grounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """5.1(a) — before: one mistyped title ("Save As") ended the task as "UIA is unusable";
+    after: the model gets the error back, no screenshot is taken, and it re-plans with the title.
+
+    The split (b): a title that matches nothing is `target_missing`, so the model gets an ordinary
+    error back — it is never grounded (no screenshot, no vision request) and the task keeps going.
+    """
+    shots: list[int] = []
+    vision_calls: list[int] = []
+    _fake_capture(monkeypatch, shots=shots)
+    requests: list[list[ModelMessage]] = []
+    usable = Observation(
+        status="ok",
+        summary='4 UIA lines from "Untitled - Notepad"',
+        data={
+            "window": "Untitled - Notepad",
+            "lines": [
+                'Window "Untitled - Notepad" [] (0,0,800,600)',
+                '  Edit "Text Editor" [15] (0,0,800,560)',
+                '  Button "Save" [] (0,560,80,30)',
+            ],
+        },
+    )
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted(
+            [
+                _call("uia.read_tree", {"window": "Guardar como"}),
+                _call("uia.read_tree", {"window": "Untitled - Notepad"}),
+                _final("guardado", True),
+            ],
+            requests=requests,
+        ),
+        vision=_routed(_vision_model(calls=vision_calls)),
+        registry=_tree_registry([MISSING_TARGET, usable]),
+    )
+
+    events = await _grounded_task(control, bus, "guarda como hola.txt")
+
+    # Nothing was grounded, and the task did not stop: the model re-planned and finished.
+    assert shots == []
+    assert vision_calls == []
+    assert events[-1].name == TASK_DONE
+    assert events[-1].payload["ok"] is True
+    assert events[-1].payload["steps"] == 2
+
+    # The model was handed the error as data, with no unusable-tree verdict attached to it.
+    missed = json.loads(_tool_returns(requests[1])[0])
+    assert missed["status"] == "error"
+    assert "Guardar como" in missed["detail"]
+    assert "targets" not in missed
+    assert "treeUnusable" not in missed
+
+    # And the retry with the real title worked: the second observation carries the tree.
+    retried = json.loads(_tool_returns(requests[2])[-1])
+    assert retried["status"] == "ok"
+    assert any("Text Editor" in line for line in retried["data"]["lines"])
+
+
+async def test_a_tree_read_error_with_grounding_off_still_ends_the_task_naming_uia(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other half of the split: a *read* that failed — not a bad name — is still a blocker.
+
+    ``status="error"`` without ``target_missing`` means the tree could not be read, and with vision
+    grounding off that is the honest end of the task (4.1 d). This is what keeps (b) from deleting
+    the distinction 4.2 keys on.
+    """
+    _fake_capture(monkeypatch, shots=[])
+    infos: list[AgentInfo] = []
+    control, bus, _ = _grounding_service(
+        tmp_path,
+        document={
+            "permissions": {"computerControl": True, "grounding": False},
+            "memory": {"enabled": False},
+        },
+        planner=_scripted([_call("uia.read_tree", {"window": "Skia"})], infos=infos),
+        vision=_routed(_vision_model()),
+        registry=_tree_registry(
+            [
+                Observation(
+                    status="error",
+                    summary="read the UIA tree of 'Skia' failed",
+                    detail="ComError: the window stopped answering",
+                )
+            ]
+        ),
+    )
+
+    events = await _grounded_task(control, bus, "pulsa play")
+
+    assert [event.name for event in events] == [TASK_STARTED, TASK_STEP, TASK_ERROR]
+    assert events[-1].payload["detail"] == service_module.UIA_BLOCKER_DETAIL
+
+
+async def test_a_grounded_target_with_no_area_is_never_clicked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """5.1(b) — before: an empty rect became a click, the pointer went to (0,0), and the next
+    input call aborted on the failsafe; after: refusal with no pointer movement and no `click_at`.
+
+    ``grounding.describe`` already drops degenerate boxes, so this guard is the second one on the
+    path — it is exercised by planting the box in the task's target map directly.
+    """
+    clicks = _click_spy(monkeypatch)
+    control, _bus, _ = _grounding_service(
+        tmp_path,
+        planner=_scripted([_final()]),
+        vision=None,
+    )
+    state = service_module.GroundingState(task="pulsa", task_id="task-9")
+    state.targets[1] = grounding_module.ActionTarget(
+        id=1, label="Empty", x=10, y=20, w=0, h=0
+    )
+    control._grounding["task-9"] = state
+
+    outcome = await control._click_target("task-9", 1)
+
+    assert outcome.status == "error"
+    assert outcome.data["clicked"] is False
+    assert "no clickable area" in outcome.summary
+    assert "0x0" in outcome.detail
+    assert clicks == []  # input.click_at was never reached
 
 
 def test_click_target_is_a_plain_gated_input_tool() -> None:

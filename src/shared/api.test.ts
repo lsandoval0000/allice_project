@@ -15,7 +15,9 @@ import {
   backoffDelay,
   CHAT_EVENT_NAMES,
   type ChatEventPayloads,
+  CONTROL_OFFLINE_DETAIL,
   createBackendClient,
+  createControlClient,
   createSseParser,
   type SseFrame,
   type SupervisorStatus,
@@ -768,5 +770,141 @@ describe("control-channel events", () => {
     await until(() => seen.length === 1, "the valid frame");
     expect(seen).toEqual(["done:2"]);
     test.client.disconnect();
+  });
+});
+
+describe("createControlClient", () => {
+  interface ControlCall {
+    readonly url: string;
+    readonly init: RequestInit | undefined;
+  }
+
+  function controlHarness(respond: (url: string) => Response | Promise<Response>): {
+    readonly client: ReturnType<typeof createControlClient>;
+    readonly calls: ControlCall[];
+  } {
+    const calls: ControlCall[] = [];
+    const client = createControlClient({
+      discoverPort: async () => 4321,
+      fetch: async (url, init) => {
+        calls.push({ url, init });
+        return await respond(url);
+      },
+    });
+    return { client, calls };
+  }
+
+  it("starts a task with POST /control/tasks carrying the typed text", async () => {
+    const test = controlHarness(() => json({ taskId: "task-1", available: true, detail: null }));
+
+    const started = await test.client.startTask("abre el bloc de notas y escribe hola");
+
+    expect(started).toEqual({ ok: true, available: true, taskId: "task-1", detail: null });
+    expect(test.calls.map((call) => call.url)).toEqual(["http://127.0.0.1:4321/control/tasks"]);
+    expect(test.calls[0]?.init?.method).toBe("POST");
+    expect(JSON.parse(String(test.calls[0]?.init?.body))).toEqual({
+      text: "abre el bloc de notas y escribe hola",
+    });
+  });
+
+  it("reports a refused start as data: 200 with available:false and the sidecar's detail", async () => {
+    const test = controlHarness(() =>
+      json({
+        taskId: null,
+        available: false,
+        detail: "computer control is switched off in Settings",
+      }),
+    );
+
+    // A refusal is not a transport failure: the request succeeded and the answer is the detail.
+    expect(await test.client.startTask("open notepad")).toEqual({
+      ok: true,
+      available: false,
+      taskId: null,
+      detail: "computer control is switched off in Settings",
+    });
+  });
+
+  it("reads the availability snapshot the composer draws", async () => {
+    const test = controlHarness(() =>
+      json({
+        available: false,
+        enabled: true,
+        detail: "the planner has no model: no model provider is wired into this process",
+        pending: 0,
+        uia: true,
+        grounding: { enabled: false, available: false, detail: null, calls: 0 },
+        planner: { slot: "chat", model: "glm-5.3-flash" },
+        stepsInFlight: 0,
+      }),
+    );
+
+    expect(await test.client.status()).toEqual({
+      available: false,
+      enabled: true,
+      detail: "the planner has no model: no model provider is wired into this process",
+    });
+    expect(test.calls[0]?.url).toBe("http://127.0.0.1:4321/control/status");
+    expect(test.calls[0]?.init?.method).toBe("GET");
+  });
+
+  it("keeps FastAPI's validation message for a 422 body", async () => {
+    const test = controlHarness(() =>
+      json(
+        {
+          detail: [
+            {
+              loc: ["body", "text"],
+              msg: "String should have at most 2000 characters",
+              type: "string_too_long",
+            },
+          ],
+        },
+        422,
+      ),
+    );
+
+    expect(await test.client.startTask("x".repeat(2001))).toEqual({
+      ok: false,
+      available: false,
+      taskId: null,
+      detail: "String should have at most 2000 characters",
+    });
+  });
+
+  it("treats an unreachable sidecar as data, never as a rejected promise", async () => {
+    const client = createControlClient({
+      discoverPort: async () => null,
+      fetch: async () => {
+        throw new Error("should not be called without a port");
+      },
+    });
+
+    expect(await client.status()).toEqual({
+      available: false,
+      enabled: false,
+      detail: CONTROL_OFFLINE_DETAIL,
+    });
+    expect(await client.startTask("open notepad")).toEqual({
+      ok: false,
+      available: false,
+      taskId: null,
+      detail: CONTROL_OFFLINE_DETAIL,
+    });
+
+    // No IPC bridge at all (a browser dev build): still data, not a rejection.
+    const bridgeless = createControlClient({
+      discoverPort: async () => {
+        throw new Error("window.__TAURI_INTERNALS__ is undefined");
+      },
+      fetch: async () => {
+        throw new Error("should not be called without a port");
+      },
+    });
+    expect(await bridgeless.status()).toEqual({
+      available: false,
+      enabled: false,
+      detail: CONTROL_OFFLINE_DETAIL,
+    });
   });
 });

@@ -24,6 +24,7 @@ from typing import Any, Final
 
 import pytest
 
+from allice_core.control import input as input_layer
 from allice_core.control import uia
 from allice_core.control.registry import Observation
 
@@ -165,3 +166,75 @@ async def test_an_unknown_control_is_an_error_not_an_exception(
 
     assert outcome.status == "error"
     assert "definitely-not-a-control" in outcome.summary
+    assert outcome.target_missing is True, "a bad control name is not an unreadable window"
+    assert outcome.tree_unusable is False
+
+
+#: The titles a model would try for Notepad's save dialog: English and Spanish Windows. Both are
+#: what the measured live run (node 5.1(a)) named, and neither is a top-level window.
+SAVE_AS_TITLES: Final = ("Save As", "Guardar como")
+
+
+async def _open_save_as() -> Observation:
+    """Press ``ctrl+s`` in Notepad and return the first tree read that resolves the dialog."""
+    pressed = await input_layer.hotkey("ctrl", "s")
+    assert pressed.status == "ok", pressed.detail
+    last: Observation | None = None
+    deadline = time.monotonic() + WINDOW_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        for title in SAVE_AS_TITLES:
+            outcome = await uia.uia_tree(title)
+            if outcome.status == "ok":
+                return outcome
+            last = outcome
+        await asyncio.sleep(_POLL_SECONDS)
+    pytest.fail(f"ctrl+s did not open a dialog titled any of {SAVE_AS_TITLES}; last: {last}")
+
+
+async def test_the_save_as_dialog_is_reachable_by_its_title(
+    notepad: subprocess.Popen[bytes],
+) -> None:
+    """Node 5.1(a), live: the dialog ``ctrl+s`` opens is a descendant of Notepad, and it is usable.
+
+    Three claims, all measured rather than assumed: the dialog resolves from the title a model would
+    use (it is *not* in ``Desktop.windows()``, which is why this failed on 2026-10-28); its editable
+    field is in the head of the rendered tree (so the 500-character observation keeps it); and the
+    field accepts a path, which is what finishes the scenario.
+
+    The dialog is closed with Escape and Notepad is terminated by the fixture: nothing is saved.
+    """
+    await _wait_for_notepad(notepad.pid)
+    try:
+        dialog = await _open_save_as()
+
+        assert dialog.data["dialog"] is True
+        lines = _lines(dialog)
+        # The field is the first *hoisted control* — not a file-list column cell, which is what the
+        # real tree is full of (52 Edits named Name/Date modified/Type/Size live under the list).
+        assert lines[0].startswith("Window "), lines[0]
+        field = lines[1].lstrip()
+        assert field.startswith('Edit "'), field
+        name = field.split('"')[1]
+        assert name.strip(), field
+        folded = name.casefold()
+        assert "file name" in folded or "nombre" in folded, (
+            "the head of a save dialog must be its file-name field, not its chrome: " + field
+        )
+        assert not any("Date modified" in line for line in lines[1:4]), lines[:4]
+
+        # Reachable *and* writable: the model's next step is uia.set_text(window, control, path).
+        # GR-020 rider 1, live: the name "File name:" matches both the dialog's *label* and its
+        # `Edit [1001]`, and the write must reach the field — not the text that labels it.
+        wrote = await uia.uia_set_text(_reported_title(dialog), name, "sp6_51_dialog_probe.txt")
+        assert wrote.status == "ok", wrote.detail
+        assert wrote.data["chars"] == len("sp6_51_dialog_probe.txt")
+        resolved = wrote.data["resolved"]
+        assert isinstance(resolved, dict), resolved
+        assert resolved["controlType"] == "Edit", resolved
+
+        read = await uia.uia_get_text(_reported_title(dialog), name)
+        assert read.status == "ok", read.detail
+        assert read.data["resolved"] == resolved, "the verify must read the element the write used"
+        assert read.data["text"] == "sp6_51_dialog_probe.txt", read.data["text"]
+    finally:
+        await input_layer.hotkey("escape")

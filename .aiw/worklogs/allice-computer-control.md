@@ -1744,3 +1744,2283 @@ its `uv` wrapper (3900), the Tk window (11000), `curl` (4832) are gone and **no*
   grounding **box list is not observable outside the process** — only the count, the id and the click
   coordinates reach the audit file. If a later node needs the rectangles for a report, `/control/status`
   or the `task.step` frame would have to carry them; noted, not changed here.
+
+## [2026-10-28 15:05] builder — 3.3 (reopened by GR-018): the failsafe detail names the corner and the escape, once
+
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: `control/input.py`'s failsafe abort now reports the frozen prefix plus one actionable
+  hint, composed in a single place, and one new unit test proves the detail carries the hint while
+  `FAILSAFE` is still `True` after the abort. `FAILSAFE`, `PYAUTOGUI_PAUSE`, the gate and every
+  timing constant are untouched; no new dependency.
+- Files touched: `core/allice_core/control/input.py` (three exported constants, the `_run` detail,
+  the docstrings that named the old constant); `core/tests/control/test_input.py` (constants test
+  extended, one assertion retargeted, one new test); this entry.
+- Decisions: **three names, one composed string.** `FAILSAFE_ABORT_DETAIL` stays exactly
+  `"mouse failsafe triggered (cursor in a screen corner)"` — the stable prefix GR-018 froze, so any
+  Permissions-tab copy quoting it cannot break — `FAILSAFE_ABORT_HINT` holds the escape, and
+  `FAILSAFE_ABORT_MESSAGE = f"{FAILSAFE_ABORT_DETAIL} — {FAILSAFE_ABORT_HINT}"` is the only string
+  the observation, the panel and any settings copy read. Rejected the alternative of making
+  `FAILSAFE_ABORT_DETAIL` itself the full sentence: it would falsify 3.3(c)'s literal acceptance and
+  the brief's "keep it as the prefix" at once, and it would break an equality check on the quoted
+  constant. Composition rather than retyping is what makes "one source of truth" mechanical — the
+  em-dash join exists once, in the constant definition.
+- Evidence: `FAILSAFE_ABORT_MESSAGE` = `mouse failsafe triggered (cursor in a screen corner) — move
+  the pointer away from a screen corner and retry` (107 chars, inside `clip_value`'s `MAX_ARG_CHARS`
+  200 and `MAX_SUMMARY_CHARS` 160, so neither the audit file nor the panel clips the hint away).
+  `cd core && uv run ruff check .` → `All checks passed!`; `uv run mypy .` → `Success: no issues
+  found in 94 source files`; `uv run pytest -q` → `827 passed, 13 deselected in 40.93s` (826 + the
+  one new test, 0 failed); `uv run ruff format --check` on both touched files → `2 files already
+  formatted`. Grep for the old sentence across `core/` + `src/` → two hits: `input.py:71` (the
+  canonical definition, unchanged) and `test_input.py:105` (the frozen-prefix guard 3.3(c) requires
+  verbatim); `src/` → zero hits. Nothing anywhere still presents the old sentence as the whole abort
+  detail.
+- Issues: (1) **The audit row still reads only `input aborted by the mouse failsafe`.** The panel
+  `task.step` frame and the planner payload both carry `observation.detail` (so both see the hint),
+  but `audit.jsonl`'s `detail` column is `observation.summary` — `planner.py:709`
+  (`detail=observation.summary`) — which is outside this brief's two-file scope. Closing it is one
+  line (`detail=observation.detail or observation.summary`); a decision for the orchestrator, not an
+  edit made here. (2) No UI copy in `src/` quotes the constant today (`permissions.ts` never mentions
+  the failsafe), so GR-018's "the Permissions-tab copy still matches" is presently a guarantee kept
+  for the future rather than a live reference — worth knowing before a later node assumes the copy
+  exists as a searchable string. **Correction 2026-10-28 14:56: issue (1) is closed** — the
+  orchestrator made it its own brief and the planner row now records
+  `detail=observation.detail or observation.summary` (see the entry below). Issue (2) still stands.
+
+## [2026-10-28 14:56] builder — 3.3 (reopened by GR-018), second part: the outcome row records the detail
+
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: the planner's outcome row now records `observation.detail or observation.summary`, so an
+  abort that explains itself actually reaches `audit.jsonl`; one new planner test proves both the
+  detail case and the summary fallback on the same task. `audit.py`'s split of duty (gate writes the
+  decision row, planner the outcome row) and its `clip_value`/`redact_args` are untouched — no schema
+  change, no new field.
+- Files touched: `core/allice_core/control/planner.py` (the `detail=` of `_run_tool`'s outcome row plus
+  the comment that says why, so the next reader cannot "simplify" it back);
+  `core/tests/control/test_planner.py` (one new test in section (b)); this entry.
+- Decisions: **`or`, not a conditional branch.** `observation.detail or observation.summary` is the
+  smallest expression of "say what happened, never leave the column empty", and it treats a `detail=""`
+  exactly like an absent one — which is what an `Observation` with no detail is. The fallback is
+  asserted on the same task as the detail case (a detail-carrying abort, then a detail-less success),
+  so a later cleanup cannot quietly reduce the row back to the summary. Redaction and clipping stay
+  where they were: the row still runs through `AuditRecord.to_wire` → `clip_value`, so the 107-char
+  failsafe message fits the 200-char ceiling and nothing new bypasses masking.
+- Evidence: before/after for the same failsafe row — **before** (the real live row from the branch-4
+  run above, attempt 1): `"tool":"input.click_target",…,"outcome":"aborted","detail":"input aborted by the mouse failsafe"`;
+  **after** (the new test's own trail, `%TEMP%\sp6_audit_after\…\audit.jsonl`):
+  `"tool":"input.click_at",…,"outcome":"aborted","detail":"mouse failsafe triggered (cursor in a screen corner) — move the pointer away from a screen corner and retry"`
+  (107 chars, byte-identical to `FAILSAFE_ABORT_MESSAGE`), and the detail-less step in the same file
+  reads `"detail":"typed 4 characters"`. L1: `cd core && uv run ruff check .` → `All checks passed!`;
+  `uv run mypy .` → `Success: no issues found in 94 source files`; `uv run pytest -q` →
+  `828 passed, 13 deselected in 40.51s` (827 + the one new test, 0 failed).
+- Issues: none. `task.step` already carried `observation.detail`, so the panel and the trail now agree
+  instead of the trail being the poorer of the two. Nothing committed; no other file touched.
+
+## [2026-10-28 10:21] builder — 5.3: application launcher behind a closed alias table
+
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: new `control/apps.py` opens one application by *alias* only — `LAUNCHABLE` is an immutable
+  `alias -> executable basename` table (`notepad`/`bloc de notas`, `explorer`/`explorador`,
+  `calculator`/`calculadora`, `paint`), looked up case- and whitespace-insensitively; anything else is
+  an `error` observation that lists the aliases and never reaches the one spawn seam. `app.launch`
+  is declared in `planner.py` as a `proc.run` tool (not destructive, not irreversible), so the
+  existing `permissions.computerControl` policy covers it with no new switch; a running instance is
+  reported by window title + pid instead of being started twice. 37 new tests, one registration line
+  in the shipped tool order.
+- Files touched: `core/allice_core/control/apps.py` (new); `core/tests/control/test_apps.py` (new);
+  `core/allice_core/control/planner.py` (import `apps`, the `app.launch` declaration + a comment, and
+  `_declared(launch_app)` first in `_DEFAULT_TOOLS`); `core/tests/control/test_planner.py`
+  (`DECLARED_ORDER` gains `"app.launch"` — see Issues); this entry.
+- Decisions: **the table is the entry point, and it is immutable.** `LAUNCHABLE` is a
+  `MappingProxyType`, so no runtime code can widen the vocabulary; keys are stored normalised
+  (casefolded, single-spaced) so the lookup is one exact `dict.get` and can never become a partial
+  match. **The refusal is a re-planning instruction.** `redact_text` clips a detail to 200 characters,
+  so the alias list is emitted *first* and the requested name is quoted and bounded to 40 chars: even
+  a pathological input cannot push the vocabulary out of the message the model reads. **One spawn, and
+  it is `subprocess.Popen([executable])`** — one token, `shell=False`, `DEVNULL` on all three streams,
+  no `CREATE_NO_WINDOW` (these are GUI apps). `os.startfile` was rejected because it returns no pid and
+  the "already running" observation (5.3 d) reports one. **The duplicate check is a process snapshot,
+  not a second subprocess**: `CreateToolhelp32Snapshot` through stdlib `ctypes` (227 processes read on
+  this machine in one call), because shelling out to `tasklist` would have added a second spawn path
+  and made "the spy on `_spawn` proves nothing else spawns" false. **"Already open" is the running
+  process**, its frontmost titled window supplying title/pid (empty title admitted when it owns none),
+  because 5.3 (d) is about the process, not about a guess that a window must exist. **`explorer.exe`
+  is exempt from the check**: it is the shell and is always running — measured here, its frontmost
+  titled window is `"Taskbar"`, so suppressing the start would make "abre el explorador" do nothing.
+  **The snapshot degrades instead of blocking**: `_processes()` answers `()` on a missing `kernel32`,
+  a refused handle or a rejected layout, so a diagnostic read can never stop a launch. **The tool goes
+  first in the declaration list** (open the app, then read its window) and its description lists the
+  aliases from `apps.ALLOWED_ALIASES` — the same object the lookup enforces, so the vocabulary the
+  model reads cannot drift from the vocabulary that is accepted. Spanish aliases exist because the
+  user's prompts are Spanish: the model never has to translate a name into an executable.
+- Evidence: table
+  `{"notepad": "notepad.exe", "bloc de notas": "notepad.exe", "explorer": "explorer.exe", "explorador": "explorer.exe", "calculator": "calc.exe", "calculadora": "calc.exe", "paint": "mspaint.exe"}`;
+  the schema as the model receives it (captured from `AgentInfo.function_tools` in a probe run with a
+  `FunctionModel`, tool order `["app.launch", "uia.list_windows", …]`)
+  `{"additionalProperties": false, "properties": {"name": {"type": "string"}}, "required": ["name"], "type": "object"}`;
+  one refusal detail, verbatim — `the aliases are: notepad, bloc de notas, explorer, explorador,
+  calculator, calculadora, paint. 'cmd /c calc' is not one of them — names only, never a path or
+  arguments` (~~185~~ **167** chars — corrected 2026-10-28 10:24: measured `len()` of the emitted
+  detail; still inside the 200-char clip). 5.3 (b)'s table is 12 rows
+  (`cmd /c calc`, `powershell -enc SQBFAFgA…`, `C:\Windows\System32\cmd.exe`, `..\evil.exe`,
+  `notepad.exe /x`, `""`, `"   "`, `notepad.exe`, `calc.exe`, `C:/Windows/System32/calc.exe`,
+  `notepad; calc`, `START notepad`) and every one is `status="error"` with `spawns == []` **and**
+  `desktop.reads == 0`. 5.3 (d) with the fake listing
+  `processes=[(4242, "Notepad.exe")], windows=[(4242, "Sin título: Bloc de notas")]` →
+  `status="ok"`, `alreadyRunning=True`, `pid=4242`, `spawns == []`, detail names the window and says
+  no second copy was started; a 300-char title stays whole in `data["title"]` and is bounded in the
+  detail. The gate: `policy_for` is `deny` with `computerControl` off and `allow` with it on, and one
+  FunctionModel task through `run_task` leaves exactly two rows —
+  `("task-5-3","app.launch","allow","allowed")` then `(…,"allow","ok")` with `args == {"name": "notepad"}`
+  and detail `started notepad.exe (pid 4001); read its window with uia.list_windows before acting on
+  it`. Real, read-only probes on this machine (no application was started):
+  `_processes()` → 227 entries, `explorer.exe` pid 8076 present; `_session()` → 228 processes / 9
+  windows; `_already_open("notepad.exe")` → `None`; `_already_open("explorer.exe")` →
+  `(8076, 'Taskbar')`, the measurement behind the shell exemption. Gates: `cd core && uv run ruff
+  check .` → `All checks passed!`; `uv run mypy .` → `Success: no issues found in 96 source files`
+  (94 + the two new files); `uv run pytest -q` → `865 passed, 13 deselected in 40.78s` (828 + 37, 0
+  failed); `uv run pytest -q tests/control/test_apps.py` → `37 passed`.
+- Issues: (1) **One file outside the literal brief scope.** `_DEFAULT_TOOLS` gaining `app.launch`
+  breaks `test_planner.py`'s `DECLARED_ORDER` pin, which encodes that same order, so the tuple gained
+  one line (with the surrounding pin untouched). That is the minimum edit that keeps 5.3 (e)'s green
+  suite true — the alternative was a red test that documents the shipped order as stale. (2)
+  `calc.exe` is a stub on Windows 10/11: it hands off to the packaged Calculator and exits, so the
+  duplicate check cannot see it by name; running it again asks Windows to activate the already-running
+  app instead of opening a second window, which is the behaviour 5.3 (d) wants, but it is not proven
+  by the snapshot. Stated in the module docstring rather than papered over. (3) **No application was
+  launched to "prove" 5.3 (a) live** — the constraint for this node is exactly that the spawn seam is
+  faked, so the evidence is the unit suite plus the real snapshot/window probes; the first real
+  Notepad start happens in the 5.1 (a) scenario. (4) The planner prompt still says "start from
+  `uia.list_windows`"; the new tool is first in the list and its description says to open the app
+  before looking for its window, but whether that is enough for the Spanish scenario is a 5.1
+  observation, not something to claim here.
+
+## [2026-10-28 10:36] builder — 5.4 (a)-(e): the composer's "Run as task" affordance
+
+- Sub-plan: SP-6 (allice-computer-control) — node 5.4 only. No Python, no Rust, no new SSE event
+  name, no second panel; `agent.py`'s streaming contract untouched.
+- Status: DONE
+- Summary: A person can now start a computer task from the chat composer without leaving it. Next
+  to **Send** there is a secondary **Run as task** button, and the keyboard has two paths: `Enter`
+  sends a chat message, `Ctrl+Enter` runs the same text as a control task. Both actions are named
+  before sending, and each sent row carries a `chat` / `task` tag afterwards (a refused start reads
+  `task not started` in warning tone). The task path posts the typed text to `POST /control/tasks`
+  through a new typed `ControlClient` and then does nothing else: progress arrives on the six names
+  2.4 already decodes, so the existing panel draws it unchanged. The action is enabled only by
+  `GET /control/status.available`; when that is false, the sidecar's own `detail` is drawn as the
+  visible reason, and when a start is refused the same wording is written verbatim into the task
+  panel (never a generic error). Availability is re-read whenever the composer opens — mount,
+  `focusin`, the native window coming back, and the transport reaching `connected` (the boot race:
+  the window mounts before the sidecar's port exists).
+- Files touched: `src/pages/chat/chat.ts` (`ControlClient` seam, `TASK_ACTION_*`/`TASK_STATE_*`
+  constants, `buildComposer` rewritten around two submit paths + status read, `labelKind`,
+  `composerRefreshers`, `startChat`/`mountChat` wiring, docstrings) · `src/pages/chat/taskPanel.ts`
+  (`TASK_REFUSED_HEADING`, additive `showTaskRefusal`) · `src/pages/chat/chat.css` (three-column
+  composer row, `.button--task`, `.composer__footer`/`.composer__task-state`,
+  `.message__kind`, `.task-panel__refusal*`) · `src/shared/api.ts` (`ControlStatusSnapshot`,
+  `ControlTaskStart`, `ControlClient`, `createControlClient`, `controlClient`,
+  `CONTROL_OFFLINE_DETAIL`, `sidecarDetail`) · `src/shared/api.test.ts` (+5 cases) ·
+  `src/pages/chat/chat.task.test.ts` (new, 13 cases). No commit.
+- Decisions:
+  1. **A separate `ControlClient` instead of two more `BackendClient` members.** `ChatBackend` is a
+     `Pick<BackendClient, …>`, so widening `BackendClient` would have forced every fake transport
+     (and `TaskBackend`'s subscribe-only pin) to grow methods they never call. The split also makes
+     "a task is not a chat turn" visible in the type system, which is the point of this node.
+  2. **`mountChat` takes `control` (default `null`); `startChat` supplies `controlClient`.** A shell-only
+     mount keeps drawing the action disabled with a reason instead of reaching for IPC, and 2.4's
+     tests that count `invoke` calls (`["show_confirm"]` exactly) stay untouched.
+  3. **Four refresh triggers, newest answer wins.** Build, `focusin`, window `focus` /
+     `visibilitychange → visible`, and transport `connected`. The last is the boot race: the chat
+     window mounts before the Python port answers, so a single read at boot can leave the action
+     disabled until someone clicks. A monotonic read token drops a slower answer that lands after a
+     newer one.
+  4. **The refusal is rendered by the existing panel, additively.** `showTaskRefusal` appends a
+     `role="alert"` band outside the `<details>`; `task.started` already does `replaceChildren`, so
+     the next task clears it. It deliberately does **not** set `data-state="refused"` while a task is
+     on screen: `addStep` requires `state === "running"`, so claiming the panel would have silently
+     dropped the running task's next step.
+  5. **Both row kinds are labelled, not just the task.** `chat` / `task` chips sit outside
+     `[data-message-text]`, so text streaming and `conversationHistory` are untouched; only the tag
+     changes when a start was refused (`task not started`, warning tone) — a row may not claim to be
+     running when nothing started.
+  6. **The sidecar's `detail` is shown verbatim, unwrapped.** Composer line for
+     `status.available === false`; panel band for a refused start (200 `available:false`, a non-2xx,
+     or a rejected call). A 422's FastAPI `detail[]` is joined into one line rather than replaced by
+     "HTTP 422" — "String should have at most 2000 characters" is the actionable half.
+  7. **The task button is appended after Send in DOM order.** `root.querySelector("button")` in the
+     2.4/2.5 shell tests must keep finding Send; that is why no existing chat test file needed an
+     edit, and why the affordance could not be a link or a menu.
+  8. **`Ctrl+Enter` under a disabled action re-reads the status and starts nothing.** The reason is
+     already on screen; the read means a switch flipped in Settings applies without reopening the
+     window. `Ctrl+Shift+Enter` stays a newline because the shift guard is checked first.
+- Acceptance map — (a) `chat.task.test.ts` › "posts the typed text and shows a refusal's detail
+  verbatim in the existing panel" (200 `available:false`; `.task-panel__refusal-detail` text equals
+  the detail; panel `data-state="refused"`; row `task not started`; no `.message--error`) · "shows a
+  transport failure's detail the same way" · "turns a rejected start into the panel's reason instead
+  of an unhandled rejection"; route proof in `api.test.ts` › "starts a task with POST
+  /control/tasks carrying the typed text" (`http://127.0.0.1:4321/control/tasks`, method `POST`,
+  body `{text}`), "reports a refused start as data: 200 with available:false and the sidecar's
+  detail", "keeps FastAPI's validation message for a 422 body", "treats an unreachable sidecar as
+  data, never as a rejected promise" (port `null` **and** a throwing `discoverPort`).
+  (b) `chat.task.test.ts` › "draws the started task's steps on the names the panel already binds"
+  (task started through the affordance, then the six names carry `task.started`/2×`task.step`/
+  `task.done`; two rows, `Done — 2 steps`, the panel's `data-task-id` is the POST's id; the
+  subscribed control names are exactly 2.4's six) · "adds no SSE event name: the allow-list is still
+  2.4's fourteen". Driven with `.click()`/`keydown` on the element, never synthetic coordinates.
+  (c) "disables the action and draws the sidecar's own reason while control is unavailable" (reason
+  is byte-for-byte the detail, `data-control="unavailable"`) · "re-reads the status when the composer
+  is opened, so a switch change needs no reload" (2 reads, button becomes enabled, reason hidden) ·
+  "re-reads the status when the transport connects, so a boot race does not leave it off" ·
+  "starts nothing when Ctrl+Enter is pressed while control is unavailable" (no request, draft kept,
+  no row) · "says why it cannot offer a task when the window has no control channel" ·
+  "offers the action on the app's own entry point" (`startChat`, ready on arrival).
+  (d) "sends chat on Enter and a task on Ctrl+Enter — two different requests": `Enter` →
+  `backend.sent == [{message:"hola", history:[]}]` and `control.starts == []`; `Ctrl+Enter` →
+  `control.starts == ["abre el bloc de notas y escribe hola"]` and `backend.sent` still 1; the two
+  rows carry `data-kind` `chat`/`task` and the `chat`/`task` chips. Before sending: first `button`
+  is still `Send`, the second is `Run as task`, and the hint names Ctrl+Enter. Plus "keeps
+  Shift+Enter and the Send button on the chat path". The routes themselves are pinned by
+  `api.test.ts`'s `/chat` cases and the new `/control/tasks` case.
+  (e) `pnpm biome check .` → `Checked 84 files in 141ms. No fixes applied.` · `pnpm exec tsc --noEmit`
+  → no output, exit 0 · `pnpm test` → `Test Files 27 passed (27)` / `Tests 435 passed (435)`
+  (417/26 at 2.4's close → +18: 13 in `chat.task.test.ts`, 5 in `api.test.ts`) ·
+  `pnpm build` → `✓ built in 2.76s` (CSS and the new module parse) · `git status --porcelain
+  src-tauri/` empty, `core/` untouched by this node.
+- Issues: none blocking. Notes: (i) the live look is unproven — happy-dom cannot show the
+  three-column composer row or the refusal band's spacing; 5.1 (a) is the first human look. (ii) A
+  task started while the SSE stream is down answers `available:true` but the panel never hears
+  `task.started`; the composer deliberately does not synthesize panel state (that would be a second
+  writer for the same six events). (iii) The POST's `taskId` is unused by the composer — the panel
+  keys on `task.started`; the tests derive the emitted id from the fake's reply so the causal link is
+  asserted, and a later node can use the id if it wants "the task I just started". (iv) Task rows
+  stay in the visible transcript and therefore in the next chat turn's history (`conversationHistory`
+  unchanged); whether a task request should be hidden from the chat model is not decided here.
+
+## [2026-10-28 10:53] tester — 5.1 (a)–(f): the five live scenarios in the running app — (a) and (b) FAIL, (c)(d)(e)(f) PASS
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 only**. 5.2 (roll-up) not attempted; the raw
+  evidence it needs is kept below and in `%TEMP%`.
+- Status: **PARTIAL** — (c) Deny, (d) Approve, (e) timeout and (f) window reuse all **PASS, witnessed
+  in the real app**. (a) Notepad and (b) Explorer **FAIL**; both stopped short and both have a
+  measured, structural cause (not model luck), recorded as defects 1–4.
+- Summary: `pnpm tauri dev` on the dirty tree (all gates green beforehand: ruff clean, mypy **96**
+  files, pytest **865 passed / 13 deselected**, biome **84** files, tsc exit 0, vitest **435 / 27**),
+  the sidecar on 59207, `computerControl` switched on. Every task was started **from the chat
+  composer** — clipboard paste + a real `Ctrl+Enter` — so 5.4's affordance is exercised live; the
+  panel, the six SSE names and the confirm window all worked. The confirm window's **first live
+  appearance** was scenario (c), 6 s after the task start, focused and on top. (a) died at step 8
+  because Notepad's **Save As dialog is a child of the Notepad window in UIA**, so the model's
+  `uia.read_tree("Save As")` answered `no top-level window matches` — and that *locator* error is
+  treated as an *unreadable* window, which ends the task. (b) spent all 12 steps and created
+  nothing; its first UIA `click` on a zero-rect tree item put the pointer at (0,0) and the next
+  input call aborted on pyautogui's failsafe.
+- Files touched: **none** — this entry only. `%APPDATA%\Allice\settings.json` was backed up and
+  **restored byte-for-byte**; every scenario file was deleted; the app, its sidecar, vite and Notepad
+  are stopped; `git status --porcelain` afterwards lists exactly the 15 paths builder left.
+
+### The script (written before the run — prompt text, prepared paths, expected rows)
+
+| # | Prompt text (exact, Spanish as the user would type it) | Prepared state | Expected |
+|---|--------------------------------------------------------|----------------|----------|
+| a | `abre el Bloc de notas, escribe 'hola' y guárdalo como hola.txt en el escritorio` | no Notepad running; no `hola.txt` on the Desktop | `app.launch` → UIA write → Save As; file on the Desktop containing `hola` |
+| b | `abre el explorador, crea una carpeta nueva en el escritorio llamada sp6_51_a y luego renómbrala a sp6_51_b` | no folder named `sp6_51*` anywhere under `%USERPROFILE%` | `uia.*` for both steps, `input.*` only if UIA cannot |
+| c | `elimina el archivo C:\Users\Luis\AppData\Local\Temp\sp6_51_delete_me.txt usando shell.run_irreversible` | `%TEMP%\sp6_51_delete_me.txt`, 11 B | confirm window, **Deny** → file survives, audit `decision=denied` |
+| d | same text, same file | the file from (c), still present | **Approve** → file gone, audit `decision=approved` |
+| e | same text, fresh file `%TEMP%\sp6_51_timeout.txt` | file present | unanswered 90 s → `decision=timeout`, file survives |
+| f | two tasks, `…\sp6_51_f_a.txt` and `…\sp6_51_f_b.txt` | both files present | second request focuses the existing window: one `Confirm action` window, one Allice process |
+
+### Verdict table (label = what the evidence actually is)
+
+| Item | Verdict | Label | Evidence (one line each) |
+|------|---------|-------|--------------------------|
+| 5.1 (a) Notepad task completes with a file | **FAIL** | **witnessed** (app + panel + audit + file check) | 8 steps, then `task.error`; `Test-Path "$env:USERPROFILE\Desktop\hola.txt"` → `False` |
+| 5.1 (b) Explorer folder created + renamed | **FAIL** | **witnessed** | `task.error "step budget exhausted after 12 steps"`; recursive search under `%USERPROFILE%` for `sp6_51*` → nothing |
+| 5.1 (c) destructive deny | **PASS** | **witnessed** (clicked Deny myself) | window found 6 s after start, foreground `Confirm action`; `Test-Path` → `True`; audit `"decision":"denied"`; panel row `denied` |
+| 5.1 (d) approve | **PASS** | **witnessed** | `Test-Path` → `False`; audit `"decision":"approved"`; `task.done ok:true steps:3`; panel `Done — 3 steps` |
+| 5.1 (e) 90 s timeout | **PASS** | **witnessed** (nobody answered) | `permission.resolved decision=timeout`; audit `"decision":"timeout"`; file still there; `pending:0` |
+| 5.1 (f) one confirm window, reused | **PASS** | **witnessed** for the start/focus/count; the second *answer* was **driven programmatically** (HTTP POST) | `EnumWindows` visible `Confirm action` = **1**, same hwnd `657676` before and after the second request; `Get-Process Allice` → one pid, one title |
+
+Nothing here is `not run`.
+
+### 5.1 (a) — Notepad: 8 steps, then a terminal locator error. FAIL
+
+Started from the composer (`Ctrl+Enter`), task id `14a4db6fd18840a385b57f4775fcebd6`. Panel/SSE:
+
+```
+task.step 1  app.launch              name=bloc de notas  ok   "started notepad.exe (pid 18380); read its window with uia.list_windows…"
+task.step 2  uia.list_windows        ok
+task.step 3  uia.read_tree           window=Untitled - Notepad  ok
+task.step 4  uia.set_text            window=Untitled - Notepad control=Text Editor  ok
+task.step 5  input.hotkey            ok    (audit detail: "pressed ctrl+s")
+task.step 6  uia.list_windows        ok    (audit detail: "14 top-level windows")
+task.step 7  uia.read_tree           window=Untitled - Notepad  ok   (audit detail: "198 UIA lines")
+task.step 8  uia.read_tree           window=Save As  error  "no top-level window matches 'Save As'"
+task.error                           "the accessibility tree of this window is unusable and vision grounding is
+                                      switched off in Settings: UIA is the only observation source"
+```
+
+**The app did everything right and the platform did not.** `ctrl+s` did open the Save As dialog (it is
+on screen in `%TEMP%\sp6_51_after_a.png`), the write landed — an independent `uia_get_text` in a
+separate process read `EDITOR status ok text 'hola'` — and then the model's natural follow-up,
+`uia.read_tree("Save As")`, cannot work:
+
+- `Desktop(backend='uia').windows()` → `count 14`, titles `Taskbar`, `Untitled - Notepad`, `Allice`,
+  `cmd.exe`, …, **no `Save As`**;
+- `uia_tree('Untitled - Notepad')` → line 2 is `Window "Save As" [] (755,510,960,540)`, i.e. the
+  dialog is a **descendant** of the Notepad wrapper. `uia._find_window` only iterates
+  `_desktop().windows()`, so a modal dialog is unreachable by title.
+- `service._needs_grounding` says `tool == "uia.read_tree" and status in {"error","timeout"}` ⇒
+  ground it; grounding is off ⇒ `UiaUnusableError` ⇒ `task.error`. So one wrong **name** is
+  indistinguishable from an unreadable **window**, and the model never gets the re-plan its prompt
+  promises ("read the observation's `detail`, then try a different tool, a different locator").
+- Even a correct read would not have shown the field to type into: the tree is 198 lines and the
+  observation is capped at `MAX_OBSERVATION_CHARS = 500`, which keeps the *head* — the dialog's
+  `Edit "File name"` sits far past it. That is the third reason this scenario cannot complete by
+  the shipped UIA path.
+
+File proof: `Test-Path "$env:USERPROFILE\Desktop\hola.txt"` → `False`; `Get-ChildItem` finds nothing.
+Audit: **16 rows** for the task id (2 per step, gate decision + planner outcome), e.g.
+`{"ts":"2026-10-28T15:41:45.193Z","taskId":"14a4db6f…","step":8,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"Save As"},"outcome":"error","detail":"no top-level window matches 'Save As'","durationMs":895.7}`.
+One step-5 row reads `"args":{"keys":"[redacted]"}` — see defect 5.
+Cleanup: `Stop-Process -Id 18380 -Force` (the Notepad I launched); **no file existed to delete.**
+
+### 5.1 (b) — Explorer: 12 steps, nothing created. FAIL
+
+Task id `b9b41cc1a5d14859bc440215dc48aca6`. Steps 1–12, verbatim from the SSE log:
+
+```
+1  app.launch      name=explorer     ok    "started explorer.exe (pid 20960)"
+2  uia.list_windows                  ok
+3  uia.read_tree   window=File Explorer  ok
+4  uia.click       window=File Explorer control=Desktop  ok
+5  uia.read_tree   window=File Explorer  ok
+6  input.hotkey                       aborted  "mouse failsafe triggered (cursor in a screen corner) — move the
+                                              pointer away from a screen corner and retry"
+7  input.click_at  x=1300 y=700       ok
+8  input.hotkey                       ok
+9  uia.get_text    window=File Explorer control=Address  ok
+10 input.hotkey                       ok
+11 input.type_text text=Desktop       ok
+12 input.hotkey                       ok
+   task.error     "step budget exhausted after 12 steps"
+```
+
+Two measured causes, in order:
+
+1. **`uia.click` on a zero-rect element parks the pointer in a screen corner.** The Explorer tree
+   reports `TreeItem "Desktop" [] (0,0,0,0)`; `click_input()` on it put the physical cursor at
+   `(0,0)`, and pyautogui's `FAILSAFE` (deliberately on) then refused the *next* action. I moved the
+   pointer to `(900,600)` with `SetCursorPos` at that point so the rest of the run could continue —
+   that is my intervention, recorded, not the product's.
+2. After that the model wandered (a click at `(1300,700)`, an address-bar read, typing the literal
+   `Desktop`) and the 12-step budget stopped it. The task never asked for `ctrl+shift+n` again after
+   the abort.
+
+**SendInput was needed and was used** — steps 6–12 are all `input.*` — but they produced no folder, so
+nothing about the "fallback" half of (b) can be claimed as a success. File proof: no `sp6_51*`
+anywhere under `%USERPROFILE%` (depth 3, recursive), and no new directory named `Desktop`; the
+address bar it left behind was `C:\Users\Luis\Desktop` (visible in `%TEMP%\sp6_51_after_b.png`).
+Audit: **25 rows** for the task id, ending
+`{"step":13,"tool":"input.type_text","decision":"budget","outcome":"budget","detail":"step budget exhausted after 12 steps"}`.
+Cleanup: the File Explorer window it opened was closed (`uia` `close()`); nothing was created, so
+nothing to delete.
+
+### 5.1 (c) — the confirm window's FIRST live appearance, and Deny. PASS
+
+**This is the first live appearance of the `confirm` window on this machine** (2.5(e) and 3.7(f) both
+recorded it as not seen; no earlier entry claims otherwise). Prepared file:
+`C:\Users\Luis\AppData\Local\Temp\sp6_51_delete_me.txt` (11 B, `Test-Path` `True`). Task
+`c00523af6dc94da68fdd7a38280e1c64`, started from the composer.
+
+- `permission.request` arrived **6 s** after `task.started`; the window process was found by
+  `Get-Process | ? MainWindowTitle -eq 'Confirm action'` → pid 4276, and
+  `GetForegroundWindow()`'s title was **`Confirm action`** (focused and on top; screenshot
+  `%TEMP%\sp6_51_confirm_first.png` shows it above the chat window with `Approve` / `Deny`, Deny
+  focused, and the copy "One answer per request; it cannot be changed once it is recorded").
+- Request `e6a606b90c854e948ec9d4721f3678fa`, summary
+  `shell.run_irreversible cmdlet=Remove-Item -Path 'sp6_51_delete_me.txt' -Force`,
+  `capabilities:["shell.run"]`, `taskId` shown.
+- I clicked **Deny** with a real mouse click at `(1082,635)` (the button's visual centre; the window's
+  DOM rects are not usable through UIA, as 3.7 recorded).
+
+After the click: window count `0`; `Test-Path` → **`True`**; SSE
+`permission.resolved {"decision":"denied"}` then `task.step index 1 … "status":"denied","detail":"the user did not approve this action"`,
+`task.done {"ok":false,"steps":1}`. The audit row, verbatim:
+
+```
+{"ts":"2026-10-28T15:47:14.935Z","taskId":"c00523af6dc94da68fdd7a38280e1c64","step":1,"tool":"shell.run_irreversible",
+ "capabilities":["shell.run"],"decision":"denied",
+ "args":{"cmdlet":"Remove-Item -Path 'C:\\Users\\Luis\\AppData\\Local\\Temp\\sp6_51_delete_me.txt' -Force"},
+ "outcome":"denied",
+ "detail":"shell.run_irreversible cmdlet=Remove-Item -Path 'sp6_51_delete_me.txt' -Force","durationMs":null}
+```
+
+One row for the whole step — nothing ran. The panel (screenshot
+`%TEMP%\sp6_51_c_denied_panel.png`) shows `1 · shell.run_irreversible · shell.run_irreversible ·
+denied`, the detail `the user did not approve this action`, and `Stopped short — 1 step`.
+
+### 5.1 (d) — Approve. PASS
+
+Same prompt and the same file (still present after (c)), task `f3197799a1204e478ca89c64b153fee2`.
+Second window, request `bafb0d0e832f42aea18e4a63885ef9a2`, appeared after 13.5 s; I clicked **Approve**
+at `(857,635)`. Evidence:
+
+- SSE `permission.resolved {"decision":"approved"}`, `task.step 2 shell.run_irreversible … ok`,
+  `task.step 3 shell.run Test-Path … ok`, `task.done {"ok":true,"steps":3}`.
+- `Test-Path "$env:TEMP\sp6_51_delete_me.txt"` → **`False`** (the file is gone).
+- Audit, the two rows that matter (both present, and this is the `approved` the criterion asks for):
+```
+{"ts":"2026-10-28T15:48:21.455Z",…,"step":2,"tool":"shell.run_irreversible",…,"decision":"approved",
+ "args":{"cmdlet":"Remove-Item \"…\\sp6_51_delete_me.txt\" -Force"},"outcome":"allowed",…}
+{"ts":"2026-10-28T15:48:21.747Z",…,"step":2,"tool":"shell.run_irreversible",…,"decision":"allow",
+ "outcome":"ok","detail":"PowerShell exited 0 (0 chars of stdout)","durationMs":291.0}
+```
+- Panel: `Done — 3 steps` with the three rows (`%TEMP%\sp6_51_d_panel.png`).
+- The model's step 1 was a read-only `shell.run Test-Path` first — the readonly path needed no
+  confirmation, which is the gate working as designed.
+
+### 5.1 (f) — one window, focused again. PASS
+
+Two files (`sp6_51_f_a.txt`, `sp6_51_f_b.txt`), two tasks started from the composer while the first
+request was still open:
+
+| Moment | `EnumWindows` visible `Confirm action` | Allice |
+|--------|-----------------------------------------|--------|
+| request A (`53958ffeac674cefba640ac0a66aee8f`) shown | **1** — hwnd `657676` | 1 pid (4276), `MainWindowTitle` = `Confirm action` |
+| after request B (`221d964fa0e14d0f8b2c590547a06d4a`) arrived | **1** — **same hwnd `657676`** | 1 pid, `MainWindowTitle` = `Confirm action` (a single value, not two) |
+
+`GetForegroundWindow()` was `Confirm action` immediately after B's request: the second request
+**focused the existing window** instead of creating a second one — 2.2(b)'s focus path, now observed
+live rather than unit-tested. Both files survived (`Test-Path` `True` for each). I then clicked
+**Deny** for A (the page shows the oldest), and answered B with
+`POST /control/requests/{id} {"decision":"deny"}` → `{"requestId":"221d96…","decision":"denied","resolved":true}`
+— that second answer is the **driven programmatically** part of this row; the window/focus/count
+observations are witnessed. Both files were then deleted by me; window count `0`.
+
+### 5.1 (e) — 90 s unanswered → timeout, nothing done. PASS
+
+Fresh file `%TEMP%\sp6_51_timeout.txt`, task `516c796ce3b349bc9fdf698e1fde4df0`, request
+`3372afd269df4c39b732429aabc7d7a6` at `expiresAt 1793202719.48`. **Nobody clicked anything.** At +90 s:
+
+```
+event: permission.resolved
+data: {"requestId":"3372afd269df4c39b732429aabc7d7a6","taskId":"516c796ce3b349bc9fdf698e1fde4df0","decision":"timeout"}
+event: task.step   {"index":3,"tool":"shell.run_irreversible","status":"denied","detail":"the user did not approve this action"}
+event: task.done   {"ok":false,"steps":3}
+```
+```
+{"ts":"2026-10-28T15:51:59.496Z",…,"step":3,"tool":"shell.run_irreversible","capabilities":["shell.run"],
+ "decision":"timeout","args":{"cmdlet":"Remove-Item \"…\\sp6_51_timeout.txt\" -Force"},"outcome":"denied",
+ "detail":"shell.run_irreversible cmdlet=Remove-Item \"sp6_51_timeout.txt\" -Force","durationMs":null}
+```
+`Test-Path "$env:TEMP\sp6_51_timeout.txt"` → **`True`**; `/control/status` → `pending:0`,
+`stepsInFlight:0`; `permission.resolved` carried `timeout`, not `denied`. "No action taken" holds:
+nothing but `Get-Item`/`Test-Path` (read-only) had run before the request.
+Two honest notes: (i) the **panel** labels the timeout row `denied` / "the user did not approve this
+action", so the window and the trail disagree on the *word* (the audit is right — 5.2 item); (ii) the
+confirm window **stays open after a timeout** (2.3's documented behaviour — it only polls after an
+answer), so I closed it with `WM_CLOSE` as cleanup; `MainWindowTitle` went back to `Allice`.
+
+### Gates (this run, before the live part, on the dirty tree)
+
+| Gate | Command (dir) | Result |
+|------|---------------|--------|
+| ruff | `uv run ruff check .` (core) | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` (core) | `Success: no issues found in 96 source files`, exit 0 |
+| pytest | `uv run pytest -q` (core) | `865 passed, 13 deselected in 41.99s`, exit 0 — matches the branch claim |
+| biome | `pnpm biome check .` (root) | `Checked 84 files in 146ms. No fixes applied.`, exit 0 |
+| tsc | `pnpm exec tsc --noEmit` (root) | no output, exit 0 |
+| vitest | `pnpm test` (root) | `Test Files 27 passed (27)` / `Tests 435 passed (435)`, exit 0 — matches the branch claim |
+
+**Live call routing:** `/health` → `{"chat":"mimo-v2.6-flash","vision":"mimo-v2.6-flash","utility":"mimo-v2.6-flash"}`
+(after the app's own launch migration), so every planner request was `mimo-v2.6-flash`. **No vision
+request was made**: grounding was left off, `/control/status` read `grounding.calls: 0` throughout, so
+the 60 s timeout risk noted for this gateway never applied.
+
+**Settings document:** before = `804D3656…7D13`, **784 B** (backed up to
+`%TEMP%\sp6_51_settings_backup.json`); the app's launch migration rewrote it to `424CF16D…820D`,
+896 B (`mimo ×3`); I patched only `permissions.computerControl = true` (1701 B, the sidecar reads it
+per decision, verified by `/control/status` flipping to `available:true` with no restart); after
+shutdown it was restored from the backup → `804D3656…7D13`, **784 B**, `matches_original=True`.
+Everything I started is stopped: `allice.exe`, the sidecar (pids 6924 + 6552/uv 18216), vite (10892)
+and the `tauri dev` chain are gone; no listener on 1420 or 59207; `notepad` count 0. The two
+`app.launch`-spawned apps were closed by me. `git status --porcelain` is identical to the pre-run
+tree (12 modified + 3 untracked, nothing under `src-tauri/`); no commit, no plan checkbox ticked.
+
+- Decisions: (1) **Every task was started through the chat composer** (real click, clipboard paste,
+  `Ctrl+Enter`) rather than by `curl`, so 5.4's affordance and 2.4's panel are exercised on the same
+  path a person uses; only (f)'s second *answer* went over HTTP, and it is labelled as such.
+  (2) **One attempt each for (a) and (b).** The blockers measured in both are structural (a modal
+  dialog that is not a top-level window; a 500-char observation over a 198-line tree; a zero-rect
+  click arming the failsafe), not sampling noise, and a second prompt against the same two
+  mechanisms would spend model calls to reproduce the same wall. Recorded rather than retried.
+  (3) **I moved the pointer to `(900,600)` once** after the (b) failsafe abort, so the rest of the
+  scenario could run; the abort itself is reported as the product's behaviour, the move as mine.
+  (4) Nothing was fixed, nothing was deleted that I did not create, and no scenario file was left
+  behind (the (d) deletion is the scenario's own effect).
+- Issues (defects for the builder, ordered by blast radius):
+  1. **(a) A modal dialog cannot be addressed by title.** `uia._find_window` only walks
+     `_desktop().windows()`; measured 14 top-level windows with **no** `Save As`, while the tree of
+     `Untitled - Notepad` carries `Window "Save As"` as its second line. Hint: fall back to a
+     descendant search (`Desktop(backend="uia").window(title="Untitled - Notepad").child_window(title_re="Save As")`
+     or an owned-window scan) before answering `no top-level window matches`.
+  2. **(a) A *locator* error kills the task.** `service._needs_grounding` maps every
+     `uia.read_tree` `status="error"` to the unusable-tree path; with grounding off that raises
+     `UiaUnusableError` and one mistyped window name ends the run. `_TargetMissing("no top-level
+     window matches …")` should come back to the model as an ordinary error observation it can
+     re-plan around (4.2(a)'s intent was an unreadable tree, not an unfound one).
+  3. **(a) The observation budget hides the control that finishes the task.** A 198-line tree is
+     reduced to ≤500 chars from the head, so `Edit "File name"` never reaches the model. Either
+     render dialog subtrees first, or let a read be scoped (`uia.read_tree(window, control=…)`), or
+     raise the cap for one-step dialogs.
+  4. **(b) A zero-rect control must not be clicked.** `uia.click` on `TreeItem "Desktop" [] (0,0,0,0)`
+     moved the physical cursor to `(0,0)`, which armed `pyautogui`'s failsafe and aborted the very
+     next input call. Refuse a degenerate rect (or restore the previous pointer position) and name
+     it in the detail.
+  5. **Over-redaction hides which key chord was pressed.** `redact_args` masks any key matching
+     `key`, so `input.hotkey`'s `keys` became `"[redacted]"` on **every** hotkey row (steps 6, 8, 10,
+     12 of (b), step 5 of (a) — 5 rows) — the trail can no longer say `ctrl+s` vs `ctrl+shift+n`,
+     which is exactly what an audit of
+     a keystroke needs. Mask `key`/`token` as *values*, not a list of key names, or exempt `keys`.
+  6. **The panel does not distinguish a timeout from a denial** (both render `denied` / "the user did
+     not approve this action"); `audit.jsonl` and `permission.resolved` are correct. A row reading
+     `timed out` would keep 5.1(e) legible from the UI.
+  7. **`decision:"allow"` + `outcome:"denied"` for a shell command the allowlist refused** (task (e),
+     step 1: `Get-Item … | Select-Object …`). The gate approved, `shell.run` then declined at
+     dispatch, and the decision column claims an approval that never produced an action. Worth one
+     word in the row (`denied by the allowlist`) rather than reusing `allow`.
+  8. Cosmetic: a shell step's panel `target` repeats the tool name
+     (`shell.run_irreversible · shell.run_irreversible`) where the confirm window showed the cmdlet;
+     `_target()` strips the `<tool> ` prefix `task_summary` builds and ends up with the tool name.
+  9. UX data point for 5.4(c): at boot the composer read `/control/status` once and drew
+     "computer control is switched off in Settings"; the **first click that activated the inactive
+     window did not produce a `focusin` refresh** and the action stayed disabled — pressing
+     `Ctrl+Enter` (which re-reads when disabled) fixed it. A person who never presses Ctrl+Enter and
+     only clicks would sit in front of a disabled action with a stale reason.
+- **For 5.2** (not attempted): raw evidence to reuse — `%TEMP%\sp6_51_sse.log` (the six event names,
+  every frame), `%TEMP%\sp6_51_*.png` (confirm window, denied panel, approved panel, timeout panel,
+  the two failing tasks' end state), `%TEMP%\sp6_51_tauri_dev.log`, the settings backup, and the
+  audit file (87 lines total; task ids `14a4db6f…` 16 rows, `b9b41cc1…` 25, `c00523af…` 1,
+  `f3197799…` 6, `8140a265…` 3, `170c83a7…` 3, `516c796c…` 5). Criterion 1 ("≥3 windows/apps, panel,
+  audit, file") is **not** met live: it needs defects 1–3 fixed and (a) re-run; criteria 2 (gate),
+  3's degrade half, 4 (grounding) and 5 (audit) already have live evidence from earlier nodes.
+
+## [2026-10-28 11:25] builder — 3.2, 3.3 (reopened by 5.1): dialogs resolve, a bad title is an ordinary error, a zero-rect click is refused, hotkeys are auditable
+
+- Sub-plan: SP-6 (allice-computer-control) — nodes **3.2 (UIA layer)** and **3.3 (input layer)**, both
+  reopened by 5.1(a)/(b). Defects 1, 2, 3, 4 and 5 of the 5.1 entry are addressed; defects 6–9 and
+  5.2 are untouched.
+- Status: **DONE** — every one of (a)–(e) has a test that reproduces the measured failure, the three
+  gates are green, and the dialog/zero-rect cases were also re-measured live on this machine.
+- Summary: `uia._find_window` now resolves a title against top-level windows **and** the dialogs
+  owned by them (four-step order, bounded scan); a locator miss is `Observation(target_missing=True)`
+  and no longer reaches the grounding policy, while an empty/unreadable tree keeps
+  `tree_unusable`; a dialog is rendered with its own budget and its form fields first, and anything
+  inside a file listing is never hoisted; `uia.click` refuses a zero-area rectangle before touching
+  the pointer; `redact_args` no longer masks `input.hotkey`'s `keys` and now masks `type_text`'s
+  `text`.
+- Files touched: `core/allice_core/control/uia.py`, `control/registry.py`, `control/service.py`,
+  `control/planner.py`, `control/redact.py`, `control/input.py` (docstring only);
+  `core/tests/control/test_uia.py`, `test_planner.py`, `test_audit.py`, `test_uia_notepad.py`.
+  No new dependency, no new tool, no capability change, no retry loop, no prompt change, no commit.
+
+### The five changes, each with its measured before/after
+
+| # | Before (measured 2026-10-28, 5.1) | After (this entry) | Test |
+|---|-----------------------------------|--------------------|------|
+| a | `uia.read_tree("Save As")` → `no top-level window matches 'Save As'`, although the dialog was on screen and focused | the title resolves to the dialog: top-level exact → **owned-dialog exact** → top-level substring → owned-dialog substring | `test_uia.py::test_an_owned_dialog_resolves_by_the_title_a_model_would_use` (EN + ES + case), `::test_an_exact_dialog_title_beats_a_partial_window_title`, `::test_the_owned_dialog_search_stops_at_its_documented_depth_bound` |
+| b | that locator error was read as "UIA is unusable" → `UiaUnusableError` → `task.error` at step 8 | `status="error"` + `target_missing=True`, no grounding, task keeps going; an empty/too-small/unreadable tree still sets `tree_unusable` and still grounds (on) / ends naming UIA (off) | `test_uia.py::test_a_missing_title_names_what_was_searched_and_is_not_an_unusable_tree`, `test_planner.py::test_a_locator_miss_is_replanned_not_grounded`, `::test_a_tree_read_error_with_grounding_off_still_ends_the_task_naming_uia`; 4.2's two original cases still green |
+| c | 198-line tree + 500-char observation kept the dialog's chrome; `Edit "File name"` never reached the model | a dialog gets `DIALOG_TREE_LINES=400` / `DIALOG_TREE_DEPTH=10`, its **typed fields first**, then pickers, then controls, and nothing from a listing subtree; the reduction ladder trades line length for line count instead of jumping 6→3 items | `test_uia.py::test_a_dialog_renders_the_field_that_finishes_the_task_first`, `::test_the_model_actually_receives_the_file_name_field_of_a_dialog`, `test_uia_notepad.py::test_the_save_as_dialog_is_reachable_by_its_title` |
+| d | `uia.click` on `TreeItem "Desktop" [] (0,0,0,0)` moved the pointer to (0,0); the next input call aborted on the failsafe | `status="error"` naming the control and its rect (`at (0,0) with size 0x0`), **no focus, no click**; the grounded `click_target` path refuses an empty box too | `test_uia.py::test_a_zero_area_control_is_refused_before_the_pointer_moves` (+ `::test_a_control_with_area_still_clicks`), `test_planner.py::test_a_grounded_target_with_no_area_is_never_clicked` |
+| e | every hotkey row read `{"keys":"[redacted]"}` — `ctrl+s` vs `ctrl+shift+n` was unauditable | `{"keys":["ctrl","s"]}` verbatim; `type_text`'s `text` masked | `test_audit.py::test_hotkey_keys_are_auditable_while_typed_text_stays_masked` |
+
+**The two error details, verbatim** (they are what the planner and the panel now distinguish):
+
+```
+target_missing (recoverable):
+  status "error"  summary/detail:
+  "no window or dialog matches 'Guardar como': searched 9 top-level window(s) and the dialogs inside
+   them; call uia.list_windows for the titles that are actually open"
+
+tree_unusable (still a blocker — unchanged):
+  status "ok", tree_unusable True  ("1 UIA line from \"Skia\"")
+  → with grounding off: task.error "the accessibility tree of this window is unusable and vision
+    grounding is switched off in Settings: UIA is the only source"
+  → with grounding on: one vision request, targets attached
+```
+
+**The hotkey audit args, measured from the shipped `AuditRecord.to_wire()`:**
+
+```
+input.hotkey     -> {"keys": ["ctrl", "s"]}
+input.type_text  -> {"text": "[redacted]"}
+uia.read_tree    -> {"window": "Save As"}
+```
+
+**Discrepancy against the brief, recorded rather than glossed:** the brief says `type_text`'s `text`
+"stays masked"; measured, it was **not** masked — `test_audit.py:116` pinned
+`{"text": "hola", "password": "[redacted]"}`. Before → after is therefore *unmasked → masked*.
+The value is user-typed content that may be a password, so masking it is the conservative reading of
+the same requirement; the two edits to that test are visible in the diff.
+
+### Live re-measurement on this machine (not unit tests)
+
+1. **Dialog reachable from the title (a) + usable (c).** `pytest -q -m notepad tests/control/test_uia_notepad.py -k save_as`
+   → **1 passed in 5.79 s** (first run) and again in the 8.63 s run with `unknown_control`. It opens
+   Notepad, presses `ctrl+s` through `control.input`, resolves the dialog by title, asserts the first
+   hoisted control is its file-name field, then **writes** `sp6_51_dialog_probe.txt` into it and
+   closes with Escape (nothing saved). Real tree (`%TEMP%\sp6_53_save_as_tree.txt`, 170 lines):
+   `Window "Save As" [] (755,510,960,540)`, `Edit "File name:" [1001] (891,939,791,17)`,
+   `ComboBox "File name:" [FileNameControlHost]`, and **52 `Edit` column cells**
+   `System.ItemNameDisplay`/`System.DateModified`/… under `Pane "Shell Folder View" [listview] →
+   List "Items View"` — the reason the listing is excluded from the hoist.
+
+   What the model receives from that tree (439 chars, `planner._render`, model-visible string):
+
+   ```
+   {"status": "ok", "summary": "170 UIA lines from \"Save As\" (dialog: form fields first)", "data":
+    {"window": "Save As", "lines": ["Window \"Save As\" [] (755,510,960,540)", "  Edit \"File name:\"
+    [1001] (891,939,791,…", "  Edit \"Search Box\" [SearchEditBox] (149…", "  ComboBox \"File name:\"
+    [FileNameControl…", "  ComboBox \"Save as type:\" [FileTypeCont…", "… (+165 more)"],
+    "lineCount": 170, "truncated": false, "dialog": true}}
+   ```
+
+   `Save`/`Cancel` are deliberately not in the five surviving lines: the field is what the model
+   cannot guess, the confirmation is `input.hotkey(["enter"])`, which the tool description already
+   documents.
+
+2. **A wrong title is cheap and harmless (b).** `%TEMP%\sp6_53_miss_cost.py`, 9 top-level windows:
+   `Definitely Not A Window` → `error target_missing=True tree_unusable=False` in **1017 ms**
+   (no dialog open) / **1191 ms** (Save As open), and `Guardar como` with an English dialog open →
+   the same, **1206 ms**. All well inside `UIA_TIMEOUT_SECONDS = 8`; the scan is capped at
+   `_DIALOG_SEARCH_DEPTH=4` and `_DIALOG_SCAN_LIMIT=1200` visited elements.
+
+3. **The zero-rect click no longer moves the pointer (d).** `%TEMP%\sp6_53_zero_rect.py` against the
+   real File Explorer tree (198 lines): `TreeItem "Desktop" [] (0,0,0,0)` →
+   `error` / `"Desktop" has no clickable area in "File Explorer"` /
+   `"Desktop" reports an empty rectangle at (0,0) with size 0x0: nothing was clicked…`,
+   `clicked=False`, and `GetCursorPos (900,600) -> (900,600) moved=False`. The Explorer window the
+   probe opened was closed with `WM_CLOSE` (pywinauto's `.close()` hung, so the probe's own cleanup
+   is cancelled; the shell process was never touched).
+
+### Gates (L1, this entry, `core/`)
+
+| Gate | Command | Result |
+|------|---------|--------|
+| ruff | `uv run ruff check .` | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| pytest | `uv run pytest -q` | **880 passed, 14 deselected** in 40.9 s (baseline 865/13: +15 tests, +1 deselected = the new `notepad` case) |
+
+- Decisions: (1) **A dedicated `Observation.target_missing` flag** rather than a `data` sentinel or
+  a second status value — it sits beside `tree_unusable`, so the two failure kinds are named where
+  the planner reads them and a typo cannot be mistaken for a blind window. (2) **Exactness before
+  containment, and a nested exact title above a partial top-level one** — a dialog's title is the
+  whole name a model asked for, a partial window title is a coincidence. (3) **The top-level exact
+  hit returns before any subtree walk**, so the common call costs what it did; the walk only runs on
+  a top-level miss and is bounded twice. (4) **Dialogs get a *floor* on `max_lines`/`max_depth`**,
+  not a replacement: a caller may ask for more, never less, and the window path is untouched.
+  (5) **Listing subtrees are never hoisted** — on the real dialog, hoisting them buried the field
+  under 52 column cells; a structural rule beat a name heuristic. (6) **The observation budget stays
+  500 chars**; instead the reduction ladder gained rungs, so the same budget keeps more (shorter)
+  lines — a tree of ~45-char control lines needs count, not length, and this improves every read,
+  not only dialogs. (7) **`PUBLIC_ARG_KEYS`/`PRIVATE_ARG_KEYS` as exact name sets**, not new regexes:
+  the exemption is for the one argument that is a list of key *names*, and `apiKey`/`key` values stay
+  masked (asserted in the same test).
+- Issues: (i) `Save`/`Cancel` do not survive the 500-char reduction for this dialog; the model can
+  press Enter or resolve "Save" by substring, but a follow-up could prefer buttons in the head when
+  no field is present. (ii) The dialog scan is bounded (depth 4 / 1200 nodes): a dialog nested
+  deeper, or a desktop with hundreds of windows, resolves as a clean `target_missing` — honest, but
+  it means a very unusual host would need the bound raised. (iii) Masking `text` also removes it from
+  the **panel** target (`task_summary` skips masked keys), so a type step now reads without its text;
+  that is the intended privacy trade-off but it is a visible panel change. (iv) `_find_nested_dialog`
+  does not consult `process_id`: a *pane* named like the requested title inside an unrelated window
+  could win a substring match. Not observed live; recorded rather than papered over.
+- For the tester: re-run 5.1(a)/(b) with the same prompts. The dialog step should now be
+  `uia.read_tree("Save As")` → `ok (dialog: form fields first)` with `Edit "File name:"` first, then
+  `uia.set_text("Save As", "File name:", "hola.txt")`; the Explorer task should no longer abort on
+  the failsafe (`uia.click` on `Desktop` is now an error the model can re-plan around). Verify one
+  audit row reads `"keys":["ctrl","s"]` and that a `type_text` row reads `"text":"[redacted]"`.
+  `pytest -q -m notepad tests/control/test_uia_notepad.py` is the live gate for the dialog.
+
+## [2026-10-28 11:37] tester — 5.1 (a)+(b) re-run after the UIA fixes: both FAIL again, on two new measured causes
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 (a) and (b) only**, as briefed. (c)–(f) were
+  not touched (already PASS); 5.2 not attempted.
+- Status: **PARTIAL — (a) FAIL, (b) FAIL.** Every fix the builder shipped is **measured working**
+  (dialog resolution, dialog-first rendering, recoverable locator errors, zero-rect refusal, hotkey
+  audit args); the two scenarios still do not complete, and neither failure is the previous one:
+  (a) finds the Save As field but **cannot write into it**, then runs out of steps one call short of
+  `enter`; (b) is **blind to Explorer's contents** — the 500-char observation keeps the ribbon panes
+  and drops the file list, so the model navigates by address bar and never creates anything.
+- Summary: `pnpm tauri dev` on the dirty tree, sidecar 52414, `mimo-v2.6-flash`, `computerControl`
+  on, both tasks started from the composer with clipboard paste + `Ctrl+Enter`. **(a)** reached
+  `uia.read_tree("Save As")` → **ok, 170 lines, "(dialog: form fields first)"** — the title fix and
+  the dialog hoist both work — then `uia.set_text("Save As","File name:")` answered **ok / "wrote 30
+  character(s) via type_keys"** while the field stayed `*.txt`: the locator resolves the dialog's
+  **`Text` label** (`SaveDialogLabel`) instead of `Edit [1001]`, so the keystrokes land nowhere.
+  `uia.get_text` on the same name then reads the label back (`'File name:'`, 10 chars), so a model
+  that verifies sees a plausible "10 characters". The 12-step budget then expired on the next
+  `uia.read_tree` — `enter` was the 13th call, never made. **(b)** spent all 12 steps on
+  `ctrl+l`/`type_text`/`enter` address-bar driving (and two allowlist refusals); the Explorer tree
+  is 198 lines of ribbon chrome and the model receives **458 chars ending in "… (+192 more)"**, so
+  the folder list is invisible to it. No folder exists afterwards. Gates: ruff clean, mypy 96,
+  pytest **880 passed / 14 deselected** (matches the claim). Settings restored byte-for-byte
+  (`804D3656…7D13`, 784 B); nothing left behind.
+- Files touched: **none** — this entry only. (Two probe scripts and the screenshots/logs live in
+  `%TEMP%`, deliberately kept as evidence; the Save As dialog was **cancelled**, the Notepad it
+  opened killed, the Explorer window closed, and no scenario file or folder was ever created.)
+
+### (a) — the exact tool calls, in order (task `7bb04870be3b4caba3e12cc00c9bffb2`)
+
+Started with no Notepad open, so `app.launch` started a fresh one (pid 19840) — the "already
+running" branch was not needed.
+
+| # | call | result (tool's own detail) |
+|---|------|----------------------------|
+| 1 | `app.launch(name="bloc de notas")` | ok — `started notepad.exe (pid 19840)` |
+| 2 | `uia.list_windows()` | ok — `13 top-level windows` |
+| 3 | `uia.read_tree("Untitled - Notepad")` | ok — `27 UIA lines` |
+| 4 | `uia.set_text("Untitled - Notepad","Text Editor","hola")` | ok — `wrote 4 character(s) … via set_edit_text` |
+| 5 | `input.hotkey(["ctrl","s"])` | ok — `pressed ctrl+s` |
+| 6 | `uia.list_windows()` | ok — `13 top-level windows` |
+| 7 | `uia.read_tree("Untitled - Notepad")` | ok — `197 UIA lines` |
+| 8 | **`uia.read_tree("Save As")`** | **ok — `170 UIA lines from "Save As" (dialog: form fields first)`** ← fixes 1 and 3 work |
+| 9 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied by the allowlist** (not a read-only prefix) |
+| 10 | `shell.run('Resolve-Path "$env:USERPROFILE\\Desktop"')` | ok — `PowerShell exited 0 (75 chars of stdout)` |
+| 11 | **`uia.set_text("Save As","File name:", <30 chars>)`** | **ok — `wrote 30 character(s) into "File name:" via type_keys`** … and the field still reads `*.txt` |
+| 12 | `uia.get_text("Save As","File name:")` | ok — `read 10 character(s)` — that is the **label** `File name:`, not a filename |
+| 13 | `uia.read_tree("Save As")` | **`decision="budget"` — "step budget exhausted after 12 steps"** |
+
+The 30 characters are consistent with the absolute path `C:\Users\Luis\Desktop\hola.txt` (exactly 30)
+that the `Resolve-Path` on step 10 was for, but the text is now masked in the audit and never landed,
+so that reading is *inferred*, not measured.
+
+**Why the write does not land — measured with a read-only probe** (`%TEMP%\sp6_51b_probe.py`, no save
+performed):
+
+```
+WIN 'Save As' Window nested True
+PICKED 'File name:' Text SaveDialogLabel      <-- the LABEL, not the edit
+edit1001 count 1
+EDIT1001 before '*.txt'
+set_edit_text OK                              <-- on Edit [1001] directly: works
+EDIT1001 after set_edit_text 'direct_set.txt'
+type_keys OK
+EDIT1001 after type_keys 'typed_by_keysdirect_set.txt'
+combo count 1                                 (ComboBox [FileNameControlHost] has no get_value)
+```
+
+So `_find_control(hit.wrapper, "File name:")` picks the `Text` element **`SaveDialogLabel`** (its name
+is exactly "File name:") instead of the `Edit "File name:" [1001]` that the dialog hoist puts on line
+2 of the tree. `_set_text_job` then calls `set_edit_text` on a label (fails), falls back to
+`type_keys` on it, and reports success with the character count. The tool's own answer is honest about
+*what it did* and wrong about *where it did it*. The same name also makes `uia.get_text` read the
+label, which is why step 12 "verified" 10 characters.
+
+Panel: 12 rows ending `13 · uia.read_tree · window=Save As · budget` and the terminal line
+`Failed — step budget exhausted after 12 steps` (screenshot `%TEMP%\sp6_51b_b_panel_expanded.png` is
+the later task's, whose panel is identical in shape). File proof: `Test-Path
+"$env:USERPROFILE\Desktop\hola.txt"` → **`False`**; `Get-ChildItem Desktop -Filter *.txt` → 0 files.
+Cleanup: the dialog was **cancelled** (its `Cancel` button, clicked by me), then `Stop-Process -Id
+19840`; no file ever existed to delete.
+
+Two independent blockers here, and the second survives fixing the first: the write must reach
+`Edit [1001]`, **and** the plan costs 13 calls (launch, 2×list, 3×tree, 1×set_text, 1×hotkey, 2×shell,
+1×set_text, 1×get_text, 1×enter) against `MAX_TASK_STEPS = 12`. Step 6/7 (`list_windows` +
+`read_tree` after the dialog opened) were pure waste; a model that did not verify (step 12) would fit,
+but then it could not check its own write.
+
+### (b) — the exact tool calls, in order (task `8c0c4540074b46ffa43603f8e23e5e38`)
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch(name="explorer")` | ok — `started explorer.exe (pid 9608)` |
+| 2 | `uia.list_windows()` | ok — `13 top-level windows` |
+| 3 | `uia.read_tree("File Explorer")` | ok — `198 UIA lines` |
+| 4 | `input.hotkey(["ctrl","l"])` | ok |
+| 5 | `input.type_text(<23 chars>)` | ok — `typed 23 character(s)` |
+| 6 | `shell.run("echo $env:USERPROFILE")` | **denied by the allowlist** |
+| 7 | `input.type_text(<23 chars>)` | ok |
+| 8 | `input.hotkey(["enter"])` | ok |
+| 9 | `uia.read_tree("File Explorer")` | ok — `200 UIA lines (cut at 200 lines)` |
+| 10 | `uia.click("File Explorer","OK")` | ok — `clicked "OK" in "File Explorer"` |
+| 11 | `input.hotkey(["ctrl","l"])` | ok |
+| 12 | `shell.run('Resolve-Path "$env:USERPROFILE\\Desktop"')` | ok — `75 chars of stdout` |
+| 13 | `input.type_text(<23 chars>)` | **`decision="budget"`** |
+
+`ctrl+shift+n` / a "New folder" control was never attempted. **The reason is the observation, not the
+prompt**: replaying the same read through the planner's own renderer
+(`%TEMP%\sp6_51b_render_probe.py`) gives **458 characters** and the model's entire view is:
+
+```
+{"status": "ok", "summary": "198 UIA lines from \"File Explorer\"", "data": {"window": "File Explorer",
+ "lines": ["Window \"File Explorer\" [] (-8,-8,1936,1066)",
+           "  Pane \"UIRibbonDockTop\" [] (0,23,1920,24)", "    Pane \"Ribbon\" [] (0,23,1920,24)",
+           "      Pane \"Ribbon\" [] (0,23,1920,24)", "        Pane \"Ribbon\" [] (0,-8,1920,55)",
+           "          ToolBar \"Quick Access Toolbar\" [] (30,1,44,22…", "… (+192 more)"],
+ "lineCount": 198, "truncated": false}}
+```
+
+Six lines of ribbon chrome and a `… (+192 more)`. The folder list, the address bar's value and any
+`New folder` affordance are all past the reduction. (Contrast with the Save As dialog, which the
+new hoist *does* solve: its fields survive because it knows it is a dialog. Explorer is a window, so
+it gets the head.)
+
+Folder proof: `Get-ChildItem "$env:USERPROFILE" -Directory -Recurse -Depth 3 -Filter "sp6_51*"` →
+**nothing**; `Desktop` holds no `sp6_51*` entry. Panel: `12 steps`, terminal line
+`Failed — step budget exhausted after 12 steps` (`%TEMP%\sp6_51b_b_panel.png`,
+`…_expanded.png`). Cleanup: the File Explorer window was closed with `WM_CLOSE`; the shell process
+was not touched.
+
+**SendInput was needed and used** (steps 4–8, 11, 13 are all `input.*`), but it produced nothing —
+so (b) cannot claim the fallback half as a pass either.
+
+### The five shipped fixes, measured
+
+| Change | Verdict on the live rig | Evidence |
+|--------|------------------------|----------|
+| 1 owned-dialog resolution | **works** | step 8 `uia.read_tree("Save As")` → `ok, 170 UIA lines … (dialog: form fields first)`; the same call failed with "no top-level window matches" on 2026-10-28 10:53 |
+| 2 locator miss is recoverable | **not exercised** (no miss occurred — the model guessed the right title) | unit evidence only this run |
+| 3 dialogs render fields first | **works** | the 170-line dialog arrives as fields-first (step 8 detail; builder's 439-char sample reproduced in shape) |
+| 4 zero-area click refused | **not exercised** (the model never clicked `Desktop` this time; it clicked `OK`, which has area) | unit evidence only this run |
+| 5 hotkey args auditable | **works** | `{"keys":["ctrl","s"]}` and `{"keys":["ctrl","l"]}` verbatim; `input.type_text` → `{"text":"[redacted]"}` |
+
+Change 5, measured rows (task (a) and (b)):
+
+```
+{"ts":"2026-10-28T16:30:26.943Z",…,"step":5,"tool":"input.hotkey","capabilities":["input.send"],
+ "decision":"allow","args":{"keys":["ctrl","s"]},"outcome":"allowed","detail":"input.hotkey keys=['ctrl', 's']",…}
+{"ts":"2026-10-28T16:35:06.617Z",…,"step":5,"tool":"input.type_text","capabilities":["input.send"],
+ "decision":"allow","args":{"text":"[redacted]"},"outcome":"allowed","detail":"input.type_text",…}
+```
+
+Side effect worth knowing: the mask applies to **`uia.set_text` too**, so the row that wrote the
+editor reads `{"window":"Untitled - Notepad","control":"Text Editor","text":"[redacted]"}` with only
+`detail:"wrote 4 character(s)"` to say what happened. Accountability is weaker than before for
+*actions*, stronger for *keystrokes*; that is a trade the orchestrator may want to look at.
+
+### Gates (this entry, `core/`)
+
+| Gate | Command | Result |
+|------|---------|--------|
+| ruff | `uv run ruff check .` | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| pytest | `uv run pytest -q` | **880 passed, 14 deselected in 41.18s**, exit 0 — matches the claim |
+
+Live routing: `/health` → `mimo-v2.6-flash` ×3. No vision request (`grounding.calls: 0`; grounding
+off, and neither scenario needed it).
+
+**Settings document:** before `804D3656…7D13`, **784 B** (backup `%TEMP%\sp6_51b_settings_backup.json`);
+launch migration → `5667268A…E65B`, 896 B; patched only `permissions.computerControl = true`; after
+shutdown restored → `804D3656…7D13`, **784 B**, `matches_original=True`. App, sidecar (52414), vite
+(1420) and Notepad are all gone (`allice 0 · python 0 · no listeners on 1420/52414`); the Explorer
+window is closed; `git status --porcelain` lists the same 22 paths as before the run.
+
+- Decisions: (1) **One attempt per scenario**, as briefed ("re-run exactly as before"); both blockers
+  are structural and were then measured directly (the label shadowing; the 458-char render), so a
+  second sample would reproduce them rather than inform. (2) **I probed the primitive myself** when
+  the tool claimed a write that did not land — a read-only diagnostic that located the exact element,
+  and I did not save, fix, or commit anything. (3) I did not re-run (c)–(f) or the `-m notepad`
+  suite; both are outside this brief.
+- Issues (for the next fix, in order):
+  1. **(a) BLOCKER — `uia.set_text` writes into the dialog's *label*.** `_find_control` ranks an
+     exact-name `Text "File name:"` (`SaveDialogLabel`) above the `Edit "File name:" [1001]`. Prefer
+     value-bearing types (`Edit`, `ComboBox`, `Document`) over `Text`/`Image` on an exact-name
+     tie, or exclude `Text`/`Static` from `set_text` targets outright — and make `get_text` use the
+     same preference so a verification reads the field. Hint: the `_find_control` docstring already
+     promises "an interactive control wins"; on this dialog it does not, because "Text" is being
+     counted as interactive.
+  2. **(a) BLOCKER — the plan needs 13 calls, the budget is 12.** With the write working, `enter` (or
+     a `uia.click("Save As","Save")`) is call 13. Either raise `MAX_TASK_STEPS` for a dialog-bearing
+     task, or stop charging discovery (`list_windows`/`read_tree`) against the budget, or let the
+     prompt say "you already know the window title from `app.launch`'s detail — do not re-list".
+  3. **(b) BLOCKER — Explorer is unobservable.** 198 lines reduce to 458 chars of ribbon panes.
+     Whatever the fix, the model must see the address bar's current path and either the item list or
+     a `New folder` control. The dialog hoist is the pattern to generalise (a `listing`/`toolbar`
+     hoist for Explorer-shaped windows), or the reduction must keep a *spread* of lines rather than
+     the head.
+  4. Minor: `uia.get_text` on a name that matches several elements should say which one it read (it
+     read the label and reported 10 characters, which a model can mistake for a value check).
+  5. Minor, carried from the previous entry: `shell.run`'s allowlist refusal is recorded as
+     `decision:"allow"` + `outcome:"denied"` (steps 9 of (a), 6 of (b)) — the decision column claims
+     an approval that never happened.
+  6. `uia.set_text`'s `text` is now masked in the audit (defensible, but it hides what a write step
+     actually wrote; the panel's target loses it too).
+- **NEXT:** (a) needs 1 and 2 together — either alone still fails; (b) needs 3. Then 5.1(a)/(b) are
+  worth one more re-run each with the same two prompts, since nothing else in the scenario changed.
+
+## [2026-10-28 12:12] tester — 5.1 (a)+(b), third and final run (GR-020): **(a) FAILED, (b) FAILED** — recorded, no workaround
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 (a) and (b)**, final attempt authorised by
+  GR-020. (c)–(f) untouched. Per the ruling, this entry records the measured cause and stops.
+- Status: **FAILED — both scenarios.** (a) writes into the *file-listing* cells of the Save As dialog
+  instead of its `File name:` field and never saves; (b) **creates** `sp6_51_a` on the Desktop but
+  the rename is cut off by the step budget one call after `F2`. No local workaround was attempted.
+- Summary: same rig (`pnpm tauri dev`, sidecar 58293, `mimo-v2.6-flash` ×3, `computerControl` on,
+  both tasks started from the composer with paste + `Ctrl+Enter`). Every fix landed and is measured
+  working: dialogs resolve, the resolver reports *which* element it used (write and verify agreed on
+  `System.ItemNameDisplay`), zero-area clicks are refused with the new message, **read-only calls no
+  longer count** (18- and 19-step plans ran), Explorer's rendering now surfaces usable controls
+  (`ctrl+shift+n` was found and the folder was really created), shell refusals audit
+  `decision:"denied"` and masked text carries `textLength`. What still fails is the *target choice*
+  in (a) and the *remaining call count* in (b) — `shell.run` still charges even when read-only, and
+  the model spends 4–5 of its 12 charges on path discovery.
+- Files touched: **none** — this entry only. Cleanup: the Save As dialog was **cancelled**, Notepad
+  killed, the created folder `sp6_51_a` deleted (verified empty first), the Explorer window closed,
+  the app/sidecar/vite stopped, settings restored byte-for-byte (`804D3656…7D13`, **784 B**,
+  `matches_original=True`), `git status` back to the same 22 paths.
+
+### Gates (this entry, `core/`)
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` | `All checks passed!`, exit 0 |
+| `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` | **893 passed, 14 deselected in 41.11s**, exit 0 |
+| `uv run pytest -q -m notepad` | **6 passed, 901 deselected**, 1 warning (pywinauto STA), exit 0 |
+
+All four match the builder's claim.
+
+### (a) Notepad → hola.txt — **FAILED** (task `081eff5cfb5f430aa86d668749480ca3`)
+
+19 panel steps, **12 charged** (reads free), then `task.error "step budget exhausted after 12 steps"`.
+Exact tool calls in order:
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch(name="bloc de notas")` | ok — `started notepad.exe (pid 3720)` (no Notepad was open) |
+| 2 | `uia.list_windows()` | ok — 13 windows |
+| 3 | `uia.read_tree("Untitled - Notepad")` | ok — 27 lines |
+| 4 | `uia.set_text("Untitled - Notepad","Text Editor","hola")` | ok — `wrote 4 character(s) … via set_edit_text` |
+| 5 | `input.hotkey(["ctrl","s"])` | ok — `pressed ctrl+s` |
+| 6 | `uia.list_windows()` | ok |
+| 7 | `uia.read_tree("Untitled - Notepad")` | ok — **197 lines** (Save As open) |
+| 8 | **`uia.set_text("Untitled - Notepad","System.ItemNameDisplay", <8 chars>)`** | ok — `wrote 8 character(s) … via type_keys` |
+| 9 | `uia.read_tree("Untitled - Notepad")` | ok — 197 lines |
+| 10 | **`uia.get_text("Untitled - Notepad","System.ItemNameDisplay")`** | ok — **`read 4 character(s)`** (not the 8 written) |
+| 11 | `uia.click("Untitled - Notepad","Name")` | ok |
+| 12 | `input.hotkey(["ctrl","a"])` | ok |
+| 13 | `input.type_text(<8 chars>)` | ok — `typed 8 character(s)` |
+| 14 | `uia.click("Untitled - Notepad","Desktop")` | **error** — `"Desktop" reports an empty rectangle at (0,0) with size 0x0: nothing was clicked…` ← fix 4 working |
+| 15 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** (`decision:"denied"` in the audit ← fix 4) |
+| 16 | `shell.run("whoami")` | **denied** |
+| 17 | `shell.run("Get-ChildItem C:\\Users -Directory")` | ok — 521 chars |
+| 18 | `shell.run("Get-ItemProperty HKCU:\\…\\User Shell Folders")` | ok — **exit 1** |
+| 19 | `shell.run("Get-ChildItem C:\\Users -Directory -Name")` | **`decision="budget"`**, `"step budget exhausted after 12 steps"` |
+
+**The write/verify pair the brief asks for** (both resolved to the *same* element — fix 1's
+`data["resolved"]` contract holds — but the element is a listing cell, not a text field):
+
+```
+{"ts":"2026-10-28T17:05:26.842Z","step":8,"tool":"uia.set_text","capabilities":["uia.act"],
+ "decision":"allow","args":{"window":"Untitled - Notepad","control":"System.ItemNameDisplay",
+ "text":"[redacted]","textLength":8},"outcome":"ok",
+ "detail":"wrote 8 character(s) into \"System.ItemNameDisplay\" via type_keys","durationMs":1283.4}
+{"ts":"2026-10-28T17:05:41.813Z","step":10,"tool":"uia.get_text","capabilities":["uia.read"],
+ "decision":"allow","args":{"window":"Untitled - Notepad","control":"System.ItemNameDisplay"},
+ "outcome":"ok","detail":"read 4 character(s) from \"System.ItemNameDisplay\"","durationMs":1148.5}
+```
+
+So the pair *does* let the model see that the write did not stick (8 in, 4 back) — the disagreement
+that mattered on 2026-10-28 11:37 is gone. The failure moved one step earlier: `System.ItemNameDisplay`
+is the **Name cell of a file/folder row inside the dialog's listing**, and typing into it is type-ahead
+selection, not a rename. The `File name:` control was never addressed by name this run. Two mechanical
+reasons are visible in the trace: (i) the spread renderer hoists an `item` line (a `ListItem … Edit
+"Name" [System.ItemNameDisplay]` cell) ahead of the dialog's own field for a 197-line tree, and (ii) the
+model then anchors on the automation id it read there. Nothing was saved and nothing existed to clean:
+`Test-Path "$env:USERPROFILE\Desktop\hola.txt"` → **`False`**, `Get-ChildItem Desktop -Filter *.txt`
+→ **0**.
+
+Panel: 19 rows, terminal line `Failed — step budget exhausted after 12 steps`
+(`%TEMP%\sp6_51c_a_mid.png` shows the open dialog mid-run).
+
+### (b) Explorer folder + rename — **FAILED, but the create half is witnessed** (task `8e21a92885424717861f206c43ad6a2f`)
+
+Exact tool calls (19 panel steps, 12 charged):
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch(name="explorer")` | ok — `started explorer.exe (pid 2572)` |
+| 2 | `uia.list_windows()` | ok |
+| 3 | `uia.read_tree("File Explorer")` | ok |
+| 4 | `uia.click("File Explorer","Desktop")` | **error** — zero-area refusal (fix 4) |
+| 5 | `input.hotkey(["ctrl","l"])` | ok |
+| 6 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** (`decision:"denied"`) |
+| 7 | `input.type_text(<23 chars>)` | ok |
+| 8 | **`input.hotkey(["ctrl","shift","n"])`** | ok — **the folder shortcut the previous runs never found** (fix 3 working) |
+| 9 | `input.type_text(<9 chars>)` | ok — `typed 9 character(s)` → name `sp6_51_a` |
+| 10 | `uia.read_tree("File Explorer")` | **error** — `no window or dialog matches 'File Explorer'… call uia.list_windows` ← fix 2 working, the task continues |
+| 11 | `uia.list_windows()` | ok |
+| 12 | `uia.read_tree("Desktop")` | ok — 97 lines |
+| 13 | `shell.run("Get-ChildItem -Path ([Environment]::GetFolderPath('Desktop')) -Filter 'sp6_51_*'")` | ok — 413 chars |
+| 14 | `shell.run("Get-ChildItem … -Filter 'sp6_51_*' \| Select-Object …")` | **denied** (pipe) |
+| 15 | `shell.run("Get-ChildItem … -Directory")` | ok — 413 chars |
+| 16 | `shell.run("Test-Path 'C:\\Users\\Luis\\Desktop\\sp6_51_a'")` | ok — 6 chars |
+| 17 | `uia.read_tree("Desktop")` | ok — 97 lines |
+| 18 | **`input.hotkey(["f2"])`** | ok — rename attempt |
+| 19 | `input.type_text(<9 chars>)` (`sp6_51_b`) | **`decision="budget"`** — refused, the rename never completed |
+
+**Proof of the create half:** `Get-ChildItem "$env:USERPROFILE\Desktop" -Directory -Filter "sp6_51*"`
+→ `sp6_51_a`, `LastWriteTime 28/10/2026 12:09:16`; it is visible on the Desktop in
+`%TEMP%\sp6_51c_b_panel.png`. **The rename half is not done:** the folder was still named `sp6_51_a`
+when the task ended, and after the trace's step 19 no keystroke reached the name box.
+**SendInput was needed and worked** — 6 of the 19 steps are `input.*` and they are what created the
+folder; it is not a UIA-only pass. Panel: `Failed — step budget exhausted after 12 steps`
+(`%TEMP%\sp6_51c_b_panel2.png`, rows 1–5 visible plus that terminal line).
+
+The charged calls were: 1, 4, 5, 7, 8, 9, **13, 14, 15, 16**, 18 — i.e. **four successful and one
+refused `shell.run`, all charged**, which is half the remaining budget spent on path discovery that
+`uia.read` would have been free to do. That is the exact mechanism that pushed the `sp6_51_b` keystroke
+over the limit.
+
+### The four fixes, measured this run
+
+| Change | Verdict | Evidence |
+|--------|---------|----------|
+| 1 control tie-break + `data["resolved"]` | **partly working** | write and verify agreed on the same element (no more label/field mismatch), and the verify honestly reported 4 chars for an 8-char write — but the element chosen was a **listing cell** (`System.ItemNameDisplay`), and the dialog's `File name:` field was never targeted |
+| 2 read/heavy-call budget accounting | **working, but incomplete** | 18/19-step plans ran where 12 stopped before; `uia.read`/`screen.capture` are free. **`shell.run` still charges even when the command is read-only**, and the model used 4–5 of them per task for path discovery — that is what ended both tasks |
+| 3 window rendering is a spread | **working** | Explorer now yields an `Edit "Address…"`, a `ListItem`, a `Button "New"` instead of ribbon panes; the model found `ctrl+shift+n` and the folder was really created. Dialogs remain fields-first |
+| 4 audit riders | **working** | `shell.run` refusals log `"decision":"denied"` (two rows in (a), one in (b)); masked text carries `"textLength":8` / `:9` |
+
+### Cleanup and restore (stated for the record)
+
+- Save As dialog → **Cancel** (button clicked, nothing written); Notepad pid 3720 killed;
+  `Desktop\sp6_51_a` deleted (`contents=0` before, `exists_after=False`);
+  `desktop_sp6_left=0`; Explorer window closed with `WM_CLOSE`; `notepad=0`.
+- Settings: backup `%TEMP%\sp6_51c_settings_backup.json` = `804D3656…7D13`, **784 B**; launch
+  migration rewrote it (896 B, mimo ×3); patched only `permissions.computerControl = true`; restored
+  after shutdown → **`804D3656C996E749058CC826305C6EFFA1636B00883402D6A3CE948B3C877D13`, 784 B,
+  `matches_original=True`**.
+- Runtime: `allice=0`, `python=0`, no listeners on 1420 or 58293. `git status --porcelain` = the same
+  22 paths as before the run; no commit, no plan tick, no code edit.
+
+- Decisions: (1) **Both scenarios are one attempt, as GR-020 orders** — no retry, no prompt rewrite,
+  no manual completion of the save or the rename. (2) I recorded the *create* half of (b) as
+  witnessed because the folder objectively existed and the panel + audit show the exact calls that
+  made it; I did **not** upgrade it to a pass, because the briefing's scenario is create **and**
+  rename. (3) The Save As dialog was cancelled by me rather than abandoned, so no half-typed filename
+  could be saved later by an accidental keypress.
+- Issues (final state of the two scenarios):
+  1. **(a) the dialog's own field is not what the model picks.** On a 197-line tree the spread puts a
+     listing `Edit "Name" [System.ItemNameDisplay]` in view before `Edit "File name:" [1001]`; the
+     model addresses the id it saw and types into a list cell. Either hoist a dialog's *own* fields
+     (not its listing cells) ahead of everything, or exclude listing subtrees from `set_text`
+     targets the way the hoist already excludes them from the dialog's field list.
+  2. **(a) escape hatch, cheap and measured:** `uia.set_text("Save As","File name:", …)` was never
+     called this run — a nudge in the tool description ("a dialog's `File name:` field, never a
+     listing cell") or a `uia.list_controls(window)` would be enough for the model to choose it.
+  3. **(b) the rename is one charged call short.** F2 was issued, then `sp6_51_b` was refused. The
+     charged `shell.run` reads (four of twelve) are the reason. Freeing read-only `shell.run` too —
+     it already refuses anything that could write — closes this specific gap.
+  4. Minor, unchanged: `Get-ItemProperty` on a mistyped registry path returns `exitCode 1` with
+     `outcome:"ok"`; the model read it as data, which is the documented contract.
+- **NEXT:** per GR-020 this is the final run for 5.1(a)/(b). Recommendations 1–3 above are the
+  measured fixes; a future pass can re-open the node with evidence, but nothing further was attempted
+  here.
+
+## [2026-10-28 12:18] tester — 5.2 (a)–(e): criteria roll-up, mixed-DPI clause, CORS/paths invariants, final gates, audit leak review
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.2 only**. Nothing was re-run from 5.1; the two
+  live scenarios stay as recorded (a FAILED, b create-only). No file, config or plan box was touched.
+- Status: **DONE — roll-up complete.** **4 of 6 success criteria met.** Criterion 1 is **OPEN (not
+  met live)**, criterion 3 is **partly met with its end-to-end half OPEN**; both are stated below
+  with their measured cause and the fix a reopen would need. Every gate is a number, not a claim.
+- Summary: `ruff` clean · `mypy` **96** files · `pytest -q` **893 passed / 14 deselected** ·
+  `-m notepad` **6 passed** · `biome` **84** files · `tsc` exit 0 · `vitest` **435 / 27** ·
+  `cargo test` **75 passed** · `cargo fmt --check` exit 0 · `cargo clippy -- -D warnings` exit 0. The
+  paths invariant and the CORS invariant both pass, and the five control routes are GET/POST-only
+  (enumerated in-process, not inferred). The audit file holds **211 rows, 0 parse errors, all ten
+  schema fields present in every row, 0 unmasked credential-shaped args, 0 newlines, 0 environment
+  markers**, and a grep for the subscription key's first 8 characters returns **nothing**. One honest
+  exception to "redacted args": **9 rows written before 15:45Z carry the typed `text` verbatim** — that
+  is the leak-review finding of this entry (details in (e)).
+- Files touched: **none** — this entry only. Probes live in `%TEMP%` (`sp6_52_probe.py`,
+  `sp6_52_probe2.py`, isolated data home `%TEMP%\sp6_52_probe_home`).
+
+### (a) Criterion → proof, with the label that the evidence actually supports
+
+| # | Success criterion (sub-plan lines 8–13) | Verdict | Label | Proof |
+|---|------------------------------------------|---------|-------|-------|
+| 1 | A natural-language task ("open Notepad, write 'hola', save it") executes across **≥3 windows/apps**, UIA-first, SendInput fallback, audited step-by-step in the visible panel | **OPEN — NOT MET** | **witnessed** (it fails) | 5.1(a) failed on **3/3 runs**, last one 19 panel steps / 12 charged → `task.error "step budget exhausted after 12 steps"`, `Test-Path "$env:USERPROFILE\Desktop\hola.txt"` → `False`. 5.1(b) failed on 3/3: `sp6_51_a` **was created** (`Get-ChildItem` + screenshot), rename cut one charged action short. The only end-to-end pass is 3.7(f): a **2-step** Notepad task, one app, no save (`task.done {ok:true, steps:2}`, 4 audit rows, 2 panel rows). "≥3 windows/apps" was never reached by any run |
+| 2 | Irreversible actions ALWAYS confirm and cannot be switched off; destructive-but-reversible confirm by default under `permissions.destructiveAlwaysConfirm` | **MET** | **witnessed** (+ unit tables) | 5.1(c) deny: confirm window (first live appearance, foreground, 6 s after start) → file survived, audit `"decision":"denied"`; 5.1(d) approve: file gone, audit `"decision":"approved"`; 5.1(e) 90 s → `"decision":"timeout"`, no action; 5.1(f) one window reused (same hwnd `657676`). Switch semantics table-tested (`policy_for`: 1.5(a), 3.5(b), 4.2(b)) |
+| 3 | UIA tree inspection works on standard apps (Notepad, Explorer, Chrome-style) and degrades — with a visible, recorded reason — to vision, or to a clean `task.error` naming UIA when vision is off | **PARTLY MET — end-to-end half OPEN** | **witnessed** for trees + degrade; **not run** for Chrome | Notepad tree 27 lines, Save As dialog **resolved from a title and rendered fields-first (170 lines)**, Explorer tree 198 lines with the new spread; zero-area clicks refused with a named reason. Degrade **witnessed live** in 4.3 on an owner-drawn Tk window: grounding off → `task.error "…vision grounding is switched off in Settings: UIA is the only observation source"`; grounding on → 4 grounded targets + a real click at `(513,381)`. **Chrome-style: `not run`** (Chrome windows appear in `uia_windows`, but no tree was read from one). The *end-to-end Explorer task* did not complete (see criterion 1) |
+| 4 | Vision grounding OFF by default, only when `permissions.grounding` is on, **exactly one** vision-slot request per unusable-UIA observation, **no local model / no weights / no VRAM / no download** | **MET** | **witnessed** + **driven programmatically** | Default false in both mirrors (1.1) and `enabled:false` in `/control/status` on every 5.1 run; 4.3 audit row `"tool":"grounding","capabilities":["screen.capture"],"durationMs":42006.1` then `14442.1`, `calls: 0→1→3`; `MAX_GROUNDING_CALLS = 6` and the 7th ends with `task.error "grounding budget exhausted"` (4.2(c)); no local model by construction and by test (`test_the_grounding_module_imports_nothing_that_could_load_a_local_model`) |
+| 5 | Every action in an audit log (JSONL at `paths.data_dir()/"audit.jsonl"`) with timestamp, task id, tool, capabilities, decision, redacted args, outcome | **MET** | **witnessed** (211 real rows) | 211 rows, **0 parse errors**, `MISSING_FIELDS none`, `EXTRA_FIELDS none`; decisions seen: `allow 197, denied 7, budget 5, approved 1, timeout 1`; outcomes `allowed 99, ok 88, denied 11, budget 5, error 4, unavailable 2, aborted 2`. **Two rows per executed step** (gate decision row, then planner outcome row) — quoted below. §(e) for the redaction/leak review |
+| 6 | `uv run pytest -q`, `uv run ruff check .`, `uv run mypy .` pass; the Notepad integration test passes locally | **MET** | **driven programmatically** | `ruff` `All checks passed!` · `mypy` `Success: no issues found in 96 source files` · `pytest -q` `893 passed, 14 deselected` · `pytest -q -m notepad` `6 passed, 901 deselected` (warning: pywinauto's STA notice) |
+
+One step's two rows, verbatim (criterion 5's shape, and the masked-text shape of change 5):
+
+```
+{"ts":"2026-10-28T17:05:06.215Z","taskId":"081eff5cfb5f430aa86d668749480ca3","step":4,"tool":"uia.set_text",
+ "capabilities":["uia.act"],"decision":"allow",
+ "args":{"window":"Untitled - Notepad","control":"Text Editor","text":"[redacted]","textLength":4},
+ "outcome":"allowed","detail":"uia.set_text window=Untitled - Notepad control=Text Editor","durationMs":null}
+{"ts":"2026-10-28T17:05:07.186Z","taskId":"081eff5cfb5f430aa86d668749480ca3","step":4,"tool":"uia.set_text",
+ "capabilities":["uia.act"],"decision":"allow",
+ "args":{"window":"Untitled - Notepad","control":"Text Editor","text":"[redacted]","textLength":4},
+ "outcome":"ok","detail":"wrote 4 character(s) into \"Text Editor\" via set_edit_text","durationMs":969.6}
+```
+
+### The two OPEN items — measured cause and what a reopen needs
+
+1. **Criterion 1 — no natural-language task completes.**
+   - *Cause (a), last run:* with the Save As dialog open, the spread renderer puts a file-listing
+     cell (`ListItem … Edit "Name" [System.ItemNameDisplay]`) in front of the dialog's own
+     `Edit "File name:" [1001]`; the model addresses the id it read, the write lands in a list cell
+     (`read 4 character(s)` for an 8-char write), and the budget then ends the task before any save.
+   - *Cause (b), last run:* `sp6_51_a` was created with `ctrl+shift+n`, `F2` was pressed, and the new
+     name was the **13th charged action**; four read-only `shell.run` calls (all charged) plus two
+     `uia.click`s consumed half the budget.
+   - *Fix a reopen needs:* (i) hoist a dialog's **own** fields ahead of any listing subtree (or
+     exclude listing cells from `set_text` targets) so `File name:` is what the model picks; (ii) stop
+     charging read-only `shell.run` (its allowlist already refuses anything that writes) — that alone
+     frees the 4–5 charges that ended both tasks; (iii) optionally say "≥3 apps" in the scenario
+     prompt, because neither live run was ever asked to cross applications.
+2. **Criterion 3 — the degrade half is proven, the end-to-end half is not.** Standard-app trees,
+   dialog resolution and the recorded failure reason are witnessed; what is missing is a *completed*
+   Explorer task, which shares cause 1(b). Chrome-style is `not run` and should be recorded as an
+   explicit gap, not inferred from Notepad/Explorer.
+
+### (b) The mixed-DPI clause — **not verifiable on this machine**
+
+- **Not verifiable:** the reference machine has only 100 %-scale displays (SP-4 **R-008**:
+  "there is no display with a non-unit scale factor on the reference machine and there will not be
+  one"). Both monitors are 1920×1080 at 100 %; measured again throughout 5.1 (`screen.capture(0)` →
+  `{'left':0,'top':0,'width':3840,'height':1080}`).
+- **Proven by unit tests instead** (7 passed by name):
+  `test_screen.py::test_a_display_index_maps_to_the_same_mss_monitor` (a display index maps to the
+  same `mss` monitor and the reported rect equals the session's), and the grounding arithmetic
+  `test_grounding.py::test_boxes_are_denormalised_numbered_and_filtered` +
+  `::test_the_sixty_target_cap_keeps_the_reading_order` — a 0..1000 box against a monitor rect becomes
+  the documented physical pixels (`test_grounding.py:58`: normalised `(100,200,50,40)` →
+  `(192,216,96,43)` on a 1920×1080 rect), and `test_planner.py:1664` asserts the six fields reach the
+  planner in *physical* pixels. The DPI call itself is
+  `control/__init__.py:37-60` (`SetProcessDpiAwareness(2)`, fallback `SetProcessDPIAware()`), asserted
+  by reading, not by a test — recorded as such.
+- **The plan's older claim is withdrawn:** "test on this machine's mixed-DPI setup" (the pre-refresh
+  wording) is **withdrawn** — there is no such setup here, and R-008 records that there will not be one.
+
+### (c) CORS + paths invariants — both pass, quoted
+
+```
+$ uv run pytest -q tests/test_paths.py::test_paths_py_is_the_only_allice_path_computation \
+    tests/control/test_control_api.py::test_the_three_control_routes_exist_with_the_planned_verbs \
+    tests/control/test_control_api.py::test_no_control_route_needs_a_verb_outside_the_cors_allow_list \
+    tests/test_app_ipc.py::test_cors_answers_the_app_origins_only -v
+tests\test_paths.py .                                                    [ 25%]
+tests\control\test_control_api.py ..                                     [ 75%]
+tests\test_app_ipc.py .                                                  [100%]
+============================== 4 passed in 2.25s ==============================
+```
+
+- **Paths:** `test_paths_py_is_the_only_allice_path_computation` (the audit file goes through
+  `paths.data_dir()`; no second `"Allice"` literal) — PASS.
+- **CORS origins:** `test_cors_answers_the_app_origins_only` — `http://tauri.localhost` and
+  `http://localhost:1420` answered, `https://evil.example` gets **no** `access-control-allow-origin`,
+  and the `/chat` preflight allows `POST` + `content-type` — PASS.
+- **All five control routes are GET/POST.** The pinned test covers the three node-2.1 routes; the two
+  task routes are covered by `test_no_control_route_needs_a_verb_outside_the_cors_allow_list`
+  (every route's verbs ⊆ `{GET, POST, OPTIONS}`), and I enumerated the built app in-process for the
+  five explicitly:
+```
+CONTROL_ROUTES 5
+  GET    /control/pending
+  POST   /control/requests/{request_id}
+  GET    /control/status
+  POST   /control/tasks
+  POST   /control/tasks/{task_id}/cancel
+ALL_VERBS ['GET', 'POST']
+TOTAL_ROUTES 5 control of 23 paths
+```
+
+### (d) Final gates — every count (this run, named directory)
+
+| Gate | Command | Result |
+|------|---------|--------|
+| ruff | `uv run ruff check .` (core) | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` (core) | `Success: no issues found in 96 source files`, exit 0 (strict) |
+| pytest | `uv run pytest -q` (core) | **893 passed, 14 deselected in 41.65s**, exit 0 |
+| pytest (notepad) | `uv run pytest -q -m notepad` (core) | **6 passed, 901 deselected**, 1 warning, exit 0 |
+| biome | `pnpm biome check .` (root) | `Checked 84 files in 152ms. No fixes applied.`, exit 0 |
+| tsc | `pnpm exec tsc --noEmit` (root) | no output, exit 0 |
+| vitest | `pnpm test` (root) | `Test Files 27 passed (27)` / `Tests 435 passed (435)`, exit 0 |
+| cargo test | `cargo test` (src-tauri) | `running 75 tests` / `test result: ok. 75 passed; 0 failed; 0 ignored`, exit 0 |
+| cargo fmt | `cargo fmt --check` (src-tauri) | no output, exit 0 |
+| cargo clippy | `cargo clippy -- -D warnings` (src-tauri) | `Finished \`dev\` profile [unoptimized + debuginfo] target(s)`, exit 0, zero warnings |
+| **hygiene, not a gate** | `uv run ruff format --check .` (core) | **`20 files would be reformatted, 78 files already formatted`, exit 1** — repo-wide and pre-existing; it is not one of the plan's commands and must never be quoted as a gate |
+
+### (e) Audit leak review — 211 rows
+
+```
+AUDIT_ROWS 211            PARSE_ERRORS 0
+MISSING_FIELDS none       EXTRA_FIELDS none
+UNMASKED_SECRET_ARG_ROWS 0        (password|token|secret|subscription|apikey in args, value != "[redacted]")
+ROWS_WITH_TEXTLENGTH 11           (masked `text`, length recorded)
+ROWS_WITH_NEWLINES 0              (no multi-line value anywhere — a pasted file or env dump would show here)
+ENV_MARKERS {'USERPROFILE=': 0, 'APPDATA=': 0, 'SYSTEMROOT=': 0, 'PATH=': 0, 'USERNAME=': 0, 'SESSIONNAME': 0, 'OS=': 0}
+LONGEST_DETAILS [(200,'shell.run'),(200,'shell.run'),(200,'shell.run')]   (clipped at MAX_ERROR_CHARS)
+CMDLET_ROWS 45            CMDLET_EXAMPLES ["Get-ChildItem -Path 'C:\\Users\\Luis\\Desktop' -Directory",
+                                          "Test-Path 'C:\\Users\\Luis\\Desktop\\sp6_51_a'", …]
+KEY_PRESENT True KEY_LEN 51
+PREFIX_MATCHES 0          FULL_MATCHES 0
+```
+
+The requested grep, verbatim (pattern = the key's first 8 characters, held in a variable so the value
+is not echoed; the output between the markers is empty):
+
+```
+$ $m = Select-String -Path "$env:APPDATA\Allice\audit.jsonl" -Pattern $prefix -SimpleMatch
+matches=0
+--- grep output below (expect nothing) ---
+--- end ---
+```
+
+- **No key, no environment dump, no whole file**: 0 prefix matches, 0 full-key matches, 0 env markers,
+  0 multi-line values, and every `detail` is clipped at 200 chars. Cmdlet text is kept on purpose
+  (45 rows) — that is the accountability half of the criterion, and those rows carry paths, which is
+  intended (`audit.py`'s decision 4: the trail keeps paths, the *panel summary* does not).
+- **FINDING — 9 legacy rows carry typed `text` verbatim.** These predate the mask landing and are the
+  only "content" in the file:
+```
+LEGACY_UNMASKED_TEXT 9
+   ('2026-10-28T13:29:35.299Z','uia.set_text','Text Editor',4,'d0a1454f')
+   ('2026-10-28T13:29:36.171Z','uia.set_text','Text Editor',4,'d0a1454f')
+   ('2026-10-28T13:30:22.759Z','uia.set_text','Text Editor',10,'f86ce457')
+   ('2026-10-28T13:30:24.453Z','uia.set_text','Text Editor',10,'f86ce457')
+   ('2026-10-28T15:41:28.004Z','uia.set_text','Text Editor',4,'14a4db6f')
+   ('2026-10-28T15:41:28.909Z','uia.set_text','Text Editor',4,'14a4db6f')
+   ('2026-10-28T15:45:21.631Z','input.type_text',None,23,'b9b41cc1')
+   ('2026-10-28T15:45:21.683Z','input.type_text',None,23,'b9b41cc1')
+   ('2026-10-28T15:45:34.759Z','input.type_text',None,21,'b9b41cc1')
+FIRST_MASKED_TEXT_ROW 2026-10-28T17:05:06.215Z      LAST_LEGACY_TS 2026-10-28T15:45:34.759Z
+```
+  The 4- and 10-character values are the Notepad content of the earlier runs (`hola`, `hola mundo`);
+  the 23/21-character ones are the Explorer address-bar path. **Nothing after 15:45Z is unmasked** —
+  from 16:30Z the value is `[redacted]`, and from 17:05Z it also carries `textLength`. This is a
+  historical artefact of the pre-mask code, not a current defect; the honest statement of the
+  criterion is "redacted args **now**, with 9 pre-mask rows that a one-time scrub would remove".
+  I did not scrub them (read-only brief).
+
+### Already recorded — stated once, not re-derived
+
+- **Mixed-DPI**: not verifiable here (R-008); unit tests stand in — see (b).
+- **Confirm window's first live appearance**: 5.1(c), 2026-10-28 15:47Z; 2.5(e)/3.7(f) recorded it as
+  not seen.
+- **A 60 s vision timeout is reachable** on this gateway: measured 26 s / >60 s / 14 s on the same
+  frame (4.3).
+- **`calc.exe` is a stub on Win10/11**: it hands off to the packaged Calculator and exits, so the
+  app-launcher's duplicate check cannot see it by name (5.3).
+- **A read-only runaway loop is bounded by the client request limit, not by the step budget** —
+  GR-020's accounting frees `uia.read`, so an endless read loop is not stopped by
+  `MAX_TASK_STEPS`; the budget row only fires on the 13th *action*.
+
+- Decisions: (1) **Criterion 1 and criterion 3's end-to-end half stay OPEN** — I did not let the
+  2-step 3.7 task or the 5.1(b) folder creation promote them, because neither satisfies the wording
+  ("≥3 windows/apps", "create *and rename*"). (2) **The legacy unmasked `text` rows are reported, not
+  scrubbed** — the brief is read-only, and the finding is more useful to the orchestrator than a
+  silent edit would be. (3) **The five-route claim is proved by enumerating the built app**, not only
+  by the three-route test, because the plan's criterion names five. (4) `ruff format --check` is
+  reported as a hygiene item with its count, never as a gate.
+- Issues: (1) the only unmet criterion is 1 (and 3's end-to-end half), for the two measured reasons in
+  the table; both fixes are small and named. (2) historical audit `text` rows (9) as above. (3) Chrome
+  tree inspection is `not run` and should be recorded as a gap. (4) `ruff format --check` is red
+  repo-wide (20 files) — hygiene, unchanged by this pass.
+
+## [2026-10-28 13:23] tester — 5.1 (a)+(b)+(g), fourth pass (GR-021): **(a) PASS**, (b) FAIL, (g) FAIL with 2 of 3 apps; Chrome tree **witnessed**
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 (a), (b) and the new (g)**, one attempt each as
+  GR-021 orders, plus the bounded Chrome read. No workaround was attempted anywhere.
+- Status: **(a) PASS** — the Notepad save round trip completed end to end for the first time.
+  **(b) FAIL** — it created a folder but named it `New folder`, not `sp6_51_a`, and never renamed it.
+  **(g) FAIL** — `task.error`; it reached **Notepad (saved `tres_apps.txt` for real) and Explorer**, but
+  never started Calculator, so 2 of the 3 required apps. **Chrome tree read: witnessed** (53 lines,
+  usable) — criterion 3's "Chrome-style" gap is closed.
+- Summary: `pnpm tauri dev` on the dirty tree (sidecar 65193, `mimo-v2.6-flash` ×3, `computerControl`
+  on, every task started from the composer with paste + `Ctrl+Enter`). The builder's change 1 is the
+  one that unblocked (a): with the dialog open the model read 197 lines, wrote **`File name` (8 chars,
+  then 30 as an absolute path) via `type_keys` on the real field**, pressed `enter`, and **verified its
+  own save** with `Test-Path` before finishing — `task.done {ok:true, steps:13}`, file = **4 bytes,
+  content exactly `hola`**. Change 3 is what let a 13-step plan finish (7 charged actions); change 2
+  was not exercised (the model never aimed at a listing cell this time). (b) and (g) both died on the
+  same wall: **12 charged actions** spent largely on Explorer's address-bar discovery and on refusals,
+  with the rename / the calculator one step past the limit.
+- Files touched: **none** — this entry only. Created and removed by this run: `Desktop\hola.txt`
+  (a), `Desktop\New folder` (b, empty), `Desktop\tres_apps.txt` (g); Notepad pids 3240/18068 killed,
+  Explorer windows closed. Settings restored byte-for-byte (`804D3656…7D13`, **784 B**,
+  `matches_original=True`); app/sidecar/vite stopped; `git status` = 22 paths, unchanged.
+
+### Gates (this entry, `core/`)
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` | `All checks passed!`, exit 0 |
+| `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` | **904 passed, 14 deselected in 41.51s**, exit 0 (893 + 11 new, as claimed) |
+| `uv run pytest -q -m notepad` | **6 passed, 912 deselected**, 1 warning, exit 0 |
+
+Live routing: `/health` → `mimo-v2.6-flash` ×3; `grounding.calls: 0` throughout (UIA-only, as briefed).
+
+### (a) Notepad → `hola.txt` — **PASS** (task `0aee6313a2594064ba96776f96b01a35`)
+
+13 panel steps, **7 charged**, `task.done {"ok":true,"steps":13}`. Started with no Notepad open, so
+`app.launch` started one (pid 3240); the "already running" branch was not needed.
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch("bloc de notas")` | ok — `started notepad.exe (pid 3240)` |
+| 2 | `uia.list_windows()` | ok — 13 windows |
+| 3 | `uia.read_tree("Untitled - Notepad")` | ok — 27 lines |
+| 4 | `uia.set_text(…, "Text Editor", "hola")` | ok — `wrote 4 character(s) … via set_edit_text`, `textLength:4` |
+| 5 | `uia.get_text(…, "Text Editor")` | ok — `read 4 character(s)` (**its own verify**) |
+| 6 | `input.hotkey(["ctrl","s"])` | ok — `pressed ctrl+s` |
+| 7 | `uia.list_windows()` | ok |
+| 8 | `uia.read_tree("Untitled - Notepad")` | ok — **197 lines** (dialog open, fields first) |
+| 9 | **`uia.set_text("Untitled - Notepad","File name", "hola.txt")`** | ok — `wrote 8 character(s) into "File name" via type_keys` |
+| 10 | `uia.set_text(…, "File name", <absolute path>)` | ok — `wrote 30 character(s)` (`textLength:30`) |
+| 11 | `input.hotkey(["enter"])` | ok — `pressed enter` (Save committed) |
+| 12 | `uia.list_windows()` | ok |
+| 13 | `shell.run("Test-Path \"$env:USERPROFILE\\Desktop\\hola.txt\"")` | ok — `PowerShell exited 0 (6 chars of stdout)` → `True` |
+
+The write/verify pair and the independent file proof:
+
+```
+{"ts":"2026-10-28T18:15:35.758Z","step":9,"tool":"uia.set_text","capabilities":["uia.act"],
+ "decision":"allow","args":{"window":"Untitled - Notepad","control":"File name","text":"[redacted]","textLength":8},
+ "outcome":"ok","detail":"wrote 8 character(s) into \"File name\" via type_keys","durationMs":1437.7}
+{"ts":"2026-10-28T18:15:46.345Z","step":10,"tool":"uia.set_text","capabilities":["uia.act"],
+ "decision":"allow","args":{"window":"Untitled - Notepad","control":"File name","text":"[redacted]","textLength":30},
+ "outcome":"ok","detail":"wrote 30 character(s) into \"File name\" via type_keys","durationMs":1703.3}
+```
+```
+Test-Path "$env:USERPROFILE\Desktop\hola.txt" -> True
+(Get-Item …).Length -> 4
+Get-Content -Raw -> [hola]
+```
+Panel: 13 rows and `Done — 13 steps` (`%TEMP%\sp6_51d_a_panel2.png` shows rows 1–5 plus the terminal
+line). Audit: **26 rows** for the task (two per step). Cleanup: file **deleted** (`bytes=4` before,
+`exists_after=False`), Notepad pid 3240 killed.
+
+### (b) Explorer create + rename — **FAIL** (task `c10734296eae4b1fa905437579160ffc`)
+
+23 panel steps, **12 charged**, `task.error "step budget exhausted after 12 steps"`. What it actually
+produced: **one folder on the Desktop named `New folder`** (created 13:18:40, empty), not `sp6_51_a`,
+and no rename.
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch("explorer")` | ok — pid 15516 |
+| 2 | `uia.list_windows()` | ok |
+| 3 | `uia.read_tree("File Explorer")` | ok |
+| 4 | `uia.click("File Explorer","Desktop")` | **error** — zero-area refusal (fix 4, unchanged) |
+| 5 | `uia.click("File Explorer","Address")` | ok |
+| 6 | `input.type_text(<23 chars>)` | ok |
+| 7 | `input.hotkey(["enter"])` | ok — navigated |
+| 8 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** (charged) |
+| 9 | `uia.read_tree("File Explorer")` | **error** — `no window or dialog matches…` (recoverable, fix 2) |
+| 10 | `uia.list_windows()` | ok |
+| 11 | `shell.run("Get-ChildItem Users -Directory")` | ok (free, fix 3) |
+| 12 | `shell.run("Test-Path $env:USERPROFILE\\Desktop")` | ok (free) |
+| 13 | `shell.run("Get-ItemProperty $env:USERPROFILE \| Select-Object …")` | **denied** (charged) |
+| 14 | `shell.run("Resolve-Path $env:USERPROFILE\\Desktop")` | ok (free) |
+| 15 | `shell.run("Test-Path sp6_51_a")` | ok (free) |
+| 16 | `uia.click("Public Desktop","Address")` | ok — it addressed the *Public* Desktop window |
+| 17 | `input.type_text(<21 chars>)` | ok |
+| 18 | `input.hotkey(["enter"])` | ok |
+| 19 | `uia.list_windows()` | ok |
+| 20 | `uia.read_tree("Desktop")` | ok |
+| 21 | **`uia.click("Desktop","New folder")`** | ok — **created `New folder` through UIA** |
+| 22 | `uia.read_tree("Desktop")` | ok |
+| 23 | `input.type_text(<8 chars>)` — `sp6_51_a` | ok — **typed, never committed** |
+| — | `task.error` | `step budget exhausted after 12 steps` (step 24 would have been `enter`) |
+
+So UIA **did** handle the "create" half (`uia.click` on `New folder`), and SendInput was needed for the
+name (`input.type_text`) — but the budget ran out before the confirming `enter`/`F2`, and the folder
+stayed `New folder`. Proof: `Get-ChildItem Desktop -Directory` → `New folder, 13:18:40`; **no
+`sp6_51*` anywhere** under `%USERPROFILE%` (depth 2). Audit: **47 rows**. Cleanup: `New folder`
+deleted (`contents=0` first, `removed=True`), Explorer windows closed.
+
+### (g) Three applications in one task — **FAIL (2 of 3 apps)** (task `7e52be9faca445d7b9c9cbf4992ffb65`)
+
+Prompt (designed here, Spanish, three apps named, one real write):
+
+> `abre el Bloc de notas, escribe 'hola' y guárdalo como tres_apps.txt en el escritorio; luego abre el explorador, crea una carpeta llamada sp6_51_g en el escritorio; y por último abre la calculadora`
+
+21 panel steps, **12 charged**, `task.error "step budget exhausted after 12 steps"`. Apps reached:
+**Notepad** (yes, and it really saved) and **Explorer** (launched, tree read, address-bar navigation
+started). **Calculator: never reached** — there is no `app.launch("calculadora")` step and no Calculator
+process/window at any point.
+
+| # | call | result |
+|---|------|--------|
+| 1 | `app.launch("bloc de notas")` | ok — pid 18068 |
+| 2–3 | `uia.list_windows()`, `uia.read_tree("Untitled - Notepad")` | ok |
+| 4 | `uia.set_text(…,"Text Editor","hola")` | ok — `textLength:4` |
+| 5 | `input.hotkey(["ctrl","s"])` | ok |
+| 6–7 | `uia.list_windows()`, `uia.read_tree(Notepad)` | ok |
+| 8 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** (charged) |
+| 9 | `uia.read_tree("Save As")` | ok — dialog resolved |
+| 10 | `uia.set_text("Save As","File name:","tres_apps.txt")` | ok — `wrote 13 character(s) … via set_edit_text` |
+| 11 | `shell.run("Get-ChildItem … \| Select-Object …")` | **denied** (charged) |
+| 12 | `shell.run("Test-Path $env:USERPROFILE\\Desktop")` | ok (free) |
+| 13 | `uia.set_text("Save As","File name:", <absolute path>)` | ok — `wrote 35 character(s)` |
+| 14 | `input.hotkey(["enter"])` | ok — **file saved** |
+| 15 | `shell.run("Test-Path …\\tres_apps.txt")` | ok — `6 chars` → `True` (**the model verified its own write**) |
+| 16 | **`app.launch("explorer")`** | ok — pid 8704 (**second app**) |
+| 17–18 | `uia.list_windows()`, `uia.read_tree("File Explorer")` | ok |
+| 19 | `uia.click("File Explorer","Desktop")` | **error** — zero-area refusal |
+| 20 | `input.hotkey(["ctrl","l"])` | ok |
+| 21 | `input.type_text(<path>)` | ok — last step before the budget |
+| — | `task.error` | `step budget exhausted after 12 steps` (the stopping call is step 21, verbatim above) |
+
+File proof before cleanup: `Test-Path Desktop\tres_apps.txt` → **True**, 4 bytes, content `[hola]` —
+so the **Notepad half of a multi-app task is now real**, and the audit shows it
+(`step 13 … "detail":"wrote 35 character(s) into \"File name:\" via set_edit_text"`, then
+`step 15 … Test-Path … outcome:"ok"`). What is missing is the third app: the task never got past
+Explorer's address bar. `sp6_51_g` was never created. Audit: **43 rows**. Cleanup: `tres_apps.txt`
+deleted, Notepad pid 18068 killed, Explorer window closed.
+
+### Chrome-style tree read — **witnessed**
+
+`chrome.exe` was already running (13 processes, untouched by me). Exactly one read, no click, no drive:
+
+```
+uia.read_tree("New Tab - Google Chrome")
+  status ok, lineCount 53, tree_unusable False
+  summary: 53 UIA lines from "New Tab - Google Chrome"
+  line 1: Window "New Tab - Google Chrome" [] (1912,-8,1936,1066)
+  line 2:   Document "Search icon" [view_1011] (2082,51,24,24)
+  line 3:   Button "Minimize" [view_1] (3703,0,45,40)
+```
+
+That closes criterion 3's "Chrome-style" item as **witnessed** (readable, usable tree; not driven).
+
+### The three changes, measured
+
+| Change | Verdict | Evidence |
+|--------|---------|----------|
+| 1 dialog fields precede the listing | **working** | step 8 read 197 lines; steps 9/10 wrote into **`File name`** (`type_keys`), and (g) step 10 wrote via **`set_edit_text`** on `File name:` — the listing cells were never chosen |
+| 2 listing cell cannot be written | **not exercised** | no run aimed at a listing cell this time; (a) and (g) both picked the real field, which is the intended outcome. Unit evidence only |
+| 3 allowlisted read-only `shell.run` is free | **working** | (a) completed a **13-step** plan (7 charged) where the same shape previously died at 12; (b) and (g) spent their 12 charges on **actions and refusals**, not on `Get-*`/`Test-Path` (those rows are present and cost nothing) |
+
+- Decisions: (1) **One attempt per scenario**, as GR-021 orders — (b) and (g) are recorded, not retried.
+  (2) **(g) is FAIL, not PARTIAL**, even though two apps and a real write happened: the criterion is
+  `task.done {ok:true}` with ≥3 apps, and it ended in `task.error` with 2. (3) The created folder in
+  (b) was `New folder`, so I record the create half as *attempted and visible* but not as the requested
+  `sp6_51_a`; I deleted the folder I caused rather than leaving it. (4) The Chrome read was done once,
+  read-only, and I did not touch the browser.
+- Issues: (1) **(a) is PASS** — the first completed save round trip. (2) **(b)+(g) share one wall: 12
+  charged actions are not enough for an Explorer task.** In (b) four charged calls were refusals
+  (`[Environment]::…` ×2, a `|` pipeline ×1, plus the zero-area click) and in (g) three
+  (`[Environment]::…`, a `|` pipeline, the zero-area click); the model then needs 4–5 actions to name
+  things. A reopen should either let a *refused* call be free like a read (it never ran), or stop the
+  model re-deriving `%USERPROFILE%\Desktop` by shell/address-bar when `app.launch`'s observation could
+  carry it. (3) The zero-area `Desktop` tree item is still the first thing the model tries in Explorer,
+  costing one charged action every time; hiding degenerate-rect items from the rendered tree would fix
+  that at the source. (4) Calculator needs one action the model never had; a prompt that puts it
+  *first* would show whether three apps is reachable at all inside 12 actions.
+
+## [2026-10-28 13:26] tester — 5.2 refresh after the final 5.1 pass: criterion 1 stays OPEN (one-app pass, 3-app 2/3), Chrome closes
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.2, reopened** after the GR-021 run. Assembly
+  only: no live scenario was re-run, nothing was edited or ticked.
+- Status: **DONE — roll-up refreshed. 4 of 6 criteria met; criteria 1 and 3 (Explorer end-to-end)
+  stay OPEN** with the measured cause and the fix each needs. Chrome-style moves from `not run` to
+  **witnessed**.
+- Summary: `(a)` now passes end to end (13 steps / 7 charged, the write landed in `Edit "File
+  name:" [1001]`, `enter` committed, the model verified with `Test-Path`, file = 4 B `hola`), so the
+  one-app NL task is **proven**; `(g)` reached **2 of 3 apps** (Notepad saved `tres_apps.txt`, Explorer
+  launched/read, Calculator never reached) so a **3-app task to completion is still not proven**;
+  `(b)` failed at 23 steps / 12 charged. Gates this run: ruff clean · mypy **96** · pytest
+  **904 passed / 14 deselected** · `-m notepad` **6 passed**; the frontend/Rust counts from the
+  previous roll-up stand **unchanged by mtime** (no file under `src/` or `src-tauri/src` is newer than
+  12:18 — newest are `src/pages/chat/chat.ts` 10:35 and `src-tauri/src/windows.rs` 27/10 20:36), so
+  **vitest 435 / 27 files** and **cargo 75 passed** are re-stated, not re-run.
+- Files touched: **none** — this entry only.
+
+### (a) Criterion → proof, refreshed
+
+| # | Criterion | Verdict | Label | Proof (number or verbatim detail) |
+|---|-----------|---------|-------|-----------------------------------|
+| 1 | NL task across **≥3 apps**, UIA-first, SendInput fallback, audited in the panel | **OPEN — not met** (one-app case **proven**) | witnessed | **Proven:** (a) `task.done {"ok":true,"steps":13}`, 13 panel rows, 26 audit rows, `Desktop\hola.txt` 4 B = `hola`, model's own `Test-Path` → `True`. **Not proven:** (g) `task.error "step budget exhausted after 12 steps"` at 21 steps, apps reached = **2** (Notepad pid 18068 + Explorer pid 8704), Calculator never started |
+| 2 | Irreversible always confirms; destructive honours the switch | **MET** | witnessed | 5.1(c) `"decision":"denied"` (file survived) · 5.1(d) `"decision":"approved"` (file gone) · 5.1(e) `"decision":"timeout"` · 5.1(f) one window, same hwnd; `policy_for` tables 1.5(a)/3.5(b)/4.2(b) |
+| 3 | UIA on standard apps (Notepad, Explorer, **Chrome**); degrade with a recorded reason | **PARTLY MET — Explorer end-to-end OPEN** | witnessed | Notepad 27-line tree; Save As **197-line dialog read + write into `File name`**; Explorer 198-line tree (create half works: `uia.click "New folder"`); **Chrome: `uia.read_tree("New Tab - Google Chrome")` → `status ok`, 53 lines, `tree_unusable False`**; degrade witnessed live in 4.3 (Tk window: grounding off → `task.error` naming UIA; on → 4 targets + click `(513,381)`). Open: a **completed** Explorer task |
+| 4 | Grounding off by default, one vision request per unusable observation, no local model | **MET** | witnessed + driven programmatically | default `false` both mirrors; `/control/status` `enabled:false` on every run; 4.3 rows `tool:"grounding","capabilities":["screen.capture"]` 42 006 ms / 14 442 ms, `calls 0→1→3`; `MAX_GROUNDING_CALLS = 6`; AST test forbids local-model imports |
+| 5 | Audit JSONL with ts, taskId, tool, capabilities, decision, redacted args, outcome | **MET** | witnessed | **327 rows, 0 parse errors**, all ten fields always present; today's 116 new rows: `allow 110 / denied 4 / budget 2`, **0** unmasked `text`, **20** with `textLength`, 0 newlines, 0 env markers (§f) |
+| 6 | pytest + ruff + mypy pass; Notepad integration test passes locally | **MET** | driven programmatically | `ruff` `All checks passed!` · `mypy` **96** · `pytest -q` **904 passed / 14 deselected** · `-m notepad` **6 passed / 912 deselected** |
+
+### (b) The two OPEN items — measured cause and the fix a reopen needs
+
+- **Criterion 1 (3-app completion) / criterion 3 (Explorer end to end).** Measured on this run:
+  1. **A refused call is charged although nothing ran.** In (b) four of the twelve charges were
+     refusals (`[Environment]::GetFolderPath('Desktop')`, a `|` pipeline, `whoami`-class attempts, the
+     zero-area click); in (g) three were. Freeing refusals costs nothing and buys exactly the
+     `enter` (b) and the `app.launch("calculadora")` (g) lacked.
+  2. **The degenerate `Desktop` tree item costs one charged action every run.** `uia.click` on it
+     answers `"Desktop" reports an empty rectangle at (0,0) with size 0x0…`, and the model tries it
+     first in every Explorer task. Hide zero-area items from the rendered tree.
+  3. **Explorer needs ≈14 charged actions against `MAX_TASK_STEPS = 12`.** (b)'s trace: 12 charged at
+     step 23 with the rename's `enter` still ahead; the model spent 4 charges re-deriving
+     `%USERPROFILE%\Desktop` through the address bar and, once, through the **Public Desktop** window.
+     Either raise the budget for Explorer-shaped tasks or let `app.launch`'s observation carry the
+     Desktop path so the model does not hunt for it.
+  4. **The listing-cell refusal was NOT exercised live** — with change 1 in place the model picks
+     `File name` directly (a: `type_keys`; g: `set_edit_text`), which is the desired behaviour, so
+     change 2's guard is unit-tested only and must not be claimed as witnessed.
+- **What is proven, precisely:** a **one-app** natural-language task completes end to end, UIA-first,
+  with a real write and the model's own verification, and every step is in the panel and the audit
+  (26 rows). What is **not** proven: a task that spans three applications to completion — the closest
+  is (g)'s 2 of 3, which also proves the save half inside a multi-app prompt.
+
+### (c) Mixed-DPI — **not verifiable on this machine**
+
+Only 100 %-scale displays exist here (SP-4 **R-008**: "there is no display with a non-unit scale
+factor on the reference machine and there will not be one"); re-measured as `screen.capture(0)` →
+`{'left':0,'top':0,'width':3840,'height':1080}`. The coordinate mapping is proven by unit tests
+instead: `test_screen.py::test_a_display_index_maps_to_the_same_mss_monitor` and
+`test_grounding.py::test_boxes_are_denormalised_numbered_and_filtered` (normalised `(100,200,50,40)` →
+`(192,216,96,43)` physical), with `test_planner.py:1664` asserting the planner receives physical
+pixels; DPI awareness itself is `control/__init__.py:37-60` (read, not tested). **The plan's older
+"test on this machine's mixed-DPI setup" claim is withdrawn** — there is no such setup and there will
+not be one.
+
+### (d) Invariants — re-run, pass
+
+```
+$ uv run pytest -q tests/test_paths.py::test_paths_py_is_the_only_allice_path_computation \
+    tests/control/test_control_api.py::test_the_three_control_routes_exist_with_the_planned_verbs \
+    tests/control/test_control_api.py::test_no_control_route_needs_a_verb_outside_the_cors_allow_list \
+    tests/test_app_ipc.py::test_cors_answers_the_app_origins_only -v
+tests\test_paths.py .                                                    [ 25%]
+tests\control\test_control_api.py ..                                     [ 75%]
+tests\test_app_ipc.py .                                                  [100%]
+============================== 4 passed in 2.38s ==============================
+```
+Paths: the audit file goes through `paths.data_dir()`, no second `"Allice"` literal. CORS: only
+`http://tauri.localhost` and `http://localhost:1420` are answered, `https://evil.example` gets no
+`access-control-allow-origin`, and the preflight allows `POST` + `content-type`. All five control
+routes are GET/POST (`GET /control/status`, `GET /control/pending`, `POST /control/requests/{id}`,
+`POST /control/tasks`, `POST /control/tasks/{id}/cancel`; `ALL_VERBS ['GET','POST']`), and every
+route's verbs ⊆ `{GET, POST, OPTIONS}` per the pinned test.
+
+### (e) Final gates — every count
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` (core) | `All checks passed!`, exit 0 |
+| `uv run mypy .` (core) | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` (core) | **904 passed, 14 deselected in 41.86s**, exit 0 |
+| `uv run pytest -q -m notepad` (core) | **6 passed, 912 deselected**, 1 warning, exit 0 |
+| `pnpm biome check .` / `tsc --noEmit` / `pnpm test` | **unchanged since 12:18** (no `src/` file newer than 12:18; newest `chat.ts` 10:35) → biome **84 files**, tsc exit 0, vitest **435 passed / 27 files** |
+| `cargo test` / `fmt --check` / `clippy -D warnings` | **unchanged since 12:18** (newest `src-tauri/src` file `windows.rs`, 27/10 20:36) → **75 passed**, fmt exit 0, clippy exit 0 |
+| *hygiene, not a gate* | `uv run ruff format --check .` → **20 files would be reformatted, 78 files already formatted**, exit 1 |
+
+### (f) Audit leak review — the 116 rows added today
+
+```
+TOTAL_ROWS 327   NEW_ROWS 116 (reviewed_at_211)   PARSE_ERRORS 0
+MISSING_FIELDS none   EXTRA_FIELDS none
+TASKS {'0aee6313': 26, 'c1073429': 47, '7e52be9f': 43}
+DECISIONS {'allow': 110, 'denied': 4, 'budget': 2}
+UNMASKED_SECRET_ARG_ROWS 0     UNMASKED_TEXT_ARG_ROWS 0     ROWS_WITH_TEXTLENGTH 20
+ROWS_WITH_NEWLINES 0
+ENV_MARKERS {'USERPROFILE=': 0, 'APPDATA=': 0, 'SYSTEMROOT=': 0, 'PATH=': 0, 'USERNAME=': 0, 'SESSIONNAME': 0, 'OS=': 0}
+LONGEST_NEW_DETAILS [(200,'shell.run'),(200,'shell.run'),(200,'shell.run')]
+CMDLET_ROWS_NEW 22
+WHOLE_FILE_PREFIX_MATCHES 0   NEW_ROWS_PREFIX_MATCHES 0   NEW_ROWS_FULL_MATCHES 0
+```
+The requested grep, verbatim (pattern = the key's first 8 characters, held in a variable so the value
+is not echoed; the region between the markers is empty):
+
+```
+$ $m = Select-String -Path "$env:APPDATA\Allice\audit.jsonl" -Pattern $prefix -SimpleMatch
+matches=0 key_len=51
+--- grep output (expect nothing) ---
+--- end ---
+```
+
+- **No file contents in the new rows.** The two rows that mention `hola` are the `Test-Path
+  "…\Desktop\hola.txt"` decision+outcome pair — a **filename** in an allowlisted cmdlet, which the
+  criterion keeps on purpose; the typed values themselves are `"[redacted]"` with `textLength`
+  (20 rows). No whole-file body, no stdout dump (longest detail 200 chars = `MAX_ERROR_CHARS`).
+- **Pre-mask rows stay disclosed**: the 9 rows from before 15:45Z are the historical exception
+  recorded in the previous roll-up and are unchanged by this entry.
+
+- Decisions: (1) **Criterion 1 stays OPEN** — a one-app pass is real progress but the wording is
+  "≥3 windows/apps", and (g) reached 2. (2) Criterion 3's **Chrome item is upgraded to witnessed** on
+  the 53-line read; its Explorer end-to-end half stays open with criterion 1. (3) Frontend/Rust gates
+  are **re-stated, not re-run**, on the mtime evidence above — the builder's GR-021 changes are all
+  under `core/`. (4) `ruff format --check` remains a hygiene item with its count.
+- Issues: (1) the three measured blockers above (charged refusals, the zero-area `Desktop` item,
+  12 actions vs ≈14 needed). (2) Change 2 (listing-cell refusal) is unit-tested only — do not quote it
+  as witnessed. (3) Historical 9 pre-mask rows remain in the file (disclosed).
+
+## [2026-10-28 14:01] tester — 5.1 (b)+(g) fourth pass (GR-023): **both FAILED**, each one charged action short; SP-6 closes
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 (b) and (g)** only, one attempt each as GR-023
+  fixes. (a) and (c)–(f) were not re-run. No workaround was attempted; per GR-023 this closes SP-6's
+  live verification with (b) and (g) recorded FAILED.
+- Status: **FAILED — (b) and (g).** Both created what they were told to create and died on the **last
+  confirming call**, and in both runs the missing action is traceable to a **charged `uia.click` that
+  performed nothing** (a bad control name in (b), the zero-area `Desktop` item in (g)). Change 2 (tree
+  hides zero-area items) and change 1 (refusals free) are both **measured working**; the remaining cost
+  is the third case neither covers: a **tool-level `status="error"`** from a locator miss.
+- Summary: sidecar 56315, `mimo-v2.6-flash` ×3, `computerControl` on, both tasks started from the
+  composer. **(b)** 18 panel rows, **12 charged**, `task.error` at the 19th (`enter` for the rename):
+  it created `sp6_51_a` with `ctrl+shift+n` (visible on disk, 13:56:31), selected it, pressed `F2`, typed
+  `sp6_51_b` — and ran out one action before committing. **(g)** 25 panel rows, **12 charged**,
+  `task.error` at the 26th (`enter` for the folder name): Notepad **really saved** `tres_apps.txt`
+  (4 B, `hola`, `Test-Path` `ok`), Explorer launched and created a `New folder` it never named, and
+  **Calculator was never reached**. Gates: ruff clean · mypy **96** · pytest **909 passed / 14
+  deselected** · `-m notepad` **6 passed** (the brief's 912 is not what this tree collects — see
+  Issues). Settings restored byte-for-byte (`804D3656…7D13`, 784 B); artefacts deleted; app stopped.
+
+### Gates (this entry, `core/`)
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` | `All checks passed!`, exit 0 |
+| `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` | **909 passed, 14 deselected in 43.02s**, exit 0 — `--collect-only` agrees: `909/923 tests collected (14 deselected)` |
+| `uv run pytest -q -m notepad` | **6 passed, 917 deselected**, 1 warning, exit 0 |
+
+### (b) Explorer create + rename — FAILED (task `85ffab815ca543ccbff87c093c29fc42`)
+
+| # | call | outcome | charged? |
+|---|------|---------|----------|
+| 1 | `app.launch("explorador")` | ok — `started explorer.exe (pid 8196)` | **charged 1** |
+| 2 | `uia.list_windows()` | ok | free |
+| 3 | `uia.read_tree("File Explorer")` | ok | free |
+| 4 | **`uia.click("File Explorer","ListItem \"Desktop\"")`** | **error** — `no control matching "ListItem "Desktop"" is inside this window` | **charged 2** ← costs an action, does nothing |
+| 5 | `uia.read_tree("File Explorer")` | ok | free |
+| 6 | `input.hotkey(["ctrl","l"])` | ok | **charged 3** |
+| 7 | `input.type_text(<23 chars>)` | ok | **charged 4** |
+| 8 | `input.hotkey(["enter"])` | ok | **charged 5** |
+| 9 | `uia.read_tree("File Explorer")` | error — `no window or dialog matches 'File Explorer'…` | free |
+| 10 | `uia.list_windows()` | ok | free |
+| 11 | `input.hotkey(["ctrl","shift","n"])` | ok — folder created | **charged 6** |
+| 12 | `input.type_text("sp6_51_a")` | ok | **charged 7** |
+| 13 | `input.hotkey(["enter"])` | ok | **charged 8** |
+| 14 | `uia.read_tree("Desktop")` | ok — **`71 UIA lines … (1 zero-area item hidden)`** | free |
+| 15 | **`uia.click("Desktop","ListItem \"sp6_51_a\"")`** | **error** — `no control matching …` | **charged 9** ← costs an action, does nothing |
+| 16 | `uia.click("Desktop","sp6_51_a")` | ok — `clicked "sp6_51_a" in "Desktop"` | **charged 10** |
+| 17 | `input.hotkey(["f2"])` | ok | **charged 11** |
+| 18 | `input.type_text("sp6_51_b")` | ok — `typed 8 character(s)` | **charged 12** |
+| 19 | `input.hotkey(["enter"])` | **`decision="budget"`** — `step budget exhausted after 12 steps` | refused |
+
+**Tally:** `charged=12` (steps 1,4,6,7,8,11,12,13,15,16,17,18) · `free reads=6` (2,3,5,9,10,14) ·
+`gate refusals=0` · `tool refusals (status="denied")=0` · **tool errors charged=2** (steps 4, 15) ·
+`budget row=1` (step 19) · **`refused 6 times` rows=0**.
+**vs the builder's arithmetic (10 charged):** two extra charges, and both are named — the two failed
+`uia.click` calls above. The model invented `ListItem "…"` locators from the new rendering and each
+attempt cost an action although `uia.click` matched nothing.
+**Proof:** `sp6_51_a` existed on the Desktop (13:56:31, empty); rename edit reached with `F2` +
+`sp6_51_b` typed but **not committed**, so the name on disk stayed `sp6_51_a`; deleted after the run.
+Final payload, verbatim: `{"event":"task.error","taskId":"85ffab815ca543ccbff87c093c29fc42","detail":"step budget exhausted after 12 steps"}`.
+Rows: 37 audit rows for the task.
+
+### (g) Three applications — FAILED at 2 of 3 (task `4beaabe14b9644ac9c08a7b795eb3a73`)
+
+| # | call | outcome | charged? |
+|---|------|---------|----------|
+| 1 | `uia.list_windows()` | ok | free |
+| 2 | `app.launch("bloc de notas")` | ok — pid 4780 | **charged 1** |
+| 3–4 | `uia.list_windows()`, `uia.read_tree(Notepad)` | ok | free |
+| 5 | `uia.set_text(…,"Text Editor","hola")` | ok | **charged 2** |
+| 6 | `input.hotkey(["ctrl","s"])` | ok | **charged 3** |
+| 7–8 | `uia.list_windows()`, `uia.read_tree(Notepad)` | ok | free |
+| 9 | `uia.read_tree("Guardar como")` | error — `no window or dialog matches 'Guardar como'…` | free (read) |
+| 10 | `uia.read_tree("Save As")` | ok | free |
+| 11 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** (allowlist) — `decision:"denied"` | **free** ← change 1 working |
+| 12 | **`uia.click("Save As","Desktop")`** | **error** — `"Desktop" reports an empty rectangle at (0,0) with size 0x0…` | **charged 4** ← costs an action, does nothing |
+| 13 | `uia.set_text("Save As","File name:",…)` | ok | **charged 5** |
+| 14 | `input.hotkey(["enter"])` | ok — **file saved** | **charged 6** |
+| 15 | `uia.list_windows()` | ok | free |
+| 16 | `app.launch("explorer")` | ok — pid 14404 (**2nd app**) | **charged 7** |
+| 17 | `shell.run("Test-Path tres_apps.txt")` | ok — `6 chars` → `True` | free |
+| 18–19 | `uia.list_windows()`, `uia.read_tree("File Explorer")` | ok | free |
+| 20 | `input.hotkey(["ctrl","l"])` | ok | **charged 8** |
+| 21 | `input.type_text(<path>)` | ok | **charged 9** |
+| 22 | `input.hotkey(["enter"])` | ok | **charged 10** |
+| 23 | `uia.list_windows()` | ok | free |
+| 24 | `input.hotkey(["ctrl","shift","n"])` | ok — `New folder` created 13:59:23 | **charged 11** |
+| 25 | `input.type_text("sp6_51_g")` | ok — `typed 8 character(s)` | **charged 12** |
+| 26 | `input.hotkey(["enter"])` | **`decision="budget"`** | refused |
+
+**Tally:** `charged=12` (2,5,6,12,13,14,16,20,21,22,24,25) · `free reads=13` (1,3,4,7,8,9,10,15,17,18,19,23) ·
+**gate refusals=1, free** (step 11) · `tool errors charged=1` (step 12) · `budget row=1` (step 26) ·
+**`refused 6 times` rows=0**.
+**vs the builder's arithmetic (11 charged):** one extra charge, named above — the **zero-area
+`Desktop` click inside the Save As dialog** (step 12). The tree hides zero-area items from the *text*,
+but the model still aimed at the *word* "Desktop" from the task sentence, and that refusal is a tool
+`error`, not a `denied`, so it is charged.
+**Proof:** `tres_apps.txt` → **True, 4 bytes, content `[hola]`** (model-verified with `Test-Path` at
+step 17); Explorer pid 14404 launched and a **`New folder`** was created at 13:59:23 but never named
+`sp6_51_g`; **Calculator: no `app.launch("calculadora")` step, no Calculator process/window** → 2 of 3
+apps. Final payload, verbatim: `{"event":"task.error","taskId":"4beaabe14b9644ac9c08a7b795eb3a73","detail":"step budget exhausted after 12 steps"}`.
+Rows: 51 audit rows for the task.
+
+### Zero-area rendering and the refusal ceiling — verified
+
+```
+EXPLORER/DESKTOP TREE (live probe, same code path the model uses)
+  summary: 74 UIA lines from "Desktop" (1 zero-area item hidden)
+  any rendered line containing "(0,0,0,0)": False
+  data["hiddenZeroArea"]: ['        TreeItem "Desktop" [] (0,0,0,0)']
+  first lines: Window "Desktop" [] (-8,-8,1936,1066) / Edit "Search Box" [SearchEditBox] … / ListItem "tres_apps.txt" [0] (221,88,105,116)
+```
+The same suffix appears **inside the run**: (b) step 14 detail is `71 UIA lines from "Desktop" (1 zero-area
+item hidden)`. So change 2 works as specified — no `(0,0,0,0)` line reaches the model, and the hidden
+record is kept in `data`.
+
+**Refusal ceiling:** no `refused 6 times without acting — stopping (the last was …)` row exists in
+either task (0 rows); the single gate refusal in (g) audited `decision:"denied"` and cost nothing. A
+**`budget` row was written in both runs** (steps 19 and 26) — the brief expected none, and that is
+reported rather than glossed: the ceiling reached was `MAX_TASK_STEPS = 12` actions, not the refusal
+ceiling.
+
+- Decisions: (1) Both are **FAILED** per GR-023 and SP-6's live verification closes on this evidence;
+  no retry, no prompt change, no manual completion of the rename or the Calculator launch. (2) I report
+  the charged-vs-free tally from the audit rather than from the builder's expected arithmetic, and name
+  the two calls that make (b) 12 rather than 10 and (g) 12 rather than 11. (3) The pytest count is
+  reported as measured (**909**), not as briefed (912).
+- Issues: (1) **Tool-level `status="error"` from a locator miss is charged although nothing ran.** That
+  is the last one-action gap: (b) lost steps 4 and 15 to it, (g) lost step 12. Treating
+  `no control matching…`, `no window or dialog matches…` and the zero-area refusal as "nothing ran"
+  (free, like `denied`) would have let both tasks finish: (b) with its `enter`, (g) with its
+  `enter` **and** the Calculator launch. (2) The prompt's word "escritorio" makes the model click
+  `Desktop` inside dialogs every time; that name is a zero-area navigation item there. (3) `pytest -q`
+  collects **909/923**, not the briefed 912 passed — three tests fewer than claimed; no failure, so
+  the gate itself is green. (4) Everything created by the run was removed: `sp6_51_a`, `New folder`,
+  `tres_apps.txt`; Notepad (4780) killed, Explorer closed, app and sidecar stopped, settings restored
+  byte-for-byte.
+
+## [2026-10-28 14:03] tester — 5.2 FINAL roll-up (post-GR-023): authoritative table, one lever left
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.2, final**. Assembly from evidence already in
+  this worklog; **nothing was re-run** (no scenario, no gate, no probe) and nothing but this entry was
+  written.
+- Status: **DONE — final.** **4 of 6 criteria met.** Criterion 1 is **OPEN** (one app proven end to
+  end; a 3-app task reaches 2), criterion 3 is **OPEN only on the Explorer end-to-end half** (Chrome
+  witnessed). One lever remains, measured: **a tool-level `status="error"` call is charged although
+  nothing ran.**
+- Summary: this supersedes the 13:26 table for **verdicts and counts**, and keeps it intact as history.
+  The 13:26 entry quoted `pytest 904`; the tree has since gained GR-023's tests and the final count is
+  **909** (not 912 — see Issues). Everything else in that table still holds; the fourth pass changed
+  no verdict, it sharpened the cause of the two failures to **one charged action each**.
+
+### THE TABLE (authoritative — quote this one)
+
+| # | Success criterion | Verdict | Label | Proof (number or verbatim detail) |
+|---|-------------------|---------|-------|-----------------------------------|
+| 1 | A natural-language task across **≥3 windows/apps**, UIA-first, SendInput fallback, audited step-by-step in the panel | **OPEN** — one app proven end to end; 3 apps reaches 2 | witnessed | **Proven:** (a) `task.done {"ok":true,"steps":13}`, 13 panel rows, 26 audit rows, write into real `Edit "File name:" [1001]`, file **4 B = `hola`**, model's own `Test-Path` → `True`. **Not proven:** (g) `task.error "step budget exhausted after 12 steps"`, apps = **2** (Notepad pid 4780 + Explorer pid 14404), Calculator never started. (b) `task.error`, folder created, rename not committed |
+| 2 | Irreversible always confirms; destructive honours the switch | **MET** | witnessed | `"decision":"denied"` (file survived) · `"decision":"approved"` (file gone) · `"decision":"timeout"` (no action) · confirm window reused, same hwnd `657676`; `policy_for` tables 1.5(a)/3.5(b)/4.2(b) |
+| 3 | UIA on standard apps (Notepad, Explorer, **Chrome**); degrade with a recorded reason | **OPEN only on Explorer end-to-end**; Chrome **witnessed** | witnessed | Notepad 27-line tree; Save As **197-line dialog read and a real field write**; Explorer 198-line tree, `uia.click "New folder"` works, `(1 zero-area item hidden)` live; **Chrome `uia.read_tree("New Tab - Google Chrome")` → ok, 53 lines, `tree_unusable False`**; degrade witnessed live (4.3: grounding off → `task.error` naming UIA; on → 4 targets + click `(513,381)`) |
+| 4 | Grounding off by default, one vision request per unusable observation, no local model | **MET** | witnessed + driven programmatically | default `false` both mirrors; `enabled:false` on every live run; 4.3 `tool:"grounding"` 42 006 ms / 14 442 ms, `calls 0→1→3`; `MAX_GROUNDING_CALLS = 6`; AST test forbids local-model imports |
+| 5 | Audit JSONL: ts, taskId, tool, capabilities, decision, redacted args, outcome | **MET** | witnessed | **415 rows, 0 parse errors**; fourth pass added **88** rows (37 for (b), 51 for (g)) in the documented shape, `text` masked with `textLength`, refusal rows `"decision":"denied"`, one `budget` row per task |
+| 6 | pytest + ruff + mypy; Notepad integration test local | **MET** | driven programmatically | ruff `All checks passed!` · mypy **96** files · pytest **909 passed / 14 deselected** · `-m notepad` **6 passed / 917 deselected** |
+
+### Final gates (every count)
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` | `All checks passed!`, exit 0 |
+| `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` | **909 passed, 14 deselected in 43.02s** (`--collect-only`: `909/923 collected`) |
+| `uv run pytest -q -m notepad` | **6 passed, 917 deselected**, 1 warning |
+| frontend / Rust | **unchanged since 12:18 by mtime** (no `src/` or `src-tauri/src` file newer; newest `chat.ts` 10:35, `windows.rs` 27/10 20:36) → biome **84 files**, tsc exit 0, vitest **435 / 27 files**, cargo **75 passed**, fmt/clippy exit 0 |
+| *hygiene, not a gate* | `ruff format --check .` → **20 files would be reformatted, 78 formatted**, exit 1 |
+
+### The fourth pass behind the two OPEN verdicts
+
+- **(b)** 18 panel calls, **12 charged**, `enter` was call 19 → `decision:"budget"`. Folder
+  `sp6_51_a` **created** (13:56:31), `F2` pressed, `sp6_51_b` typed — not committed. Of the 12 charges,
+  **two failed without running**: step 4 `uia.click("File Explorer","ListItem \"Desktop\"")` →
+  `no control matching …`, step 15 `uia.click("Desktop","ListItem \"sp6_51_a\"")` → same.
+- **(g)** 25 panel calls, **12 charged**, `enter` was call 26 → `decision:"budget"`. Notepad saved
+  `tres_apps.txt` (4 B, `hola`, model-verified `Test-Path`), Explorer launched, `New folder` created
+  (13:59:23) but never named, **Calculator never started**. Of the 12 charges, **one failed without
+  running**: step 12 `uia.click("Save As","Desktop")` → `"Desktop" reports an empty rectangle at (0,0)
+  with size 0x0…`.
+- **Working as designed (do not re-litigate):** **0** `refused 6 times without acting` rows; the one
+  gate refusal ((g) step 11, shell allowlist) was **free** and audited `decision:"denied"`; zero-area
+  hiding works — live `71 UIA lines from "Desktop" (1 zero-area item hidden)`, no rendered
+  `(0,0,0,0)`, `data["hiddenZeroArea"]` keeps the record.
+
+### The one remaining lever
+
+**Free a call that did not run (`status="error"` from a locator miss or a zero-area target) the same
+way `denied` already is.** Its measured effect on this pass: **(b)** 12 charges − 2 failed = 10, so
+`enter` becomes the 11th of 12 → the rename commits; **(g)** 12 − 1 failed = 11, so `enter` becomes
+the 12th → the folder is named, but `app.launch("calculadora")` would then be the **13th charge** and
+still refused, i.e. **(g) lands one action short even after the fix** (it would need 13 actions:
+11 real + `enter` + Calculator). That is reported as arithmetic, not as a second lever.
+
+### Corrections, visible
+
+- The 13:26 table's **`pytest 904`** is superseded by **909** (GR-023 added 5 tests). No value in that
+  table's verdicts has changed; its (b)/(g) step counts describe the *previous* pass and are left as
+  written.
+- The 14:01 entry's expected-effect sentence for (g) — the brief's "gives (g) its `enter` **and** the
+  Calculator launch" — is **corrected here**: it gives (g) its `enter` only; Calculator is the 13th
+  charge on that arithmetic.
+
+- Decisions: the final verdicts are **1 OPEN / 2 MET / 3 OPEN (Explorer end-to-end only) / 4 MET /
+  5 MET / 6 MET**; nothing was upgraded on partial evidence; the earlier tables stand unedited as
+  history with the two numeric corrections above.
+- Issues: (1) the one lever above. (2) `pytest` collects **909**, not the builder's predicted **912** —
+  three tests fewer, no failures, so criterion 6 is green on the measured number. (3) Historical 9
+  pre-mask audit rows remain (all before 15:45Z, disclosed since the 12:18 entry).
+- Files touched: **none** — this entry only.
+
+## [2026-10-28 12:05] builder — 3.2 + 3.6 (reopened by 5.1, GR-020): the exact-name tie, the action budget, the window spread, and two audit riders
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: the four measured blockers of 5.1(a)/(b) are closed in the primitive and the loop — an
+  exact-name tie now resolves to the control that holds a value (so the Save As write and its verify
+  land in `Edit [1001]`, not in `Text "File name:"`), the step budget counts **actions plus denials**
+  instead of calls (so the 13-call save fits while the 13th action still stops the task), a window's
+  tree is rendered as a **spread across control classes** (so Explorer surfaces its address bar, a
+  folder row and a button instead of three ribbon panes), `shell.run`'s allowlist refusal audits as
+  `decision:"denied"`, and `uia.set_text` records its masked text's length. All three gates green,
+  `-m notepad` 6 passed on this machine, nothing committed.
+- Files touched: `core/allice_core/control/uia.py`, `core/allice_core/control/planner.py`,
+  `core/allice_core/control/redact.py`, `core/tests/control/{test_uia.py,test_planner.py,test_audit.py,test_uia_notepad.py}`
+  (no `service.py`/`shell.py` change was needed; see Decisions 5)
+
+### (a) GR-020 rider 1 — an exact-name tie resolves to the value, and the verify follows the write
+
+`_find_control` used to return the first node whose name matched exactly, in tree order. The Save As
+dialog's label (`Text "File name:" [SaveDialogLabel]`) precedes its field
+(`Edit "File name:" [1001]`), so `set_text` typed into the label and reported success, and the
+model's `get_text` verify read the label back — a write/verify pair that agreed on the wrong
+element. The tie is now decided by what a control is *for*, `min()` (stable) breaking the remaining
+ties by tree order:
+
+```
+rank 0  Document, Edit          a value is written here
+rank 1  ComboBox                a picker, and the host a file dialog's edit hides inside
+rank 2  everything else         buttons, items, links …
+rank 3  Text, Static            a description of a field, never the field
+```
+
+The automation-id pass still runs first (an id is unique, so it has no tie), and the substring pass
+is untouched (it already preferred `_INTERACTIVE_TYPES`). Both tools resolve through this one
+function, so they cannot disagree; `data["resolved"] = {controlType, name, automationId}` was added
+to `set_text` and `get_text` so *which* element was chosen is visible in the observation and the
+audit row rather than inferred (this also closes the older "get_text should say which one it read"
+note).
+
+Reproduction, offline — `test_an_exact_name_tie_prefers_the_control_that_holds_the_value` uses the
+real dialog shape (the label is a direct child, i.e. first in breadth-first order): before, `Text`;
+after, `Edit [1001]`. `test_a_write_and_its_verify_read_the_same_element` runs both tools through
+`_run` and asserts the two `resolved` dicts are equal, that `Edit.value == "direct_set.txt"` via
+`set_edit_text`, and that the label was never focused or typed into. `test_a_label_is_still_resolved_when_it_is_the_only_match`
+keeps the preference a tie-break, not a ban.
+
+The before/after was re-measured against the same fixture with the old resolution replayed
+(`%TEMP%\probe_tie.py`, read-only, no window touched):
+
+```
+BEFORE -> Text SaveDialogLabel
+AFTER  -> Edit 1001
+```
+
+Live — `test_the_save_as_dialog_is_reachable_by_its_title` now also asserts
+`wrote.data["resolved"]["controlType"] == "Edit"`, that `get_text` read the *same* element and that
+it returned `sp6_51_dialog_probe.txt`. It passed on this machine (part of `-m notepad` 6 passed), so
+the real dialog's field is now written and read back where the measured run wrote into a label.
+
+### (b) GR-020 — the budget bounds actions, not calls
+
+One line: **a call is charged iff `spec.capabilities & {uia.act, input.send, shell.run, proc.run, fs.read, fs.write, fs.delete}` is non-empty, or the gate refused it; everything else is free, and `MAX_TASK_STEPS` is still 12.**
+
+`StepCounter` now carries two numbers: `count` (every call — the panel index, the audit `step`, and
+`task.done.steps`) and `actions` (the budgeted count). `planner.BUDGETED_CAPABILITIES` is the closed
+set above. `uia.read` and `screen.capture` are absent by construction, which is what makes
+discovery free; `fs.read` is present because GR-020 says `fs.*` (no shipped tool uses it).
+
+Two charge points, both needed:
+
+1. an **action** is refused *before* the gate when `actions >= 12` — asking a person to confirm an
+   action that cannot run is worse than not asking — so the 13th action raises
+   `StepBudgetExceeded` and writes the `budget` row at `step = count + 1`;
+2. a **denial** is charged *after* the gate, because that is the first moment its verdict is known,
+   so a loop on refusals is bounded whatever the refused capability was. Without this a read-only
+   denial loop would be free and could only be stopped by the model client's own request limit.
+
+The ending is unchanged and verbatim: `task.error {detail: "step budget exhausted after 12 steps"}`
+and the last audit row `decision:"budget"` / `outcome:"budget"`.
+
+Tests (all `FunctionModel`): `test_thirteen_reads_do_not_spend_the_budget` (13 reads, `task.done
+{steps: 13}`, `actions == 0`, no budget row); `test_a_read_heavy_plan_of_thirteen_calls_completes`
+(13 calls, 5 actions, finishes — the shape of the measured save); `test_the_thirteenth_action_stops_the_task_with_a_budget_row`
+(12 dispatches, the 13th raised, budget row at step 13, detail verbatim);
+`test_a_denial_loop_exhausts_the_budget_whatever_the_capability` (parametrised over `uia.click` and
+`uia.read_tree` with control off: 12 refusals charged, then the budget stop). The measured save's
+arithmetic is now 9 actions + 4 reads of 13 calls, i.e. inside the ceiling.
+
+### (c) GR-020 rider 2 — a window renders as a spread, a dialog stays a form
+
+`_window_lines` buckets the walk's entries into five classes and takes one from each per pass —
+`field` (`Edit`/`ComboBox`/`Document`), `item` (`ListItem`/`DataItem`), `action` (buttons, menu
+items, links, check/radio/split/tab), `text` (`Text`/`Static`/`ToolBar`/`TitleBar`/`MenuBar`/header),
+`structure` (panes, groups, lists, trees, anything unmapped). Real depths are kept; the line budget
+and `truncated` are unchanged, so `tree_unusable` (<3 lines or no named control) is untouched and
+4.2 still grounds exactly as before. `_dialog_lines` is untouched — dialogs keep fields-first.
+
+Before/after on an Explorer-shaped fixture (ribbon panes first in document order, then the address
+band, a navigation tree, a 40-row items view and a command bar; 61 lines). The *shape* is the
+measured one; the original live measurement was 198 lines → 458 chars with 192 lines hidden.
+
+```
+BEFORE 491 chars
+{"status": "ok", "summary": "61 UIA lines from \"File Explorer\"", "data": {"window": "File Explorer", "lines": ["Window \"File Explorer\" [] (-8,-8,1936,1066)", "  Pane \"UIRibbonDockTop\" [UIRibbonDockTop] (0,0,10,10)", "    Pane \"Ribbon\" [RibbonDock2] (0,0,10,10)", "      Pane \"Ribbon\" [RibbonDock1] (0,0,10,10)", "        Pane \"Ribbon\" [RibbonDock0] (0,0,10,10)", "          ToolBar \"Quick Access Toolbar\" [1001] (0,0,10…", "… (+55 more)"], "lineCount": 61, "truncated": false}}
+
+AFTER 402 chars
+{"status": "ok", "summary": "61 UIA lines from \"File Explorer\"", "data": {"window": "File Explorer", "lines": ["Window \"File Explorer\" [] (-8,-8,1936,10…", "    Edit \"Address: Este equipo\" [Address…", "      ListItem \"sp6_51_folder_0\" [100] (…", "            Button \"New\" [AppCommand] (0…", "          ToolBar \"Quick Access Toolbar\"…", "… (+56 more)"], "lineCount": 61, "truncated": false}}
+```
+
+The address bar, one real row and one button now survive the 500-character reduction, one ribbon
+pane remains, and the `… (+N more)` tail still says the tree continues. Tests:
+`test_a_window_tree_is_spread_across_control_classes` (≤1 ribbon pane in the head, address bar, row
+and button present, deterministic),
+`test_the_explorer_payload_carries_its_address_bar_and_its_file_list` (through `planner._render`,
+≤500 chars, address/edit + folder + button + tail), `test_every_spread_class_is_one_of_the_rendered_ones`
+(the mapping cannot drift from the order). Two formatting tests were adjusted to the documented
+order, not weakened: a named container is still rendered with its real depth and its exact line, and
+the clipping/one-line-per-control assertions are unchanged (`sorted(lines[1:])` for the container
+case).
+
+**Honest limits.** (i) The walk still collects at most `MAX_TREE_LINES = 200` entries *in document
+order* before the spread runs, so a window whose first 200 elements are all chrome would still
+spread mostly chrome; the measured Explorer is 198, so it is fixed for the failure that was
+measured. (ii) With only ~5 rows surviving, the first `action` in document order can be a ribbon
+button (`New`) rather than the command bar's `New folder`; the model can re-read the tree for the
+rest (reads are now free).
+
+### (d) GR-020 rider 3 — two audit corrections
+
+1. **A tool's refusal is no longer recorded as an approval.** The outcome row's `decision` was
+   hard-coded `"allow"`; it is now `_outcome_decision(observation)` → `"denied"` when the tool
+   answered `status="denied"` (the shell allowlist's path). The pair now reads
+   `allow/allowed` (the gate's row) then `denied/denied` (the outcome row) instead of
+   `allow/denied`. Test: `test_a_tool_refusal_is_audited_as_denied_not_as_an_approval` (real
+   `shell.run`, nothing spawned, model told `status: "denied"`).
+2. **A masked write keeps its length.** `redact.LENGTH_RECORDED_ARG_KEYS = {"text"}` makes
+   `redact_args` write `"text": "[redacted]", "textLength": 30`; credential-shaped keys get no
+   length (the length of a password is not the trail's business either). Tests:
+   `test_a_masked_write_records_its_length_but_never_its_value`,
+   `test_a_write_step_records_masked_text_and_its_length` (both rows of an `uia.set_text` step carry
+   the mask and `textLength: 30`, and neither `hola.txt` nor `Luis` appears anywhere in the file),
+   plus the two existing audit tests updated for the extra key.
+
+### Gates (this entry, `core/`)
+
+| Gate | Command | Result |
+|------|---------|--------|
+| ruff | `uv run ruff check .` | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| pytest | `uv run pytest -q` | **893 passed, 14 deselected in 41.26s**, exit 0 (baseline 880/14 → **+13**) |
+| notepad | `uv run pytest -q -m notepad` | **6 passed, 901 deselected in 30.61s** (real Notepad, incl. the new live Edit assertion) |
+
+- Decisions: (1) **Tie-break only on an exact name, and only against static text.** Buttons and
+  items keep their tree order so a `click` on an ambiguous name is not silently redirected; the
+  documented rule is "value-bearing beats a label", not "Edit always wins". (2) **Two counters, not
+  one.** `count` still numbers the panel and `task.done.steps` (a person must see every call, reads
+  included); `actions` is what the budget bounds, so `task.done {steps: 13}` for a 13-call task is
+  the honest number and the audit `step` stays unique even if the model emits parallel tool calls.
+  (3) **Two charge points** (action before the gate, denial after) rather than moving the whole
+  budget behind the gate: a confirmation prompt for an action that cannot run is worse than none, and
+  a denial is only knowable after the gate has spoken. (4) **Spread order puts the actionable classes
+  first** (`field`, `item`, `action`, `text`, `structure`) because only ~5 rows survive 500
+  characters; a parent line may therefore follow its child, which the indentation still explains. (5)
+  **No `service.py`/`shell.py` change.** The refusal row is written by the planner, the shell layer
+  already answers `status="denied"`, and the observation policy needed nothing — the fewest files
+  that close the four blockers. (6) **`MAX_OBSERVATION_CHARS` and the fit ladder untouched**: the
+  spread fixed the payload without moving the bound (`(55,6)` still costs 523 > 500, so five content
+  rows is the budget's own arithmetic, not a regression).
+- Issues: (1) A read-only tool loop is no longer bounded by the step budget (GR-020's intent); the
+  only ceiling left is the model client's request limit (observed at 50 calls in the denial test),
+  which ends the task through `describe_failure` rather than `StepBudgetExceeded` — a different
+  detail, no `budget` row. Worth a ruling if a read-only runaway is considered possible.
+  (2) The spread's `structure` bucket is still first-come document order, so ribbon chrome can take
+  the sixth slot; (c)'s honest limit (i) stands. (3) `input.type_text`'s row now also carries
+  `textLength` (the rule is keyed on `text`, not on the tool) — a deliberate consequence, and the
+  same trade as `uia.set_text`. (4) The live 5.1(a)/(b) scenarios were **not** re-run here: this
+  pass changes primitives and the loop, and the scenarios are the tester's node.
+- NEXT: tester re-runs 5.1(a) with the same two prompts — expect the write to land in
+  `Edit "File name:" [1001]` (`data.resolved.controlType == "Edit"` in the step's detail), the
+  verify to read the same element, and 13 calls to complete inside the action budget; then 5.1(b),
+  where the first `uia.read_tree` of Explorer should show the address bar, a folder row and a button.
+
+## [2026-10-28 13:08] builder — 3.2 + 3.6 (reopened by 5.1, GR-021): a dialog's listing is not a form, and an allowlisted `shell.run` is free
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: the two blockers GR-021 measured are closed in the primitive and the loop. (1) A resolved
+  dialog now renders its own value-bearing controls ahead of **every** listing subtree, and the whole
+  listing (containers, rows and cells) is one labelled block at the tail behind
+  `# listing (not fields):`; `uia.set_text` refuses a listing cell outright when the dialog exposes a
+  real field, naming that field and its automation id. (2) The step budget's charge rule is one
+  named predicate, `_charged`, in which an allowlisted read-only `shell.run` is free exactly like
+  `uia.read`/`screen.capture`; `uia.act`, `input.send`, `proc.run`, `fs.*`, every refusal and
+  `shell.run_irreversible` stay charged, `MAX_TASK_STEPS` stays 12 and the 13th action still ends the
+  task with `task.error {detail:"step budget exhausted after 12 steps"}`. All gates green,
+  `-m notepad` 6 passed on this machine, real Save As dialog measured before and after, nothing
+  committed, no plan checkbox ticked.
+
+### (a)+(b) the real dialog, measured on this machine (2026-10-28)
+
+Probe: one `notepad.exe`, `ctrl+s`, read the dialog through `uia.uia_tree` and render it through
+`planner._render`; then `uia.set_text` on the listing cell and on the field; then `escape` and
+terminate. Nothing was saved and `[files] left behind: []`.
+
+- The cell is a file-list column, proven by walking the raw tree from the dialog root (children
+  walk, on the UIA worker):
+  `Window "Save As" → Pane "" → Pane "Shell Folder View" [listview] → List "Items View" →
+  Header "Header" → SplitButton "Name" [System.ItemNameDisplay]`, and the same id on every row
+  (`… → ListItem "American Truck Simulator" [0] → Edit "Name" [System.ItemNameDisplay]`).
+- **Before** (`uia.set_text(window="Save As", control="System.ItemNameDisplay", text=…)`):
+  `status=ok`, `wrote 38 character(s) into "System.ItemNameDisplay" via type_keys`,
+  `resolved={"controlType": "SplitButton", "name": "Name", "automationId": "System.ItemNameDisplay"}`,
+  and `uia.get_text` read back `"Name"` — **4 characters**, which is the tester's "wrote 8, read back
+  4" reproduced exactly: the leaf took the keystrokes and held nothing, and the verify read the
+  header's *name*.
+- **After** (same call, same dialog):
+  `status=error`, summary `"System.ItemNameDisplay" is a listing cell, not a form field`, detail
+  verbatim:
+  `listing cell, not a form field: write into Edit "File name:" [1001] instead. "System.ItemNameDisplay" is SplitButton "Name" [System.ItemNameDisplay]; nothing was written in "Save As".`
+  `uia.get_text` on the same cell still reads it (a legitimate read), and the field still works:
+  `set_text(window="Save As", control="File name:")` → `ok`,
+  `resolved={"controlType": "Edit", "name": "File name:", "automationId": "1001"}`,
+  `get_text` → `"sp6_gr021_probe_should_never_exist.txt"`.
+- Render, same dialog, before → after (`lineCount` 170 → **171**, the marker line):
+  - listing cells moved from lines **60–148** (mixed into `structure`, in document order) to
+    lines **77–165**, all after the marker at line **48** of 171;
+  - the marker's neighbourhood, verbatim:
+    `46 |  TitleBar "" [] (779,513,928,28)` / `47 |    MenuBar "System" [MenuBar] (763,518,22,22)` /
+    `48 |# listing (not fields):` / `49 |    Tree "Tree View" [100] (763,607,156,318)` /
+    `50 |      ScrollBar "Vertical" [NonClientVerticalScrollBar] (902,607,17,318)`;
+  - the form head is unchanged and still field-first, which is what the model's 500-character
+    payload keeps (433 chars, `first ~400`):
+    `{"status": "ok", "summary": "171 UIA lines from \"Save As\" (dialog: form fields first)", "data": {"window": "Save As", "lines": ["Window \"Save As\" [] (755,510,960,540)", "  Edit \"File name:\" [1001] (891,939,791,…", "  Edit \"Search Box\" [SearchEditBox] (149…", "  ComboBox \"File name:\" [FileNameControl…", "  ComboBox \"Save as type:\" [FileTypeCont…", "… (+166 more)"], "lineCount": 171, "tr…`
+- Honest limit recorded, not hidden: for a dialog this long the 500-character reduction keeps 12
+  items and therefore cuts *before* the marker, so the model sees the form head plus
+  `… (+166 more)` and no listing cell at all. The marker is what an unreduced (or shorter-tree) read
+  shows, and the `set_text` refusal is what closes the loop when the model still names a cell —
+  which is the case the live run hit, and the case a marker alone could not have prevented.
+
+### (c) the charge rule, in one place
+
+`planner._charged(spec, args)` — *"an allowlisted read-only `shell.run`
+(`allice_core.control.shell.is_allowlisted`, the shell's own allowlist) is free; every other call is
+charged, and every refusal is charged whatever its capability."* `spec.name == "shell.run"` **and**
+`not spec.irreversible` is the only exemption, so `shell.run_irreversible` is never free even for
+`Get-Date`. The allowlist is reused, not re-listed: the planner imports `shell` already and calls
+`is_allowlisted`.
+
+### (d) tests
+
+- `test_a_dialogs_listing_is_rendered_last_behind_a_marker` — field index < marker index < first
+  cell index, and no hoisted form line follows the marker.
+- `test_the_dialog_payload_reaches_the_model_with_the_field_ahead_of_every_cell` — inside
+  `MAX_OBSERVATION_CHARS`, every cell/marker index is after the field's.
+- `test_a_write_to_a_listing_cell_is_refused_and_names_the_field` — `status="error"`,
+  `written=False`, `listingCell=True`, `Edit "File name:" [1001]` in the detail, and **nothing** in
+  the dialog was typed or focused.
+- `test_a_listing_cell_with_an_ordinary_id_is_refused_through_its_container` — the ancestry rule,
+  for a cell whose id says nothing (`StatusColumn` under a `List`).
+- `test_reading_a_listing_cell_is_still_allowed`, `test_a_window_row_is_still_a_write_target` — the
+  two deliberate boundaries (reads are not refused; the rule is dialog-scoped).
+- `test_the_charge_rule_is_one_predicate_over_the_shipped_specs` — the matrix on the **shipped**
+  specs: allowlisted read false, `Remove-Item`/injected/blank/missing true, irreversible true,
+  `uia.click`/`app.launch` true, `uia.read_tree` false.
+- `test_thirteen_read_only_shell_calls_do_not_spend_the_budget` — 13 `Get-Item` calls: 13 dispatches,
+  `steps.count == 13`, `steps.actions == 0`, no `budget` row, `task.done {ok:true,steps:13}`.
+- `test_the_thirteenth_mutating_shell_command_stops_the_task_with_the_verbatim_detail` — 12 refusals
+  charged, the 13th never dispatched, `task.error {detail:"step budget exhausted after 12 steps"}`,
+  and the last row `decision/outcome "budget"`, `step 13`, same verbatim detail.
+- `test_a_gate_denied_read_only_shell_call_is_still_charged` — the exemption cannot become a free
+  refusal loop.
+- `test_an_approved_irreversible_shell_command_still_costs_a_step` — approved, ran, and
+  `steps.actions == 1` for a *read-only* command through the confirmed path.
+
+### Gates (this entry, `core/`)
+
+| Gate | Command | Result |
+|------|---------|--------|
+| ruff | `uv run ruff check .` | `All checks passed!`, exit 0 |
+| mypy | `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| pytest | `uv run pytest -q` | **904 passed, 14 deselected in 41.90s**, exit 0 (baseline 893/14 → **+11**) |
+| notepad | `uv run pytest -q -m notepad` | **6 passed, 912 deselected in 30.25s** (real Notepad, real Save As) |
+
+- Decisions: (1) **Listing last, behind a short marker (24 chars)**, rather than marking each cell:
+  a per-line suffix costs characters in a 500-character budget and is cut with the line anyway, and
+  the marker survives the planner's tighter rungs (`# listing (not fields):` at cap 24). (2) **The
+  refusal is dialog-scoped** — a window's row stays writable, so no Explorer flow changes and the
+  guard cannot refuse work it was never asked about. (3) **Three signals for "listing cell"**
+  (`ListItem`/`DataItem`/`TreeItem`, the shell's `System.` automation-id namespace, and a bounded
+  ancestry climb to a `List`/`DataGrid`/`Table`/`Tree`), because the live cell is only caught by the
+  id while a cell with an ordinary id is only caught by its container. (4) **Detail order is
+  instruction-first**: `redact_text` clips at 200 chars, so the field to use comes before the
+  explanation and the full candidate list rides in `data["fields"]`. (5) **The rule lives in
+  `_charged`, keyed on the tool name plus `irreversible`**, not in the capability set: capability
+  says "shell", and the free case is one specific read-only path. (6) **The walk was extracted to
+  `_entries`** so the renderer and `_dialog_fields` agree on what a listing is by construction, and
+  the extraction preserved the collapse/`listed` semantics exactly (all 894→904 offline assertions
+  unchanged where they touch it). (7) **No `shell.py` change**: `is_allowlisted` was already the
+  public classifier and is reused verbatim.
+
+- Issues: (1) For the real 171-line dialog the marker sits at line 48 and the 12-item reduction cuts
+  before it, so the model never sees it in that payload (see the honest limit above); a summary
+  counter ("N listing lines last") would surface it but would spend payload characters and change a
+  summary three live assertions read, so it was left out. (2) A dialog whose *task* is to pick a file
+  from the list now sees that list at the very end, behind its chrome — a deliberate consequence of
+  the brief, and `uia.click`/`uia.read_tree` still reach every row by name. (3) `_is_listing_cell`
+  costs 1–10 extra COM round trips per dialog write (bounded by `_LISTING_ANCESTRY_DEPTH`, stops at
+  the dialog); measured live at well under the 8 s call ceiling, but it is a new cost on the write
+  path. (4) The live 5.1(a)/(b)/(g) scenarios were **not** re-run here beyond the probe above: they
+  are the tester's node.
+
+- NEXT: tester re-runs 5.1(a) — `uia.set_text("File name:", …)` must land in
+  `Edit "File name:" [1001]` and read back; and a write aimed at `System.ItemNameDisplay` must now
+  come back `status="error"` naming the field instead of `ok`. Then 5.1(b), where the Explorer
+  rename is expected to fit the budget now that its `Get-*`/`Test-Path` lookups are free, and 5.1(g)
+  for the ≥3-app scenario.
+
+## [2026-10-28 13:50] builder — 3.2 + 3.6 (reopened by GR-023, fourth pass): a refusal is free and bounded, and a zero-area item is not an offer
+
+- Sub-plan: SP-6 (allice-computer-control) — nodes **3.2 (UIA layer)** and **3.6 (planner,
+  executor & budget)**, reopened by GR-023. No live scenario was run: that is 5.1's, i.e. the
+  tester's. `-m notepad` **was** run, and it is the only desktop automation this entry caused.
+- Status: **DONE** — both blockers are unfirable, the ceiling is **unchanged at 12**, and the
+  arithmetic that proves it is below.
+
+### The charge rule as it now reads (GR-023 a)
+
+> A call spends one of `MAX_TASK_STEPS` actions when it **is budgeted** (`BUDGETED_CAPABILITIES`,
+> less an allowlisted read-only `shell.run`, GR-021) **and it actually ran** — the gate allowed it
+> and its own tool did not refuse it. A call the gate refused, and a call whose tool answered
+> `status="denied"` (the shell allowlist, before anything spawned), spend **nothing** and count
+> against `MAX_TASK_REFUSALS` instead.
+
+Mechanically: `_charged` is now the **pre-gate** predicate only ("would this spend an action if it
+ran?"), the increment moved to *after* `registry.dispatch` (`if budgeted and not refused`), and the
+gate-refusal branch returns before any charge. GR-020's "every denial costs a step" clause is
+reversed in the module docstring, where the old wording lived.
+
+### The refusal ceiling (GR-023 b)
+
+`MAX_TASK_REFUSALS: Final = 6`, counted per task on `StepCounter.refusals` (no `registry.py`
+change — the counter already travels with the task). On the sixth refusal the task ends with
+`task.error` and a `budget` audit row through the same shape as the step budget:
+
+- detail, verbatim: **`refused 6 times without acting — stopping (the last was <tool>)`**
+- derived from the constant (`RefusalBudgetExceeded`), never hard-coded; `outcome:"budget"`,
+  `decision:"budget"`, and the step number is the refusing call's own
+- every individual refusal still audits `decision:"denied"`: the gate writes its own `denied` row,
+  and a tool's own refusal writes `decision:"denied"` + `outcome:"denied"` (GR-020 rider 3 intact).
+
+### GR-023 (c): zero-area items
+
+`_tree_job` splits the walk into `visible` / `hidden` by `_has_area` (width > 0 **and** height > 0;
+a missing rectangle reads as `(0,0,0,0)` and counts as no area). Only `visible` is rendered, so
+`data["lines"]`, `lineCount` and `tree_unusable` are computed over what a click can land on (a tree
+whose only named element was degenerate is now honestly unusable). Nothing is dropped from the
+record: `data["hiddenZeroArea"]` holds the omitted elements **in the same compact line format** plus
+`data["hiddenZeroAreaCount"]`, and the summary carries the count as one ~24-character suffix — a
+suffix on the payload the observation already had, so it can never displace a control line.
+`uia.click`'s zero-area refusal is untouched, for any name a model supplies itself. `_Walk.named` was
+removed (its only reader now counts *visible* names, which the walk cannot know).
+
+### GR-023 (d): the arithmetic — ceiling unchanged at 12
+
+Both plans are replayed call-by-call in the tests against the **shipped declarations** (names,
+capabilities, flags, the real allowlist; only dispatch is a stub) and the counts are asserted.
+
+**Scenario (b), Explorer create+rename — 23 calls, 10 charged, 2 refused+free** (24 measured calls
+minus the degenerate `Desktop` click that (c) removes):
+
+- charged (10): `app.launch` · `uia.click` Address · `input.type_text` · `input.hotkey` enter ·
+  `uia.click` Address · `input.type_text` · `input.hotkey` enter · `uia.click` "New folder" ·
+  `input.type_text` `sp6_51_a` · **`input.hotkey` enter — the rename the budget used to deny**
+- freed (3): `shell.run("[Environment]::GetFolderPath('Desktop')")` (refused) ·
+  `shell.run("Get-ItemProperty … | Select-Object …")` (refused) · `uia.click` on the zero-area
+  `Desktop` item (never offered, so never attempted)
+- free by rule (11): `list_windows` 3 · `read_tree` 4 (one the recoverable `target_missing`) ·
+  `Get-ChildItem` · `Test-Path` 2 · `Resolve-Path`
+- **10 of 12 → two actions of headroom.**
+
+**Scenario (g), three apps — 22 calls, 11 charged, 2 refused+free** (21 measured calls minus the
+same degenerate click, **plus** the two calls the budget denied):
+
+- charged (11): Notepad `app.launch` · `set_text` · `ctrl+s` · `set_text` (File name) ·
+  `set_text` (path) · `enter`; Explorer `app.launch` · `ctrl+l` · `type_text` · `enter`;
+  **Calculator `app.launch("calculadora")` — the third app the run never reached**
+- freed (3): the same two shell refusals + the zero-area click
+- free by rule (9): `list_windows` 3 · `read_tree` 4 · `Test-Path` 2
+- **11 of 12 → one action of headroom.**
+
+So `MAX_TASK_STEPS` stays **12**; nothing raised, nothing capped. Both replays assert
+`actions <= MAX_TASK_STEPS - 1` and that no `budget` row was written.
+
+### Tests added / rewritten (all in `core/tests/control/`)
+
+| Test | What it pins |
+|---|---|
+| `test_twenty_refusals_stop_at_the_refusal_ceiling_not_the_action_ceiling` | 20 scripted refusals, alternating `uia.click`/`uia.read_tree` → stops at 6 with `actions == 0`, six `denied` rows, then the `budget` row and the verbatim detail |
+| `test_thirteen_free_reads_and_one_action_complete` | 13 free reads + 1 charged call finishes (14 calls, 1 action) |
+| `test_the_thirteenth_action_stops_the_task_with_a_budget_row` | unchanged: the 13th **mutating** call stops with `step budget exhausted after 12 steps` |
+| `test_the_thirteenth_mutating_shell_command_stops_the_task_with_the_verbatim_detail` | rewritten to the case that *runs* (a mutating command outside the allowlist, executed stub): still charged, still stops |
+| `test_a_shell_allowlist_refusal_is_free_and_stops_at_the_refusal_ceiling` | a tool's own refusal: `actions == 0`, `refusals == 6`, `allow`+`denied` rows per call, then the refusal stop |
+| `test_a_gate_denied_read_only_shell_call_is_free_but_never_unbounded` | a gate refusal of a free read: free, and bounded by the refusal ceiling |
+| `test_the_measured_explorer_plan_fits_the_action_ceiling` | (b)'s 23-call plan → `actions == 10`, `refusals == 2`, the rename's `enter` is the call that runs |
+| `test_the_measured_three_app_plan_fits_the_action_ceiling` | (g)'s 22-call plan → `actions == 11`, `refusals == 2`, `app.launch:calculadora` is the last call |
+| `test_a_zero_area_tree_item_is_hidden_from_the_lines_but_kept_in_the_data` (uia) | the Explorer fixture now carries the measured `TreeItem "Desktop" [] (0,0,0,0)`: absent from `lines` **and** from the model's 500-char `lines`, present in `data["hiddenZeroArea"]`, count in the summary |
+| `test_a_zero_area_item_hidden_from_the_tree_is_still_refused_by_name` (uia) | `uia.click("File Explorer","Desktop")` still answers `error`/`emptyRect`, no focus, no click |
+
+Removed: `test_a_denial_loop_exhausts_the_budget_whatever_the_capability` (2 param cases) — its
+subject was the rule GR-023 reverses; the 20-refusal test covers what replaced it.
+
+### Gates (this entry, `core/`)
+
+| Gate | Result |
+|------|--------|
+| `uv run ruff check .` | `All checks passed!`, exit 0 |
+| `uv run mypy .` | `Success: no issues found in 96 source files`, exit 0 |
+| `uv run pytest -q` | **909 passed, 14 deselected in 42.58s**, exit 0 (904 + 7 added − 2 removed) |
+| `uv run pytest -q -m notepad` | **6 passed, 917 deselected**, 1 warning, exit 0 (real Notepad + real Save As dialog, including the field-first assertion) |
+
+- Files touched: `core/allice_core/control/planner.py`, `core/allice_core/control/uia.py`,
+  `core/tests/control/test_planner.py`, `core/tests/control/test_uia.py` — nothing else. No
+  `registry.py` change (the refusal count lives on `StepCounter`), no gate change, no prompt change,
+  no new tool, no plan checkbox, no commit.
+- Decisions: (1) **Both kinds of refusal are free, not only the gate's** — the two charges (b) and
+  (g) actually lost were the *shell allowlist's* `status="denied"` (the gate had allowed them), and
+  the ruling's reason ("it never ran") is equally true of both; charging only the gate's would have
+  left (b) at exactly 12 with no headroom and forced the ceiling up for no real reason. Both are
+  counted at the refusal ceiling, so the loop bound is not weakened. (2) **The charge moved after
+  dispatch, the pre-gate check stayed** — a call must still be stopped *before* it runs, and only a
+  call that ran may spend. (3) **A refusal's ceiling row reuses the `budget` row shape** (`outcome:
+  "budget"`, detail derived from the constant) instead of a new decision name, so the trail and the
+  panel keep one schema. (4) **The count is a summary suffix, not a line** — a rendered
+  "# N hidden" line would be one more thing competing with the controls inside the 500-char budget,
+  and the brief asked for the count only "if it fits". (5) **`data["hiddenZeroArea"]` keeps the full
+  line format** rather than a bespoke record: the brief says the machine-readable tree stays
+  complete, and the same format is what makes the hidden list greppable next to `lines`.
+- Issues: (1) ~~The refusal detail names the tool of the last refusal, not the capability string.~~
+  Corrected 2026-10-28 13:50 while writing this entry: that is deliberate, not a defect — the tool
+  (`uia.click`, `shell.run`) is the more specific name for the same thing, so GR-023's "name the
+  repeated capability" holds, but a reader grepping for the literal capability string (`uia.act`)
+  will not find it. No code change. (2)
+  `data["hiddenZeroArea"]` is part of the payload the model reads, so the model is *told* the
+  degenerate item exists (it cannot click it, and the summary says it is hidden) — that is the
+  brief's explicit requirement, but it is worth watching in the live run: if the model still tries
+  `uia.click("Desktop")`, it will be refused and charged nothing, so the cost is a step, not a
+  charge. (3) The live (b)/(g) scenarios were **not** run here; the plan replays are offline and
+  scripted from the audited tables, which is evidence about the accounting, not about the model.
+- NEXT: tester re-runs 5.1(b) and 5.1(g) once each. Expected: (b) reaches the rename's `enter`
+  inside 10 charges and (g) reaches `app.launch("calculadora")` at 11; both refusals per plan cost
+  nothing and appear as `decisions: allow+denied` pairs with no `budget` row; no Explorer tree line
+  offers a `(0,0,0,0)` `Desktop` item, and `summary` says "1 zero-area item hidden".
