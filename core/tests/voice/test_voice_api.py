@@ -231,6 +231,8 @@ async def test_voice_status_reports_the_trigger_contract() -> None:
         "captureRunning",
         "captureDevice",
         "microphoneHint",
+        "sttDefault",
+        "sttDownloaded",
         "capturedFrames",
         "droppedFrames",
         "assetsComplete",

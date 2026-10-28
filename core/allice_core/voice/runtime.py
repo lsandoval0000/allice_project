@@ -42,7 +42,14 @@ from typing import Final, Literal, TypeAlias
 from allice_core.config import SettingsProvider, VoiceSettings, load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import BACKEND_STATUS, BackendStatus
-from allice_core.voice.assets import VoiceAssets, discover_assets, stt_model_dir
+from allice_core.voice.assets import (
+    DEFAULT_STT_MODEL_SIZE,
+    VoiceAssets,
+    discover_assets,
+    downloaded_stt_sizes,
+    resolve_stt_model_size,
+    stt_model_dir,
+)
 from allice_core.voice.audio import DEFAULT_BUFFER_FRAMES, FrameBuffer
 from allice_core.voice.capture import (
     DeviceBackend,
@@ -69,7 +76,6 @@ from allice_core.voice.speech import (
     VoiceSpeechPipeline,
 )
 from allice_core.voice.stt import (
-    DEFAULT_MODEL_SIZE,
     PREFETCH_COMMAND,
     WhisperStt,
     load_whisper,
@@ -174,15 +180,15 @@ def load_models(assets: VoiceAssets) -> LoadedModels:
     stt: WhisperStt | None = None
     stt_error: str | None = None
     if assets.stt is None:
-        expected = stt_model_dir()
+        expected = stt_model_dir(assets.stt_model)
         stt_error = (
-            f"speech recognition is not installed ({expected} has no weights): "
-            f"run `{PREFETCH_COMMAND}`"
+            f"whisper {assets.stt_model} is not downloaded ({expected} has no weights): "
+            f"run `{PREFETCH_COMMAND} --kind stt --model {assets.stt_model}`"
         )
         logger.warning(stt_error)
     else:
         try:
-            stt = load_whisper(assets.stt)
+            stt = load_whisper(assets.stt, model_size=assets.stt_model)
         except Exception as exc:
             stt_error = f"speech recognition could not start: {exc}"
             logger.warning(stt_error)
@@ -263,6 +269,9 @@ class VoiceStatus:
     tts_playing: bool
     #: Set while the microphone is blocked (digital silence or no audio): what the user must do.
     microphone_hint: str | None = None
+    #: What ``auto`` resolves to on this platform, and the whisper sizes already on disk.
+    stt_default: str = DEFAULT_STT_MODEL_SIZE
+    stt_downloaded: tuple[str, ...] = ()
 
 
 class _AudioProcessor(threading.Thread):
@@ -329,7 +338,7 @@ class VoiceRuntime:
         bus: EventBus,
         settings_provider: SettingsProvider = load_settings,
         *,
-        assets_provider: Callable[[], VoiceAssets] = discover_assets,
+        assets_provider: Callable[[], VoiceAssets] | None = None,
         model_loader: ModelLoader = load_models,
         source_factory: SourceFactory = default_source_factory,
         device_backend: DeviceBackend | None = None,
@@ -342,7 +351,9 @@ class VoiceRuntime:
     ) -> None:
         self._bus = bus
         self._settings_provider = settings_provider
-        self._assets_provider = assets_provider
+        self._assets_provider = (
+            assets_provider if assets_provider is not None else self._discover_assets
+        )
         self._model_loader = model_loader
         self._source_factory = source_factory
         self._device_backend = device_backend
@@ -648,6 +659,11 @@ class VoiceRuntime:
             f"voice: listening on {wanted or 'the default microphone'}",
         )
 
+    def _discover_assets(self) -> VoiceAssets:
+        """The models on disk for the whisper size ``voice.stt`` currently names."""
+        size = resolve_stt_model_size(self._settings_provider().voice.stt)
+        return discover_assets(stt_model=size)
+
     def _start_processor(self) -> None:
         models = self._models
         if models is None:
@@ -753,12 +769,13 @@ class VoiceRuntime:
             state=driver.state if driver is not None else "idle",
             detail=self._capture_error or hint or self._detail,
             microphone_hint=hint,
+            stt_downloaded=downloaded_stt_sizes(),
             push_to_talk=settings.push_to_talk,
             hotkey=settings.hotkey,
             trigger_mode="push-to-talk" if settings.push_to_talk else "open-mic",
             vad_ready=models is not None,
             stt_ready=stt is not None,
-            stt_model=backend.model if backend is not None else DEFAULT_MODEL_SIZE,
+            stt_model=backend.model if backend is not None else assets.stt_model,
             stt_device=backend.device if backend is not None else None,
             stt_compute_type=backend.compute_type if backend is not None else None,
             capture_running=capture.running if capture is not None else False,

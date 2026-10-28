@@ -31,6 +31,8 @@ import {
   type KeyStroke,
   speechLine,
   statusLine,
+  sttNote,
+  sttOptions,
   triggerLine,
   voiceLabel,
   voicePickerGroups,
@@ -149,6 +151,9 @@ describe("statusLine", () => {
     captureRunning: true,
     captureDevice: null,
     microphoneHint: null,
+    sttModel: "small",
+    sttDefault: "small",
+    sttDownloaded: ["small"],
     assetsComplete: true,
     ttsReady: true,
     ttsModel: "82m",
@@ -186,6 +191,39 @@ describe("statusLine", () => {
   });
 });
 
+describe("sttOptions / sttNote", () => {
+  const status = {
+    sttModel: "small",
+    sttDefault: "small",
+    sttDownloaded: ["small", "medium"],
+  } as unknown as VoiceStatus;
+
+  it("offers automatic plus every size, marking the ones not on disk", () => {
+    const options = sttOptions(status);
+
+    expect(options.map((option) => option.value)).toEqual([
+      "auto",
+      "base",
+      "small",
+      "medium",
+      "large-v3",
+    ]);
+    expect(options[0]?.label).toBe("Automatic (small on this computer)");
+    expect(options.find((o) => o.value === "base")?.label).toContain("(not downloaded)");
+    expect(options.find((o) => o.value === "small")?.label).not.toContain("not downloaded");
+  });
+
+  it("marks nothing while the engine has not answered", () => {
+    expect(sttOptions(null).some((option) => option.label.includes("not downloaded"))).toBe(false);
+  });
+
+  it("gives the prefetch command for a size that is missing", () => {
+    expect(sttNote(status, "base")).toContain("--kind stt --model base");
+    expect(sttNote(status, "medium")).not.toContain("prefetch");
+    expect(sttNote(status, "auto")).not.toContain("prefetch");
+  });
+});
+
 describe("triggerLine", () => {
   const base: VoiceStatus = {
     enabled: true,
@@ -199,6 +237,9 @@ describe("triggerLine", () => {
     captureRunning: true,
     captureDevice: null,
     microphoneHint: null,
+    sttModel: "small",
+    sttDefault: "small",
+    sttDownloaded: ["small"],
     assetsComplete: true,
     ttsReady: true,
     ttsModel: "82m",
@@ -432,6 +473,9 @@ describe("voice picker", () => {
       captureRunning: true,
       captureDevice: null,
       microphoneHint: null,
+      sttModel: "small",
+      sttDefault: "small",
+      sttDownloaded: ["small"],
       assetsComplete: true,
       ttsReady: true,
       ttsModel: "82m",

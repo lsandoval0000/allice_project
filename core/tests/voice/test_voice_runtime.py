@@ -26,7 +26,7 @@ from allice_core.config import VOICE_HOTKEY_DEFAULT, load_settings
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import BACKEND_STATUS, Event
 from allice_core.voice import capture as capture_module
-from allice_core.voice.assets import VoiceAssets
+from allice_core.voice.assets import DEFAULT_STT_MODEL_SIZE, VoiceAssets
 from allice_core.voice.audio import SAMPLE_RATE, Float32Array
 from allice_core.voice.latency import LatencyRecorder
 from allice_core.voice.runtime import LoadedModels, VoiceRuntime, VoiceUnavailable, load_models
@@ -490,6 +490,26 @@ async def test_a_stalled_microphone_is_reopened(
     await asyncio.sleep(0.05)
     assert runtime.status().microphone_hint is None
     await runtime.stop()
+
+
+def test_the_assets_follow_the_stt_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from allice_core.voice import runtime as runtime_module
+
+    asked: list[str] = []
+
+    def fake_discover(*, stt_model: str) -> VoiceAssets:
+        asked.append(stt_model)
+        return replace(ASSETS, stt_model=stt_model)
+
+    monkeypatch.setattr(runtime_module, "discover_assets", fake_discover)
+    harness = _harness(tmp_path)
+    runtime = VoiceRuntime(harness.bus, lambda: load_settings(harness.path))
+
+    harness.write_voice(stt="base")
+    assert runtime._assets_provider().stt_model == "base"
+    harness.write_voice(stt="auto")
+    assert runtime._assets_provider().stt_model == DEFAULT_STT_MODEL_SIZE
+    assert asked == ["base", DEFAULT_STT_MODEL_SIZE]
 
 
 # --------------------------------------------------------------------------- synthesis (node 4.1)

@@ -58,6 +58,12 @@ export interface VoiceStatus {
   readonly captureDevice: string | null;
   /** Set while the microphone is blocked: what to do about it. */
   readonly microphoneHint: string | null;
+  /** The whisper size running (or wanted, while it cannot load). */
+  readonly sttModel: string;
+  /** What the `auto` setting resolves to on this platform. */
+  readonly sttDefault: string;
+  /** Whisper sizes whose weights are on disk. */
+  readonly sttDownloaded: readonly string[];
   readonly assetsComplete: boolean;
   /** Kokoro is loaded: a reply can be spoken. */
   readonly ttsReady: boolean;
@@ -198,6 +204,11 @@ export function parseVoiceStatus(value: unknown): VoiceStatus | null {
     captureRunning: value.captureRunning === true,
     captureDevice: typeof value.captureDevice === "string" ? value.captureDevice : null,
     microphoneHint: typeof value.microphoneHint === "string" ? value.microphoneHint : null,
+    sttModel: typeof value.sttModel === "string" ? value.sttModel : "",
+    sttDefault: typeof value.sttDefault === "string" ? value.sttDefault : "",
+    sttDownloaded: Array.isArray(value.sttDownloaded)
+      ? value.sttDownloaded.filter((size): size is string => typeof size === "string")
+      : [],
     assetsComplete: value.assetsComplete === true,
     ttsReady: value.ttsReady === true,
     ttsModel: typeof value.ttsModel === "string" ? value.ttsModel : "",

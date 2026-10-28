@@ -973,3 +973,34 @@ def test_macos_defaults_to_the_small_model_everyone_else_to_medium() -> None:
     assert default_stt_model_size("darwin") == "small"
     assert default_stt_model_size("win32") == "medium"
     assert default_stt_model_size("linux") == "medium"
+
+
+def test_the_stt_setting_names_a_size_or_falls_back_to_the_platform_default() -> None:
+    from allice_core.voice.assets import resolve_stt_model_size
+
+    assert resolve_stt_model_size("base", "darwin") == "base"
+    assert resolve_stt_model_size("large-v3", "win32") == "large-v3"
+    assert resolve_stt_model_size("auto", "darwin") == "small"
+    assert resolve_stt_model_size("auto", "win32") == "medium"
+    assert resolve_stt_model_size("whisper-xl", "darwin") == "small"
+
+
+def test_discovery_looks_for_the_selected_size_and_lists_what_is_downloaded(
+    tmp_path: Path,
+) -> None:
+    from allice_core.voice.assets import downloaded_stt_sizes, stt_model_dir
+
+    models = tmp_path / "models"
+    for size in ("base", "medium"):
+        target = stt_model_dir(size, root=models)
+        target.mkdir(parents=True)
+        (target / "model.bin").write_bytes(b"x")
+
+    base = discover_assets(roots=(tmp_path,), stt_root=models, stt_model="base")
+    small = discover_assets(roots=(tmp_path,), stt_root=models, stt_model="small")
+
+    assert base.stt == stt_model_dir("base", root=models)
+    assert small.stt is None
+    assert small.stt_model == "small"
+    assert base.signature != small.signature
+    assert downloaded_stt_sizes(root=models) == ("base", "medium")

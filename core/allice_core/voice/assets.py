@@ -46,14 +46,17 @@ __all__ = [
     "KOKORO_VOICES_FILE",
     "MODELS_DIR_ENV",
     "STT_DIRNAME",
+    "STT_MODEL_SIZES",
     "STT_WEIGHTS_FILE",
     "VAD_MODEL_FILE",
     "VoiceAssets",
     "asset_roots",
     "default_stt_model_size",
     "discover_assets",
+    "downloaded_stt_sizes",
     "kokoro_model_dir",
     "models_root",
+    "resolve_stt_model_size",
     "stt_model_dir",
 ]
 
@@ -86,6 +89,15 @@ def default_stt_model_size(platform: str | None = None) -> str:
 #: The size this platform loads and prefetches. ``DEFAULT_MODEL_SIZE`` in ``stt.py`` re-exports it.
 DEFAULT_STT_MODEL_SIZE: Final = default_stt_model_size()
 
+#: The sizes ``voice.stt`` may name, fastest first (all published as ``Systran/faster-whisper-*``).
+STT_MODEL_SIZES: Final = ("base", "small", "medium", "large-v3")
+
+
+def resolve_stt_model_size(setting: str, platform: str | None = None) -> str:
+    """The whisper size for the ``voice.stt`` setting: a known size, else the platform default."""
+    return setting if setting in STT_MODEL_SIZES else default_stt_model_size(platform)
+
+
 #: The file whose presence means "the prefetch step has run".
 STT_WEIGHTS_FILE: Final = "model.bin"
 
@@ -114,6 +126,8 @@ class VoiceAssets:
     missing: tuple[str, ...]
     stt: Path | None = None
     tts: Path | None = None
+    #: The whisper size these assets were resolved for (``stt`` is its directory when present).
+    stt_model: str = DEFAULT_STT_MODEL_SIZE
 
     @property
     def complete(self) -> bool:
@@ -139,6 +153,7 @@ class VoiceAssets:
         """
         return (
             str(self.vad) if self.vad is not None else "",
+            self.stt_model,
             str(self.stt or ""),
             str(self.tts or ""),
         )
@@ -201,6 +216,7 @@ def discover_assets(
     roots: tuple[Path, ...] | None = None,
     *,
     stt_root: Path | None = None,
+    stt_model: str = DEFAULT_STT_MODEL_SIZE,
 ) -> VoiceAssets:
     """Find the model files.
 
@@ -212,6 +228,7 @@ def discover_assets(
         roots: VAD search roots (tests, relocated installs). Defaults to :func:`asset_roots`.
         stt_root: Models-cache root for the whisper weights and the Kokoro graph. Defaults to
             :func:`models_root`.
+        stt_model: The whisper size to look for (see :func:`resolve_stt_model_size`).
     """
     search = roots if roots is not None else asset_roots()
 
@@ -221,13 +238,22 @@ def discover_assets(
     if vad is None:
         missing.append(f"{VAD_DIRNAME}/{VAD_MODEL_FILE} (speech detection)")
 
-    stt_dir = stt_model_dir(root=stt_root)
+    stt_dir = stt_model_dir(stt_model, root=stt_root)
     stt = stt_dir if (stt_dir / STT_WEIGHTS_FILE).is_file() else None
 
     tts_dir = kokoro_model_dir(root=stt_root)
     tts = tts_dir if _kokoro_present(tts_dir) else None
 
-    return VoiceAssets(vad=vad, missing=tuple(missing), stt=stt, tts=tts)
+    return VoiceAssets(vad=vad, missing=tuple(missing), stt=stt, tts=tts, stt_model=stt_model)
+
+
+def downloaded_stt_sizes(*, root: Path | None = None) -> tuple[str, ...]:
+    """The :data:`STT_MODEL_SIZES` whose weights are on disk, in that order."""
+    return tuple(
+        size
+        for size in STT_MODEL_SIZES
+        if (stt_model_dir(size, root=root) / STT_WEIGHTS_FILE).is_file()
+    )
 
 
 def _kokoro_present(directory: Path) -> bool:

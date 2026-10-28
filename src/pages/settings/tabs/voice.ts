@@ -168,6 +168,42 @@ export function deviceOptions(
   return options;
 }
 
+/** The whisper sizes `voice.stt` may name, fastest first (mirrors `STT_MODEL_SIZES`). */
+export const STT_SIZES = ["base", "small", "medium", "large-v3"] as const;
+
+const STT_SIZE_NOTES: Readonly<Record<(typeof STT_SIZES)[number], string>> = {
+  base: "fastest, misses some names",
+  small: "balanced",
+  medium: "more accurate, slow without a GPU",
+  "large-v3": "most accurate, needs a GPU",
+};
+
+/** Options for the recognition-model picker; sizes not on disk say so. */
+export function sttOptions(status: VoiceStatus | null): DeviceOption[] {
+  const auto =
+    status !== null && status.sttDefault.length > 0
+      ? `Automatic (${status.sttDefault} on this computer)`
+      : "Automatic";
+  const options: DeviceOption[] = [{ value: "auto", label: auto }];
+  for (const size of STT_SIZES) {
+    const missing = status !== null && !status.sttDownloaded.includes(size);
+    options.push({
+      value: size,
+      label: `${size} — ${STT_SIZE_NOTES[size]}${missing ? " (not downloaded)" : ""}`,
+    });
+  }
+  return options;
+}
+
+/** The hint under the picker: how to fetch a size that is not on disk yet. */
+export function sttNote(status: VoiceStatus | null, setting: string): string {
+  const size = setting === "auto" || setting.length === 0 ? (status?.sttDefault ?? "") : setting;
+  if (status !== null && size.length > 0 && !status.sttDownloaded.includes(size)) {
+    return `whisper ${size} is not downloaded. Fetch it once with: uv run python -m allice_core.voice.prefetch --kind stt --model ${size}`;
+  }
+  return "Larger models understand more but answer slower. Switching reloads the model without a restart.";
+}
+
 /** One-line description of the engine state, for the status card. */
 export function statusLine(status: VoiceStatus | null): string {
   if (status === null) {
@@ -462,6 +498,39 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     attrs: { id: "voice-trigger", role: "status" },
   });
 
+  // ---------------------------------------------------------------- recognition model
+
+  const sttSelect = h("select", { class: "select", attrs: { id: "voice-stt" } });
+  const sttHint = h("p", {
+    class: "hint",
+    text: sttNote(null, voice.stt),
+    attrs: { id: "voice-stt-note", role: "status" },
+  });
+  let lastStatus: VoiceStatus | null = null;
+  const fillStt = (status: VoiceStatus | null): void => {
+    lastStatus = status;
+    const selected = session.settings.voice.stt;
+    sttSelect.replaceChildren(
+      ...sttOptions(status).map((option) =>
+        h("option", { text: option.label, attrs: { value: option.value } }),
+      ),
+    );
+    sttSelect.value = STT_SIZES.some((size) => size === selected) ? selected : "auto";
+    sttHint.textContent = sttNote(status, sttSelect.value);
+  };
+  fillStt(null);
+  sttSelect.addEventListener("change", () => {
+    sttHint.textContent = sttNote(lastStatus, sttSelect.value);
+    void persistVoice(
+      session,
+      { stt: sttSelect.value },
+      () => {
+        fillStt(lastStatus);
+      },
+      "recognition model",
+    );
+  });
+
   // ---------------------------------------------------------------- voice selection
 
   const defaultVoice = voiceSelect("voice-tts-default", voice.ttsVoice, false);
@@ -624,6 +693,15 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
 
   const statusCard = h("section", { class: "card" }, [
     h("h3", { class: "card__title", text: "Engine" }),
+    h("div", { class: "field" }, [
+      h("label", {
+        class: "field__label",
+        text: "Speech recognition model",
+        attrs: { for: "voice-stt" },
+      }),
+      sttSelect,
+    ]),
+    sttHint,
     statusNote,
     triggerNote,
   ]);
@@ -642,6 +720,7 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     }
     statusNote.textContent = statusLine(status);
     triggerNote.textContent = triggerLine(status);
+    fillStt(status);
     if (catalog === null) {
       speechNote.textContent = speechLine(status, null);
     }
