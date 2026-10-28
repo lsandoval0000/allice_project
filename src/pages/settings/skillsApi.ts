@@ -69,6 +69,23 @@ export interface SkillRevealResult {
   readonly path: string | null;
 }
 
+/**
+ * The outcome of pressing Run Now.
+ *
+ * `taskId` is the id the run's `task.*` events carry, and it is non-null exactly when `ok` is true:
+ * "a run started" and "nothing started, here is why" are the two answers, and the detail is the
+ * sidecar's own sentence in the second case (a skill already running is the normal one, not an
+ * error). `runner` repeats the listing's flag so a caller holding only this reply can tell a
+ * sidecar without a runner from a request it refused.
+ */
+export interface SkillRunStart {
+  readonly ok: boolean;
+  readonly available: boolean;
+  readonly detail: string | null;
+  readonly taskId: string | null;
+  readonly runner: boolean;
+}
+
 /** The subset of `Response` the client needs, so tests can supply a stub. */
 export interface SkillsFetchResponse {
   readonly ok: boolean;
@@ -322,4 +339,37 @@ export async function revealSkillsRoot(deps: SkillsApiDeps = {}): Promise<SkillR
     };
   }
   return { ok: true, available: true, detail: null, path };
+}
+
+/**
+ * Starts one run of a skill (the Run Now button); never rejects.
+ *
+ * The sidecar answers as soon as the run is accepted, not when it finishes: its first step can be
+ * the run-level confirmation, which waits for the person. Progress arrives on the existing
+ * `task.*` events under the returned `taskId`, so this call's job ends at "it started".
+ */
+export async function runSkill(name: string, deps: SkillsApiDeps = {}): Promise<SkillRunStart> {
+  const reply = await postJson(`${SKILLS_PREFIX}/${encodeURIComponent(name)}/run`, {}, deps);
+  if (!reply.ok) {
+    return {
+      ok: false,
+      available: reply.available,
+      detail: reply.detail,
+      taskId: null,
+      runner: false,
+    };
+  }
+  const payload = isRecord(reply.value) ? reply.value : {};
+  const taskId = optionalText(payload.taskId);
+  const runner = payload.runner === true;
+  if (payload.available !== true || taskId === null) {
+    return {
+      ok: false,
+      available: payload.available === true,
+      detail: optionalText(payload.detail) ?? "the skill did not start",
+      taskId: null,
+      runner,
+    };
+  }
+  return { ok: true, available: true, detail: null, taskId, runner };
 }

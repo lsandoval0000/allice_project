@@ -58,6 +58,7 @@ from allice_core.agent import (
     routing_model_provider,
 )
 from allice_core.config import SettingsProvider, load_settings
+from allice_core.control.audit import AuditLog
 from allice_core.control.gate import Confirmation, PendingRequest
 from allice_core.control.service import ControlService
 from allice_core.ipc.bus import EventBus
@@ -80,6 +81,7 @@ from allice_core.memory.extractor import MAX_FACT_CHARS
 from allice_core.memory.service import MemoryInvalid
 from allice_core.paths import skills_dir
 from allice_core.skills.library import SkillEntry, SkillLibrary, SkillLibraryUnavailable
+from allice_core.skills.runner import RunHandle, SkillRunner
 from allice_core.skills.trust import (
     InvalidTrustTransition,
     TrustLevel,
@@ -498,8 +500,9 @@ class SkillsResponse(BaseModel):
 
     ``available`` is data, never an error — a skills folder that does not exist yet is an empty
     list, and an unreadable trust table is ``available: false`` with the reason. ``runner`` says
-    whether a skill can be *run* from the window: it is ``false`` in this milestone because the
-    sandboxed runner is node 2.2's, and the tab says so instead of drawing a button that lies.
+    whether a skill can be *started* from this process: true when a runner was built (the tab then
+    draws Run Now), false when there is none to build one from — no memory database, so nowhere to
+    keep the trust the run-level decision reads.
     """
 
     available: bool
@@ -537,6 +540,23 @@ class SkillRevealResponse(BaseModel):
     available: bool
     detail: str | None
     path: str | None
+
+
+class SkillRunResponse(BaseModel):
+    """``POST /skills/{name}/run``: whether a run started, and which one.
+
+    ``available`` is about **this request**, not the feature: a skill already running, or a sidecar
+    that is shutting down, answers ``false`` with a sentence a person can act on and no ``taskId``.
+    ``runner`` repeats ``GET /skills``'s answer so a caller that only has this reply can tell "the
+    runner is not built here" from "this run was refused". Progress and the outcome do not travel
+    here: they are the ``task.*`` events, which the chat task panel already renders under the
+    returned ``taskId``.
+    """
+
+    available: bool
+    detail: str | None
+    taskId: str | None
+    runner: bool
 
 
 class ControlGroundingStatus(BaseModel):
@@ -864,6 +884,7 @@ def create_app(
     memory: MemoryService | None = None,
     control: ControlService | None = None,
     skills: SkillLibrary | None = None,
+    skill_runner: SkillRunner | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -895,6 +916,13 @@ def create_app(
     unopenable, there is no place to keep trust: ``/skills`` then answers ``available: false`` with
     that reason instead of inventing a level, and the tab draws it. The library borrows the store,
     so it has nothing of its own to close.
+
+    ``skill_runner`` is the sandboxed runner (node 2.2) the Run Now button talks to. When it is not
+    injected one is built here **only together with the library**, because both halves come from the
+    same trust store: a runner without a ladder could not answer the run-level permission, and a
+    library handed in by a test has no store this factory can see. With no runner,
+    ``GET /skills`` reports ``runner: false`` and the run route answers ``available: false`` with
+    the reason, so the tab never draws a button that cannot work.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -911,14 +939,29 @@ def create_app(
             )
         )
     skill_library = skills
+    trust_store: TrustStore | None = None
     if skill_library is None and memory_service is not None and memory_service.store is not None:
-        skill_library = SkillLibrary(skills_dir(), TrustStore(memory_service.store))
+        trust_store = TrustStore(memory_service.store)
+        skill_library = SkillLibrary(skills_dir(), trust_store)
     agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
     control_service = (
         control
         if control is not None
         else ControlService(settings_provider, bus=event_bus, model_provider=provider)
     )
+    if skill_runner is None and skill_library is not None and trust_store is not None:
+        # The runner writes its outcome rows to the same ``audit.jsonl`` the gate's decision rows
+        # land in (the AuditLog resolves the path per append), so one run's correlation by
+        # ``taskId`` is a property of the file, not of sharing an object.
+        skill_runner = SkillRunner(
+            skill_library,
+            trust_store,
+            control_service.gate,
+            control_service.registry,
+            AuditLog(),
+            event_bus,
+            settings_provider,
+        )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
     elif enable_voice:
@@ -955,6 +998,10 @@ def create_app(
             # task is cancelled before its subscribers disappear. Quitting must never leave a
             # person's confirm window open on a request nobody can answer.
             await control_service.aclose()
+            if skill_runner is not None:
+                # After control and before the subscribers go: a run parked on the same confirmation
+                # window is cancelled with it, and its sandbox child is reaped on the way out.
+                await skill_runner.aclose()
             if voice_runtime is not None:
                 await voice_runtime.stop()
             if memory_service is not None:
@@ -996,6 +1043,8 @@ def create_app(
     app.state.control = control_service
     # Exposed so the Skills routes' collaborator and the tests share one object.
     app.state.skills = skill_library
+    # Exposed so the run route, the lifespan's shutdown and the tests share one runner.
+    app.state.skill_runner = skill_runner
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -1316,6 +1365,18 @@ def create_app(
             "skill trust is stored there"
         )
 
+    def _runner_unavailable() -> str:
+        """Why Run Now cannot start anything in this process (no runner was built).
+
+        The runner needs the trust ladder the library owns, so a sidecar with no memory database has
+        neither: it cannot know whether a skill is a draft (ask), trusted (run) or quarantined
+        (refuse), and guessing is exactly what the ladder exists to prevent.
+        """
+        return (
+            "skills cannot be run because this process has no skill runner; it is built with the "
+            "skills library, so the memory database has to be open"
+        )
+
     @app.get("/skills", tags=["skills"])
     async def skills_list() -> SkillsResponse:
         """Every skill, rescanned on this request, with the trust level in force."""
@@ -1340,9 +1401,9 @@ def create_app(
             available=True,
             detail=None,
             skills=[_skill_model(entry) for entry in entries],
-            # Node 2.2 ships the runner and enables Run Now; nothing in this milestone can start
-            # a run, so the tab is told the truth rather than left to guess.
-            runner=False,
+            # True exactly when a runner exists to start one: without a trust table (no memory)
+            # there is no ladder to ask, so the tab draws no Run Now rather than a dead button.
+            runner=skill_runner is not None,
         )
 
     @app.post("/skills/{name}/trust", tags=["skills"])
@@ -1413,6 +1474,45 @@ def create_app(
         except SkillLibraryUnavailable as exc:
             return SkillRevealResponse(available=False, detail=str(exc), path=None)
         return SkillRevealResponse(available=True, detail=None, path=str(root))
+
+    @app.post("/skills/{name}/run", tags=["skills"])
+    async def skills_run(name: str) -> SkillRunResponse:
+        """Start one run of a skill (the tab's Run Now button).
+
+        The answer is "a run started", not "the run succeeded": the run's first step may be the
+        run-level confirmation, which waits up to 90 s for the person, so holding this request open
+        would time it out behind their own click. Everything after this point is the existing
+        ``task.*`` stream under the returned ``taskId``, which the chat task panel renders with no
+        extra front end.
+
+        ``available: false`` with a ``taskId: null`` is the normal double-click answer ("that skill
+        is already running"), not an error; an unknown skill is still a 404, because that is a name
+        the person can correct.
+        """
+        runner = skill_runner
+        if runner is None:
+            return SkillRunResponse(
+                available=False,
+                detail=_runner_unavailable(),
+                taskId=None,
+                runner=False,
+            )
+        try:
+            handle: RunHandle = await runner.start(name)
+        except UnknownSkill as exc:
+            raise HTTPException(
+                status_code=404, detail=f"the skill {name!r} does not exist"
+            ) from exc
+        except SkillLibraryUnavailable as exc:
+            return SkillRunResponse(
+                available=False, detail=str(exc), taskId=None, runner=True
+            )
+        return SkillRunResponse(
+            available=handle.available,
+            detail=handle.detail,
+            taskId=handle.task_id,
+            runner=True,
+        )
 
     # ------------------------------------------------------------------ control
     #

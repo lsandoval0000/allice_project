@@ -31,7 +31,8 @@ nodes that produce them):
                      ``approved``, ``denied``, ``timeout`` or ``cancelled``
 ``task.started``     ``{taskId, text}`` — a control task began (the panel's first row)
 ``task.step``        ``{taskId, index, tool, target, status, detail?}`` — one step of that task
-``task.done``        ``{taskId, ok, steps}`` — the task ended; ``ok`` is false if it fell short
+``task.done``        ``{taskId, ok, steps, refusals?}`` — the task ended; ``ok`` is false if it fell
+                     short, and ``refusals`` appears only when the run carried on after a refusal
 ``task.error``       ``{taskId, detail}`` — the task ended without a result, and why
 
 The two ``permission.*`` names exist for the *announcement* only. The answer travels over HTTP
@@ -384,11 +385,19 @@ class TaskStep(TypedDict):
 
 class TaskDone(TypedDict):
     """The task finished. ``ok`` is false when it stopped short of the goal; ``steps`` counts the
-    steps it actually ran."""
+    steps it actually ran.
+
+    ``refusals`` is present only when something the run attempted was refused and the script
+    carried on anyway (SP-7 node 2.2 f): a skill that swallowed a sandbox refusal finishes ``ok``,
+    so without this counter "ran clean" and "tried to escape and was refused" look identical. It is
+    optional and additive — a consumer that predates it ignores it, and the task panel renders the
+    same three fields either way.
+    """
 
     taskId: str
     ok: bool
     steps: int
+    refusals: NotRequired[int]
 
 
 class TaskError(TypedDict):

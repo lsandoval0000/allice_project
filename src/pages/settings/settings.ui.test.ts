@@ -318,6 +318,29 @@ function skillsResponse(url: string, method: string, body: string): StubbedReply
       },
     };
   }
+  const run = /\/skills\/([^/]+)\/run$/.exec(url);
+  if (run !== null) {
+    const name = decodeURIComponent(run[1] ?? "");
+    const skill = skillsState.skills.find((entry) => entry.name === name);
+    if (skill === undefined) {
+      return { status: 404, body: { detail: `the skill '${name}' does not exist` } };
+    }
+    if (!skillsState.runner) {
+      return {
+        status: 200,
+        body: {
+          available: false,
+          detail: "skills cannot be run because this process has no skill runner",
+          taskId: null,
+          runner: false,
+        },
+      };
+    }
+    return {
+      status: 200,
+      body: { available: true, detail: null, taskId: `skill-${name}-1a2b3c4d`, runner: true },
+    };
+  }
   const match = /\/skills\/([^/]+)\/(trust|rearm)$/.exec(url);
   if (match === null) {
     return null;
@@ -940,13 +963,54 @@ describe("skills tab", () => {
     expect(root.querySelector<HTMLButtonElement>("#skills-refresh")?.disabled).toBe(false);
   });
 
-  it("says running is not available yet and never draws a Run button", async () => {
+  it("says running is not available in this session and disables Run Now with the reason", async () => {
     const { root } = await openSkills();
 
-    expect(root.querySelector("#skills-runner")?.textContent).toContain("not available yet");
-    const buttons = Array.from(root.querySelectorAll("button")).map((button) => button.textContent);
-    expect(buttons).not.toContain("Run now");
-    expect(buttons).not.toContain("Run Now");
+    expect(root.querySelector("#skills-runner")?.textContent).toContain(
+      "not available in this session",
+    );
+    // The button is drawn so the person can see *why* it is off, and it cannot be clicked.
+    const run = row(root, "note-writer")?.querySelector<HTMLButtonElement>(
+      "[data-run='note-writer']",
+    );
+    expect(run?.textContent).toBe("Run Now");
+    expect(run?.disabled).toBe(true);
+    expect(run?.title).toContain("no skill runner");
+    expect(row(root, "note-writer")?.textContent).toContain("Run Now is off:");
+    expect(skillsCalls.some((call) => call.url.endsWith("/run"))).toBe(false);
+  });
+
+  it("starts a run from Run Now and names the task it started", async () => {
+    const { root } = await openSkills({
+      settings: defaultSettings(),
+      skillsRunner: true,
+      skills: [{ ...SAMPLE_SKILL, trust: "trusted" }],
+    });
+
+    const run = row(root, "note-writer")?.querySelector<HTMLButtonElement>(
+      "[data-run='note-writer']",
+    );
+    expect(run?.disabled).toBe(false);
+    run?.click();
+
+    await waitFor(
+      () => document.querySelector(".toast--success")?.textContent?.includes("task panel") === true,
+      "the run notice",
+    );
+    const posted = skillsCalls.filter((call) => call.method === "POST");
+    expect(posted.at(-1)?.url).toContain("/skills/note-writer/run");
+  });
+
+  it("draws a quarantined skill's Run Now disabled, because the ladder refuses that run", async () => {
+    const { root } = await openSkills({
+      settings: defaultSettings(),
+      skillsRunner: true,
+    });
+
+    const run = row(root, "burned")?.querySelector<HTMLButtonElement>("[data-run='burned']");
+    expect(run?.disabled).toBe(true);
+    expect(run?.title).toContain("re-arm");
+    expect(row(root, "burned")?.textContent).toContain("Run Now is off:");
   });
 });
 

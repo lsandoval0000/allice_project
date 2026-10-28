@@ -487,7 +487,7 @@ def test_the_payloads_carry_the_documented_fields() -> None:
         "status",
         "detail",
     }
-    assert set(get_type_hints(TaskDone)) == {"taskId", "ok", "steps"}
+    assert set(get_type_hints(TaskDone)) == {"taskId", "ok", "steps", "refusals"}
     assert set(get_type_hints(TaskError)) == {"taskId", "detail"}
 
 

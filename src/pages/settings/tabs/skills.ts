@@ -12,9 +12,9 @@
  *   rather than a rung of the ordinary ladder (GR-028).
  *
  * Everything the sidecar answers is drawn as data — the library can be missing (no memory
- * database, so nowhere to keep trust) or unreadable, and the tab says so instead of failing. The
- * runner is deliberately **not** here: node 2.2 ships it, so the page says running is not available
- * yet and changes only trust.
+ * database, so nowhere to keep trust) or unreadable, and the tab says so instead of failing. Run Now
+ * starts a run through `POST /skills/{name}/run`; the run's own steps appear in the **chat** window's
+ * task panel, not here, because that is the one renderer the `task.*` events already feed.
  */
 
 import { h, toast } from "../dom";
@@ -23,6 +23,7 @@ import {
   loadSkills,
   rearmSkill,
   revealSkillsRoot,
+  runSkill,
   type Skill,
   type SkillsListing,
   type SkillTrust,
@@ -116,13 +117,56 @@ export function statusLine(listing: SkillsListing): string {
 /**
  * The runner line: what this page can and cannot start.
  *
- * `runner` is the sidecar's own answer, so the copy stays true if branch 2 ever flips it — and it
- * never claims a Run button that does not exist.
+ * `runner` is the sidecar's own answer, so the copy stays true in a process that has no runner to
+ * build (no memory database, so nowhere to keep the trust a run has to ask about).
  */
 export function runnerNote(runner: boolean): string {
   return runner
-    ? "Skills can be started from the chat window. This page manages trust only."
-    : "Running a skill from this page is not available yet: the sandboxed runner that would start one is not built, so this page only lists skills and manages their trust.";
+    ? "Run Now starts a skill here; its steps appear in the chat window's task panel, where a confirmation can also be answered."
+    : "Running a skill from this page is not available in this session: the sidecar has no skill runner, so this page only lists skills and manages their trust.";
+}
+
+/** Whether a skill can be started from this page, and the sidecar's reason when it cannot. */
+export interface RunAvailability {
+  readonly enabled: boolean;
+  /** Why Run Now is disabled — always a sentence a person can act on. */
+  readonly reason: string | null;
+}
+
+/**
+ * The one place the Run Now button's state is decided.
+ *
+ * Four things can stop a run, and each is named rather than folded into a silent `disabled`:
+ * the library is missing, this sidecar has no runner, the skill ships no script, or the skill is
+ * quarantined. The trust check is the ladder's own rule (`quarantined` refuses to run), so the
+ * button agrees with the sidecar instead of offering an action that must fail.
+ */
+export function runAvailability(skill: Skill, listing: SkillsListing): RunAvailability {
+  if (!listing.available) {
+    return {
+      enabled: false,
+      reason: listing.detail ?? "the skills library is unavailable right now",
+    };
+  }
+  if (!listing.runner) {
+    return {
+      enabled: false,
+      reason: "this sidecar has no skill runner, so no skill can be started from here",
+    };
+  }
+  if (skill.trust === "quarantined") {
+    return {
+      enabled: false,
+      reason: "quarantined skills refuse to run; re-arm it first",
+    };
+  }
+  if (skill.entry === null) {
+    return {
+      enabled: false,
+      reason: "this skill has no script to run; it only carries instructions",
+    };
+  }
+  return { enabled: true, reason: null };
 }
 
 /** The declared capabilities, or the honest absence of them. */
@@ -173,7 +217,7 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
   });
   const runnerLine = h("p", {
     class: "hint",
-    text: "Running a skill from this page is not available yet.",
+    text: "Checking whether skills can be run…",
     attrs: { id: "skills-runner" },
   });
 
@@ -263,7 +307,32 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
     await refresh();
   }
 
-  function renderSkill(skill: Skill): HTMLElement {
+  /**
+   * Start one run. The sidecar answers "started" or "not started, because…".
+   *
+   * "Already running" is the ordinary answer to a second click, so a refusal from the sidecar is a
+   * notice, not an error: the person's first click is still the run being reported in the chat.
+   */
+  async function start(skill: Skill, buttons: readonly HTMLButtonElement[]): Promise<void> {
+    for (const button of buttons) {
+      button.disabled = true;
+    }
+    const result = await runSkill(skill.name);
+    if (!panel.isConnected) {
+      return;
+    }
+    if (result.ok && result.taskId !== null) {
+      toast(
+        `${skill.name} is running — its steps appear in the chat window's task panel.`,
+        "success",
+      );
+    } else {
+      toast(result.detail ?? "The skill did not start.", result.available ? "error" : "info");
+    }
+    await refresh();
+  }
+
+  function renderSkill(skill: Skill, listing: SkillsListing): HTMLElement {
     const actions = actionsFor(skill.trust);
     const buttons = actions.map((action) =>
       h("button", {
@@ -282,6 +351,23 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
       });
     });
 
+    // A separate attribute from the ladder's `data-action`: the trust buttons are the ladder's
+    // edges, and the run button is not one of them (the tests pin the exact set per level).
+    const run = runAvailability(skill, listing);
+    const runButton = h("button", {
+      class: "button button--primary skill__run",
+      text: "Run Now",
+      attrs: { type: "button", "data-run": skill.name },
+    });
+    runButton.disabled = !run.enabled;
+    if (run.reason !== null) {
+      runButton.title = run.reason;
+    }
+    const controls = [...buttons, runButton];
+    runButton.addEventListener("click", () => {
+      void start(skill, controls);
+    });
+
     const facts = [
       capabilitiesLine(skill.capabilities),
       lastRunLine(skill),
@@ -291,7 +377,7 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
       facts.push(`Script: ${skill.entry}`);
     }
 
-    return h("div", { class: "field skill", attrs: { "data-skill-name": skill.name } }, [
+    const children = [
       h("div", { class: "skill__head" }, [
         h("h4", { class: "skill__name", text: skill.name }),
         h("span", {
@@ -301,9 +387,16 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
       ]),
       h("p", { class: "hint", text: skill.description }),
       ...facts.map((text) => h("p", { class: "hint", text })),
-      h("div", { class: "row" }, buttons),
+      h("div", { class: "row" }, controls),
       h("p", { class: "hint skill__hint", text: trustHint(skill.trust, allowTrustedSilent) }),
-    ]);
+    ];
+    if (run.reason !== null) {
+      children.push(
+        h("p", { class: "hint skill__run-hint", text: `Run Now is off: ${run.reason}.` }),
+      );
+    }
+
+    return h("div", { class: "field skill", attrs: { "data-skill-name": skill.name } }, children);
   }
 
   function renderList(listing: SkillsListing): void {
@@ -322,7 +415,7 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
       );
       return;
     }
-    list.replaceChildren(...listing.skills.map(renderSkill));
+    list.replaceChildren(...listing.skills.map((skill) => renderSkill(skill, listing)));
   }
 
   async function refresh(): Promise<void> {

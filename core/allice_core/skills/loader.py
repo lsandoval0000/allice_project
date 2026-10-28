@@ -29,6 +29,7 @@ The front matter fields, all of them optional but ``name`` and ``description``::
     capabilities: [uia.read, uia.act]  # the closed nine; uia.click is a TOOL, not a capability
     allowed_paths: ["%USERPROFILE%\\Documents\\Allice"]  # required whenever fs.* is declared
     entry: scripts/main.py           # optional; absent = instructions-only skill
+    timeout_s: 30                    # optional wall-clock bound; absent = the sandbox default
 
 ``allowed_paths`` entries are expanded (``~`` and ``%VARS%``) and a relative entry resolves against
 the skill's own folder, so a skill can ship ``notes/`` beside its ``SKILL.md`` without knowing where
@@ -38,6 +39,7 @@ the library lives.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -108,6 +110,7 @@ class Skill:
     allowed_paths: tuple[Path, ...] = ()
     entry: Path | None = None
     version: str | None = None
+    timeout_s: float | None = None
 
     @property
     def instructions_only(self) -> bool:
@@ -218,6 +221,7 @@ def _load(folder: Path, skill_file: Path) -> Skill:
         allowed_paths=allowed_paths,
         entry=_entry(document.get("entry"), folder),
         version=_version(document.get("version")),
+        timeout_s=_timeout_s(document.get("timeout_s")),
     )
 
 
@@ -323,6 +327,27 @@ def _version(value: object) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _timeout_s(value: object) -> float | None:
+    """The optional per-skill wall-clock bound, in seconds.
+
+    A bad value is refused at scan time rather than at launch: ``timeout_s: 0`` would mean "kill
+    before the child starts" and a string would reach the sandbox as an unorderable object, so both
+    are author errors the loader can name. ``bool`` is refused explicitly because ``True`` is an
+    ``int`` in Python and would silently become a one-second timeout.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _InvalidSkill(
+            f"'timeout_s' must be a number of seconds (got {type(value).__name__}); "
+            "omit it to use the sandbox default"
+        )
+    seconds = float(value)
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise _InvalidSkill(f"'timeout_s' must be a finite number above zero; got {value!r}")
+    return seconds
 
 
 def _resolve(folder: Path, token: str) -> Path:

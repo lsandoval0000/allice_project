@@ -20,6 +20,15 @@ The rules that make the file trustworthy:
 
 Nothing here decides *whether* something may run: the gate writes the decision row, the planner
 writes the outcome row.
+
+**Provenance is additive (SP-7 D3).** A row may carry ``via`` (the run's kind: only ``skill``
+today) and ``skill`` (the skill's name). Both are optional and are emitted **only when set**, so an
+ordinary control row keeps exactly the ten keys it always had and every existing greppable query
+still works; a reader filters skill rows with ``via == "skill"`` rather than by guessing from the
+task id. The gate never sets them — its decision rows stay untagged and correlate with the run's
+outcome rows through the shared ``taskId`` (``skill-<name>-<hex8>``), because the gate cannot know
+which skill a call belongs to and inventing a ``skill`` parameter there would be a second source of
+truth.
 """
 
 from __future__ import annotations
@@ -40,6 +49,7 @@ __all__ = [
     "AUDIT_FILE_NAME",
     "DECISIONS",
     "OUTCOMES",
+    "PROVENANCE_VIA_SKILL",
     "AuditLog",
     "AuditRecord",
     "audit_path",
@@ -49,6 +59,9 @@ logger = logging.getLogger(__name__)
 
 #: The file name, in the data home the settings document lives in.
 AUDIT_FILE_NAME: Final = "audit.jsonl"
+
+#: The only ``via`` value written today: a call made by a run of an installed skill (SP-7).
+PROVENANCE_VIA_SKILL: Final = "skill"
 
 #: The decisions a row may record. Documentation, not validation: a typo in a caller must never be
 #: able to fail an action, and branch 3 adds ``budget`` for a step-budget stop.
@@ -79,6 +92,11 @@ class AuditRecord:
     and ``outcome`` is the call's result; they are separate fields because a confirmation's
     decision is written before the tool runs. ``args`` is redacted by :meth:`to_wire`, so a caller
     may pass the raw arguments it received.
+
+    ``via`` and ``skill`` are the skill run's provenance (:data:`PROVENANCE_VIA_SKILL`). They are
+    ``None`` for every ordinary control row and *left out of the wire form* in that case, so a row
+    written by the planner, the gate or the grounding policy is byte-for-byte what it was before
+    these fields existed — the schema grew by two optional keys, not by two always-empty ones.
     """
 
     task_id: str
@@ -90,10 +108,21 @@ class AuditRecord:
     outcome: str = ""
     detail: str = ""
     duration_ms: float | None = None
+    #: How the call was made: ``"skill"`` for a run of an installed skill. Appended after the ten
+    #: original fields on purpose — the positional order ``task_id, tool, decision`` is a contract
+    #: every existing caller and test relies on.
+    via: str | None = None
+    #: The name of the skill the call belongs to (the folder name the ladder keys on).
+    skill: str | None = None
 
     def to_wire(self) -> dict[str, object]:
-        """The JSON object written to disk, with a UTC timestamp and redacted arguments."""
-        return {
+        """The JSON object written to disk, with a UTC timestamp and redacted arguments.
+
+        The ten base keys are always present, in their historical order. ``via``/``skill`` are
+        appended only when they are set, which is what keeps "an ordinary row is unchanged" a
+        property a test can assert by comparing the whole key set.
+        """
+        payload: dict[str, object] = {
             "ts": _timestamp(),
             "taskId": self.task_id,
             "step": self.step,
@@ -105,6 +134,11 @@ class AuditRecord:
             "detail": clip_value(self.detail),
             "durationMs": self.duration_ms,
         }
+        if self.via is not None:
+            payload["via"] = self.via
+        if self.skill is not None:
+            payload["skill"] = self.skill
+        return payload
 
 
 def _timestamp() -> str:

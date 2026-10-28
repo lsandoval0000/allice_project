@@ -15,6 +15,7 @@ import {
   capabilitiesLine,
   lastRunLine,
   rootPath,
+  runAvailability,
   runnerNote,
   statusLine,
   trustClass,
@@ -114,7 +115,7 @@ describe("the lines the sidecar's answers drive", () => {
   });
 
   it("never claims a runner that does not exist", () => {
-    expect(runnerNote(false)).toContain("not available yet");
+    expect(runnerNote(false)).toContain("not available in this session");
     expect(runnerNote(false)).not.toContain("Run Now");
     expect(runnerNote(true)).toContain("chat window");
   });
@@ -134,5 +135,49 @@ describe("the lines the sidecar's answers drive", () => {
   it("derives the library folder from a skill's own path", () => {
     expect(rootPath(listing([SKILL]))).toBe("C:\\Allice\\skills");
     expect(rootPath(listing([]))).toBeNull();
+  });
+});
+
+describe("the Run Now button", () => {
+  it("is enabled for a runnable skill when the sidecar has a runner", () => {
+    const runnable = listing([SKILL], { runner: true });
+
+    expect(runAvailability(SKILL, runnable)).toEqual({ enabled: true, reason: null });
+  });
+
+  it("names the library as the reason when it is unavailable", () => {
+    const run = runAvailability(
+      SKILL,
+      listing([SKILL], {
+        available: false,
+        detail: "the memory database is not open",
+        runner: true,
+      }),
+    );
+
+    expect(run.enabled).toBe(false);
+    expect(run.reason).toBe("the memory database is not open");
+  });
+
+  it("names the missing runner, and does not blame the skill", () => {
+    const run = runAvailability(SKILL, listing([SKILL], { runner: false }));
+
+    expect(run.enabled).toBe(false);
+    expect(run.reason).toContain("no skill runner");
+  });
+
+  it("names an instructions-only skill instead of offering a button that cannot work", () => {
+    const run = runAvailability({ ...SKILL, entry: null }, listing([SKILL], { runner: true }));
+
+    expect(run.enabled).toBe(false);
+    expect(run.reason).toContain("no script to run");
+  });
+
+  it("names the quarantine, because the ladder refuses that run", () => {
+    const quarantined: Skill = { ...SKILL, trust: "quarantined" };
+    const run = runAvailability(quarantined, listing([quarantined], { runner: true }));
+
+    expect(run.enabled).toBe(false);
+    expect(run.reason).toContain("re-arm");
   });
 });

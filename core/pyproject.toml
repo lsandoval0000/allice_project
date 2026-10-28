@@ -114,6 +114,14 @@ module = [
     # than describing wrapper types for libraries that only exist on Windows.
     "pywinauto",
     "pywinauto.*",
+    # pywin32's ``win32api``/``win32job``/... ship no stubs either. The sandbox imports them lazily
+    # inside ``ProcessJob`` only on Windows and every returned handle is treated as an opaque
+    # object, so ignoring the missing stubs is narrower than wrapping the job-object API by hand.
+    "win32api",
+    "win32con",
+    "win32job",
+    "win32process",
+    "pywintypes",
     "pyautogui",
     "pyautogui.*",
     "pyperclip",

@@ -137,6 +137,53 @@ def test_a_decision_row_without_a_duration_keeps_the_field_null(tmp_path: Path) 
     assert row["step"] == 0
 
 
+def test_provenance_is_additive_and_an_ordinary_record_keeps_its_ten_keys() -> None:
+    """SP-7 D3: ``via``/``skill`` are emitted only when set, so every existing row is unchanged.
+
+    The property has to hold on the record itself, not only on a written file: a reader comparing
+    key sets is how "an ordinary row still looks the same" is checked without a comparison run.
+    """
+    ordinary = AuditRecord(task_id="task-1", tool="uia.click", decision="allow")
+    assert set(ordinary.to_wire()) == {
+        "ts",
+        "taskId",
+        "step",
+        "tool",
+        "capabilities",
+        "decision",
+        "args",
+        "outcome",
+        "detail",
+        "durationMs",
+    }
+    assert "via" not in ordinary.to_wire()
+
+    tagged = AuditRecord(
+        task_id="skill-note-writer-1a2b3c4d",
+        tool="fs.write",
+        decision="allow",
+        via="skill",
+        skill="note-writer",
+    )
+    wire = tagged.to_wire()
+    assert set(wire) == set(ordinary.to_wire()) | {"via", "skill"}
+    assert (wire["via"], wire["skill"]) == ("skill", "note-writer")
+    # The positional contract is untouched: the first three fields are the original three.
+    assert list(wire)[:3] == ["ts", "taskId", "step"]
+    assert wire["tool"] == "fs.write"
+    assert wire["decision"] == "allow"
+
+
+def test_one_tagged_field_alone_does_not_emit_the_other() -> None:
+    """Each key stands alone: a row that knows the skill but not the run kind stays half-tagged."""
+    wire = AuditRecord(
+        task_id="t", tool="fs.write", decision="allow", skill="note-writer"
+    ).to_wire()
+
+    assert "skill" in wire
+    assert "via" not in wire
+
+
 def test_two_hundred_concurrent_appends_from_eight_threads_stay_whole(tmp_path: Path) -> None:
     path = tmp_path / AUDIT_FILE_NAME
     log = AuditLog(path)
