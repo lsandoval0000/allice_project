@@ -52,6 +52,14 @@ interface StubOptions {
   readonly memoryEnabled?: boolean;
   readonly memoryFacts?: readonly (typeof SAMPLE_FACT)[];
   readonly memoryEpisodes?: readonly (typeof SAMPLE_EPISODE)[];
+  /** Whether the skills sidecar reports itself available (default `true`). */
+  readonly skillsAvailable?: boolean;
+  /** The reason shown when the skills library is not available. */
+  readonly skillsDetail?: string;
+  /** Overrides the sidecar's `runner` flag (the tab must not pretend a Run button exists). */
+  readonly skillsRunner?: boolean;
+  /** Overrides the skills `GET /skills` reports. */
+  readonly skills?: readonly SkillFixture[];
 }
 
 const SETTINGS_PATH = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\settings.json";
@@ -231,6 +239,122 @@ function memoryResponse(url: string, method: string, body: string): unknown | nu
   return null;
 }
 
+/** The Skills tab's mutable sidecar state, so a mutation is visible to the next read. */
+interface SkillFixture {
+  name: string;
+  description: string;
+  trust: "draft" | "reviewed" | "trusted" | "quarantined";
+  capabilities: string[];
+  lastRunAt: number | null;
+  successCount: number;
+  failCount: number;
+  entry: string | null;
+  path: string;
+}
+
+const SKILLS_ROOT = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\skills";
+
+const SAMPLE_SKILL: SkillFixture = {
+  name: "note-writer",
+  description: "Writes one note into the notes folder.",
+  trust: "draft",
+  capabilities: ["fs.write", "uia.read"],
+  lastRunAt: null,
+  successCount: 0,
+  failCount: 0,
+  entry: `${SKILLS_ROOT}\\note-writer\\scripts\\main.py`,
+  path: `${SKILLS_ROOT}\\note-writer`,
+};
+
+const SAMPLE_QUARANTINED: SkillFixture = {
+  ...SAMPLE_SKILL,
+  name: "burned",
+  description: "A skill a violation dropped to quarantine.",
+  trust: "quarantined",
+  lastRunAt: 1_790_000_000,
+  successCount: 2,
+  failCount: 1,
+  entry: null,
+};
+
+const skillsState: {
+  available: boolean;
+  detail: string | null;
+  runner: boolean;
+  skills: SkillFixture[];
+} = {
+  available: true,
+  detail: null,
+  runner: false,
+  skills: [SAMPLE_SKILL, SAMPLE_QUARANTINED],
+};
+
+/** The edges the stub's ladder has, so a request it should refuse comes back as a real 409. */
+const LEGAL_TRUST: Readonly<Record<string, readonly string[]>> = {
+  draft: ["reviewed", "quarantined"],
+  reviewed: ["trusted", "quarantined"],
+  trusted: ["quarantined"],
+  quarantined: ["quarantined"],
+};
+
+interface StubbedReply {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+/** A minimal `/skills` router for the loopback stub. */
+function skillsResponse(url: string, method: string, body: string): StubbedReply | null {
+  if (url.endsWith("/skills/reveal")) {
+    return { status: 200, body: { available: true, detail: null, path: SKILLS_ROOT } };
+  }
+  if (method === "GET" && url.endsWith("/skills")) {
+    return {
+      status: 200,
+      body: {
+        available: skillsState.available,
+        detail: skillsState.detail,
+        skills: skillsState.skills,
+        runner: skillsState.runner,
+      },
+    };
+  }
+  const match = /\/skills\/([^/]+)\/(trust|rearm)$/.exec(url);
+  if (match === null) {
+    return null;
+  }
+  const name = decodeURIComponent(match[1] ?? "");
+  const action = match[2];
+  const skill = skillsState.skills.find((entry) => entry.name === name);
+  if (skill === undefined) {
+    return { status: 404, body: { detail: `the skill '${name}' does not exist` } };
+  }
+  if (action === "rearm") {
+    // The dedicated edge: only a quarantined skill comes back, and it lands on ``draft``.
+    if (skill.trust !== "quarantined") {
+      return {
+        status: 409,
+        body: {
+          detail: `the skill '${name}' may not go from '${skill.trust}' to 'draft'; from '${skill.trust}' only ${(LEGAL_TRUST[skill.trust] ?? []).join(", ")} is allowed`,
+        },
+      };
+    }
+    skill.trust = "draft";
+    return { status: 200, body: { available: true, detail: null, skill } };
+  }
+  const requested = (JSON.parse(body || "{}") as { trust?: string }).trust ?? "draft";
+  const allowed = LEGAL_TRUST[skill.trust] ?? [];
+  if (!allowed.includes(requested)) {
+    return {
+      status: 409,
+      body: {
+        detail: `the skill '${name}' may not go from '${skill.trust}' to '${requested}'; from '${skill.trust}' only ${allowed.join(", ")} is allowed`,
+      },
+    };
+  }
+  skill.trust = requested as SkillFixture["trust"];
+  return { status: 200, body: { available: true, detail: null, skill } };
+}
+
 /**
  * What the window plugin answers for `available_monitors`: the raw wire shape (`mapMonitor` in
  * `@tauri-apps/api/window` turns it into `Monitor`s), i.e. physical pixels and camelCase keys.
@@ -312,6 +436,15 @@ const fetchResponses: { devices: unknown; status: unknown; voices: unknown } = {
 
 const realFetch = globalThis.fetch;
 
+/** Every request the Skills client made, so a test can assert the body it posted. */
+interface SkillCall {
+  readonly url: string;
+  readonly method: string;
+  readonly body: string | null;
+}
+
+const skillsCalls: SkillCall[] = [];
+
 function installFetchStub(options: StubOptions): void {
   fetchResponses.devices = options.audioDevices ?? SAMPLE_DEVICES;
   fetchResponses.status = options.voiceStatus ?? SAMPLE_VOICE_STATUS;
@@ -323,6 +456,14 @@ function installFetchStub(options: StubOptions): void {
   memoryState.episodes = (options.memoryEpisodes ?? [SAMPLE_EPISODE]).map((episode) => ({
     ...episode,
   }));
+  skillsState.available = options.skillsAvailable ?? true;
+  skillsState.detail = options.skillsDetail ?? null;
+  skillsState.runner = options.skillsRunner ?? false;
+  skillsState.skills = (options.skills ?? [SAMPLE_SKILL, SAMPLE_QUARANTINED]).map((skill) => ({
+    ...skill,
+    capabilities: [...skill.capabilities],
+  }));
+  skillsCalls.length = 0;
 }
 
 function optionsOf(root: ParentNode, role: string): HTMLOptionElement[] {
@@ -383,6 +524,19 @@ beforeAll(() => {
         json: async () => body,
       };
     }
+    if (url.includes("/skills")) {
+      const reply = skillsResponse(url, init?.method ?? "GET", String(init?.body ?? ""));
+      skillsCalls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body === undefined ? null : String(init.body),
+      });
+      return {
+        ok: reply !== null && reply.status < 400,
+        status: reply?.status ?? 404,
+        json: async () => reply?.body ?? null,
+      };
+    }
     const body = url.endsWith("/audio/devices")
       ? fetchResponses.devices
       : url.endsWith("/voice/status")
@@ -436,15 +590,18 @@ describe("settings shell", () => {
     expect(root.querySelector(".footer__path")?.textContent).toBe(SETTINGS_PATH);
   });
 
-  it("keeps the placeholder on the tab that still has no panel", async () => {
+  it("opens the real Skills panel instead of the placeholder", async () => {
     const { root } = await mount();
     const skillsTab = root.querySelectorAll<HTMLElement>('[role="tab"]')[4];
     skillsTab?.click();
-    expect(root.querySelector("#settings-panel")?.textContent).toContain(PLACEHOLDER_MESSAGE);
-    expect(root.querySelector("#settings-panel")?.getAttribute("aria-labelledby")).toBe(
-      "tab-skills",
-    );
+
+    const panel = root.querySelector("#settings-panel");
+    expect(panel?.getAttribute("aria-labelledby")).toBe("tab-skills");
     expect(skillsTab?.getAttribute("aria-selected")).toBe("true");
+    expect(panel?.textContent).not.toContain(PLACEHOLDER_MESSAGE);
+    expect(root.querySelector("#skills-status")).not.toBeNull();
+    expect(root.querySelector("#skills-list")).not.toBeNull();
+    expect(root.querySelector<HTMLButtonElement>("#skills-reveal")).not.toBeNull();
   });
 
   it("opens the real Permissions panel instead of the placeholder", async () => {
@@ -655,6 +812,141 @@ describe("memory tab", () => {
     await waitFor(() => session.settings.memory.enabled === false, "the persisted switch");
     // The document is what the sidecar reads at boot; the Memory routes are not settings writers.
     expect(settingsDocument(session.settings).memory).toEqual({ enabled: false });
+  });
+});
+
+describe("skills tab", () => {
+  async function openSkills(
+    options: StubOptions = { settings: defaultSettings() },
+  ): Promise<{ root: HTMLElement; session: Awaited<ReturnType<typeof openSettingsSession>> }> {
+    const { root, session } = await mount(options);
+    root.querySelectorAll<HTMLElement>('[role="tab"]')[4]?.click();
+    await waitFor(
+      () =>
+        (root.querySelector("#skills-status")?.textContent ?? "").startsWith("Checking") === false,
+      "the skills library answer",
+    );
+    return { root, session };
+  }
+
+  function row(root: ParentNode, name: string): HTMLElement | null {
+    return root.querySelector<HTMLElement>(`.skill[data-skill-name="${name}"]`);
+  }
+
+  function actionsIn(element: Element | null): string[] {
+    return Array.from(element?.querySelectorAll("[data-action]") ?? []).map(
+      (button) => button.getAttribute("data-action") ?? "",
+    );
+  }
+
+  it("lists each skill with its trust, capabilities, folder and last run", async () => {
+    const { root } = await openSkills();
+
+    const draft = row(root, "note-writer");
+    expect(draft?.textContent).toContain("Writes one note into the notes folder.");
+    expect(draft?.textContent).toContain("Draft");
+    expect(draft?.textContent).toContain("Capabilities: fs.write, uia.read");
+    expect(draft?.textContent).toContain("Never run.");
+    expect(draft?.textContent).toContain(`Folder: ${SKILLS_ROOT}\\note-writer`);
+    expect(draft?.textContent).toContain("Script: ");
+
+    const burned = row(root, "burned");
+    expect(burned?.textContent).toContain("Last run");
+    expect(burned?.textContent).toContain("2 succeeded, 1 failed");
+  });
+
+  it("draws a quarantined skill in red and offers only a re-arm", async () => {
+    const { root } = await openSkills();
+
+    const burned = row(root, "burned");
+    const badge = burned?.querySelector(".skill__trust--quarantined");
+    expect(badge?.textContent).toBe("Quarantined");
+    expect(actionsIn(burned)).toEqual(["rearm"]);
+    expect(burned?.querySelector("[data-action='promote']")).toBeNull();
+    expect(burned?.textContent).toContain("refuses to run");
+  });
+
+  it("offers a trusted skill quarantine only — there is no Demote button", async () => {
+    const { root } = await openSkills({
+      settings: defaultSettings(),
+      skills: [{ ...SAMPLE_SKILL, trust: "trusted" }],
+    });
+
+    expect(actionsIn(row(root, "note-writer"))).toEqual(["quarantine"]);
+    expect(root.querySelector("#settings-panel")?.textContent).not.toContain("Demote");
+  });
+
+  it("promotes a draft through the sidecar and redraws the new level", async () => {
+    const { root } = await openSkills();
+
+    row(root, "note-writer")?.querySelector<HTMLButtonElement>("[data-action='promote']")?.click();
+
+    await waitFor(
+      () => row(root, "note-writer")?.querySelector(".skill__trust--reviewed") !== null,
+      "the promoted badge",
+    );
+    const posted = skillsCalls.filter((call) => call.method === "POST");
+    expect(posted.at(-1)?.url).toContain("/skills/note-writer/trust");
+    expect(posted.at(-1)?.body).toBe(JSON.stringify({ trust: "reviewed" }));
+    expect(actionsIn(row(root, "note-writer"))).toEqual(["promote", "quarantine"]);
+    expect(document.querySelector(".toast--success")?.textContent).toContain(
+      "note-writer is now reviewed.",
+    );
+  });
+
+  it("re-arms a quarantined skill with the dedicated action", async () => {
+    const { root } = await openSkills();
+
+    row(root, "burned")?.querySelector<HTMLButtonElement>("[data-action='rearm']")?.click();
+
+    await waitFor(
+      () => row(root, "burned")?.querySelector(".skill__trust--draft") !== null,
+      "the re-armed badge",
+    );
+    const posted = skillsCalls.filter((call) => call.method === "POST");
+    expect(posted.at(-1)?.url).toContain("/skills/burned/rearm");
+    // The re-armed skill offers the ordinary ladder again.
+    expect(actionsIn(row(root, "burned"))).toEqual(["promote", "quarantine"]);
+  });
+
+  it("opens the skills folder and shows the path it was given", async () => {
+    const { root } = await openSkills();
+
+    root.querySelector<HTMLButtonElement>("#skills-reveal")?.click();
+
+    await waitFor(
+      () =>
+        document.querySelector(".toast--success")?.textContent?.includes("skills folder") === true,
+      "the reveal confirmation",
+    );
+    expect(root.querySelector("#skills-root")?.textContent).toBe(SKILLS_ROOT);
+    expect(skillsCalls.some((call) => call.url.endsWith("/skills/reveal"))).toBe(true);
+  });
+
+  it("draws an unavailable library as data and offers no trust controls", async () => {
+    const { root } = await openSkills({
+      settings: defaultSettings(),
+      skillsAvailable: false,
+      skillsDetail: "the memory database is not open in this process",
+      skills: [],
+    });
+
+    const panel = root.querySelector("#settings-panel")?.textContent ?? "";
+    expect(root.querySelector("#skills-status")?.textContent).toContain("unavailable");
+    expect(panel).toContain("the memory database is not open in this process");
+    expect(panel).toContain("Nothing to show until the skills library is back.");
+    expect(root.querySelectorAll("[data-action]")).toHaveLength(0);
+    // Refresh stays live: the library can come back without restarting the window.
+    expect(root.querySelector<HTMLButtonElement>("#skills-refresh")?.disabled).toBe(false);
+  });
+
+  it("says running is not available yet and never draws a Run button", async () => {
+    const { root } = await openSkills();
+
+    expect(root.querySelector("#skills-runner")?.textContent).toContain("not available yet");
+    const buttons = Array.from(root.querySelectorAll("button")).map((button) => button.textContent);
+    expect(buttons).not.toContain("Run now");
+    expect(buttons).not.toContain("Run Now");
   });
 });
 

@@ -1,10 +1,10 @@
 /**
  * Settings window shell: the header strip, the left tab rail and the panel host.
  *
- * The Models, Voice, Avatar, Memory and Permissions tabs are implemented; Skills still renders the
- * shared placeholder. The header carries the subscription-key state for the whole window. The tab
- * rail follows the WAI-ARIA tabs pattern (vertical orientation, roving focus with the arrow keys)
- * so it is usable from the keyboard alone.
+ * The Models, Voice, Avatar, Memory, Skills and Permissions tabs are implemented; the shared
+ * placeholder remains the fallback for any tab that has no panel yet. The header carries the
+ * subscription-key state for the whole window. The tab rail follows the WAI-ARIA tabs pattern
+ * (vertical orientation, roving focus with the arrow keys) so it is usable from the keyboard alone.
  */
 
 import { h } from "./dom";
@@ -15,6 +15,7 @@ import { renderMemoryTab } from "./tabs/memory";
 import { renderModelsTab } from "./tabs/models";
 import { renderPermissionsTab } from "./tabs/permissions";
 import { renderPlaceholderTab } from "./tabs/placeholder";
+import { renderSkillsTab } from "./tabs/skills";
 import { renderVoiceTab } from "./tabs/voice";
 
 export const TABS = [
@@ -74,6 +75,10 @@ export function renderSettingsShell(root: HTMLElement, session: SettingsSession)
     }
     if (id === "memory") {
       renderMemoryTab(panel, session);
+      return;
+    }
+    if (id === "skills") {
+      renderSkillsTab(panel, session);
       return;
     }
     if (id === "permissions") {

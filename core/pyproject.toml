@@ -24,6 +24,11 @@ dependencies = [
     "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27",
     "pydantic>=2.10",
     "pydantic-ai-slim[openai,anthropic]==2.61.0",
+    # The SKILL.md front matter is YAML and the loader parses it with ``yaml.safe_load`` (SP-7).
+    # Declared explicitly although it arrives transitively today (huggingface-hub/ctranslate2):
+    # a transitive dependency is not a promise, and the loader would break the day one of them
+    # drops it.
+    "pyyaml>=6",
     "sounddevice>=0.5.6",
     "sqlite-vec==0.1.9",
     "uvicorn>=0.34",
@@ -115,6 +120,14 @@ module = [
     "mss",
     "mss.*",
 ]
+ignore_missing_imports = true
+
+# PyYAML ships no type information and no ``py.typed`` (SP-7 loads SKILL.md front matter with
+# ``yaml.safe_load``). One narrow override for exactly ``yaml`` rather than a ``types-PyYAML`` dev
+# dependency: the package would be a new wheel for a call site that is two lines long, and the
+# loader narrows the returned value with ``isinstance``, so nothing downstream is untyped.
+[[tool.mypy.overrides]]
+module = ["yaml"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

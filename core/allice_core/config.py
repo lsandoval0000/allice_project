@@ -40,6 +40,7 @@ __all__ = [
     "PermissionSettings",
     "Settings",
     "SettingsProvider",
+    "SkillSettings",
     "VoiceSettings",
     "load_settings",
     "settings_path",
@@ -218,6 +219,31 @@ class MemorySettings(BaseModel):
     enabled: bool = True
 
 
+class SkillSettings(BaseModel):
+    """``skills`` — the Skills tab's section, matching ``SkillSettings`` in ``settings.ts``.
+
+    ``allow_trusted_silent`` is the one switch the trust ladder reads (D1), and it only ever
+    affects ``reviewed``:
+
+    ==============  ==============================================================
+    ``draft``       asks on **every** run, whatever this flag says
+    ``reviewed``    asks unless this is true
+    ``trusted``     runs silently, whatever this flag says
+    ``quarantined`` refuses to run; this flag cannot unlock it
+    ==============  ==============================================================
+
+    It ships **off** — promoting a skill to ``reviewed`` must not quietly turn every run into a
+    silent one — and it is read per decision, so a change applies to the next run rather than to
+    the next launch. The field was invisible to this sidecar until D1: the shell wrote
+    ``allowTrustedSilent`` into the document and ``extra="ignore"`` dropped it, which is exactly
+    the silent-pairing failure the parity test in ``tests/skills/test_settings.py`` now pins.
+    """
+
+    model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
+
+    allow_trusted_silent: bool = Field(default=False, alias="allowTrustedSilent")
+
+
 class PermissionSettings(BaseModel):
     """``permissions`` — the Permissions tab's section, matching ``PermissionSettings`` in
     ``settings.ts``.
@@ -247,8 +273,12 @@ class PermissionSettings(BaseModel):
 class Settings(BaseModel):
     """The parts of the settings document this sidecar consumes.
 
-    ``extra="ignore"`` keeps the other tabs' sections (avatar, skills, …) out of the model
-    without pretending we own their schema.
+    ``extra="ignore"`` keeps the sections this sidecar does not read (``avatar``, and whatever a
+    later tab adds) out of the model without pretending we own their schema. A section the sidecar
+    *does* consume gets a model here: a key missing from the Python side is dropped on every read
+    and its default is what the feature silently uses forever — ``skills`` was exactly that gap
+    until D1, where the shell had persisted ``allowTrustedSilent`` since SP-1 and nothing in
+    Python could see it.
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True)
@@ -256,6 +286,7 @@ class Settings(BaseModel):
     models: ModelSelection = ModelSelection()
     voice: VoiceSettings = VoiceSettings()
     memory: MemorySettings = MemorySettings()
+    skills: SkillSettings = SkillSettings()
     permissions: PermissionSettings = PermissionSettings()
     opencode: OpenCodeSettings = OpenCodeSettings()
 

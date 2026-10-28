@@ -261,6 +261,67 @@ input[type="checkbox"] {
   font-weight: 600;
 }
 
+/* Quarantining is the ladder's one destructive edge; the button says so in colour. */
+.button--danger {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  color: var(--danger);
+}
+
+/* --- skills -------------------------------------------------------------- */
+
+.skill {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.skill:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.skill__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.skill__name {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.skill__trust {
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.skill__trust--reviewed {
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+.skill__trust--trusted {
+  border-color: color-mix(in srgb, var(--success) 45%, transparent);
+  color: var(--success);
+}
+
+/* A quarantined skill is the one row that must never read as "fine": red, not muted. */
+.skill__trust--quarantined {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.skill__hint {
+  font-style: italic;
+}
+
 /* --- banners, footer, toasts ------------------------------------------- */
 
 /* Key-status pill in the settings header: amber when the key is unset, green when present. */

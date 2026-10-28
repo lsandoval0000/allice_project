@@ -1,11 +1,11 @@
 """The one place the per-user data home is computed.
 
 Every durable file the sidecar touches — the settings document shared with the shell
-(``settings.json``), the downloaded voice models and asset cache, and the memory database —
-lives under ``%APPDATA%\\Allice`` (``$XDG_CONFIG_HOME/Allice`` elsewhere). Before this module
-each of those computed the root itself; a fourth copy is how two processes end up disagreeing
-about where a user's data is, so :func:`app_base`, :func:`data_dir` and :func:`db_path` are the
-only computation in the Python tree.
+(``settings.json``), the downloaded voice models and asset cache, the memory database and the
+skill library — lives under ``%APPDATA%\\Allice`` (``$XDG_CONFIG_HOME/Allice`` elsewhere). Before
+this module each of those computed the root itself; a fourth copy is how two processes end up
+disagreeing about where a user's data is, so :func:`app_base`, :func:`data_dir`, :func:`db_path`
+and :func:`skills_dir` are the only computation in the Python tree.
 
 :data:`DATA_DIR_ENV` relocates the whole home. It exists for **tests and tooling** only: the Rust
 shell still computes ``%APPDATA%\\Allice`` itself, so setting it for the spawned sidecar would
@@ -22,9 +22,11 @@ from typing import Final
 __all__ = [
     "DATA_DIR_ENV",
     "DB_FILE_NAME",
+    "SKILLS_DIR_NAME",
     "app_base",
     "data_dir",
     "db_path",
+    "skills_dir",
 ]
 
 #: Test/tooling override for the whole data home. Never set it for the spawned sidecar.
@@ -32,6 +34,9 @@ DATA_DIR_ENV: Final = "ALLICE_DATA_DIR"
 
 #: The single memory database (WAL sidecars live beside it).
 DB_FILE_NAME: Final = "allice.db"
+
+#: Folder under the data home that holds the skill library (one folder per skill).
+SKILLS_DIR_NAME: Final = "skills"
 
 
 def app_base() -> Path:
@@ -59,3 +64,14 @@ def data_dir() -> Path:
 def db_path() -> Path:
     """Location of the memory database."""
     return data_dir() / DB_FILE_NAME
+
+
+def skills_dir() -> Path:
+    """The skill library root (``<data home>/skills``), one folder per skill.
+
+    Computed, never created: a fresh install has no skills yet, and creating the folder here
+    would make every read-only caller (the tests, ``skills.loader.scan``) write to
+    ``%APPDATA%`` as a side effect. The library's own git initialisation creates it on the first
+    accepted skill.
+    """
+    return data_dir() / SKILLS_DIR_NAME

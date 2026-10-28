@@ -78,6 +78,14 @@ from allice_core.memory import (
 from allice_core.memory.db import Episode, Fact, MemoryUnavailable
 from allice_core.memory.extractor import MAX_FACT_CHARS
 from allice_core.memory.service import MemoryInvalid
+from allice_core.paths import skills_dir
+from allice_core.skills.library import SkillEntry, SkillLibrary, SkillLibraryUnavailable
+from allice_core.skills.trust import (
+    InvalidTrustTransition,
+    TrustLevel,
+    TrustStore,
+    UnknownSkill,
+)
 from allice_core.voice.capture import AudioDevice, DeviceList
 from allice_core.voice.latency import (
     LATENCY_METRICS,
@@ -126,6 +134,11 @@ __all__ = [
     "MemoryResetResponse",
     "MemorySearchResponse",
     "MemoryStatusResponse",
+    "SkillActionResponse",
+    "SkillModel",
+    "SkillRevealResponse",
+    "SkillTrustRequest",
+    "SkillsResponse",
     "VoiceCancelResponse",
     "VoiceCatalogResponse",
     "VoiceGroupModel",
@@ -461,6 +474,71 @@ class MemoryRebuildResponse(BaseModel):
     facts: int
 
 
+class SkillModel(BaseModel):
+    """One skill as ``GET /skills`` reports it: the folder's declaration plus the level in force.
+
+    ``trust`` is the database row (what a run would actually honour), never the front matter's
+    declaration; ``lastRunAt``/``successCount``/``failCount`` stay at their zero values until a run
+    is recorded (node 2.2 owns the writer). ``entry`` is ``null`` for an instructions-only skill.
+    """
+
+    name: str
+    description: str
+    trust: TrustLevel
+    capabilities: list[str]
+    lastRunAt: float | None
+    successCount: int
+    failCount: int
+    entry: str | None
+    path: str
+
+
+class SkillsResponse(BaseModel):
+    """``GET /skills``: the library, rescanned on this request.
+
+    ``available`` is data, never an error — a skills folder that does not exist yet is an empty
+    list, and an unreadable trust table is ``available: false`` with the reason. ``runner`` says
+    whether a skill can be *run* from the window: it is ``false`` in this milestone because the
+    sandboxed runner is node 2.2's, and the tab says so instead of drawing a button that lies.
+    """
+
+    available: bool
+    detail: str | None
+    skills: list[SkillModel]
+    runner: bool
+
+
+class SkillTrustRequest(BaseModel):
+    """``POST /skills/{name}/trust`` body: the level the person asked for.
+
+    A value outside the four levels is refused by the model (422) before the ladder sees it; a value
+    the ladder has no edge for is a 409 from the route, with the refused pair in the body.
+    """
+
+    trust: TrustLevel
+
+
+class SkillActionResponse(BaseModel):
+    """``POST /skills/{name}/trust`` and ``POST /skills/{name}/rearm``: the skill as it now is.
+
+    ``available: false`` means the library could not answer (no trust table, no memory process);
+    the refused-transition and unknown-skill cases are status codes instead, because they are
+    answers the person can act on.
+    """
+
+    available: bool
+    detail: str | None
+    skill: SkillModel | None
+
+
+class SkillRevealResponse(BaseModel):
+    """``POST /skills/reveal``: the folder that was opened, or why it could not be."""
+
+    available: bool
+    detail: str | None
+    path: str | None
+
+
 class ControlGroundingStatus(BaseModel):
     """The vision fallback: the switch, whether it can run, why not, and what it has cost.
 
@@ -629,6 +707,21 @@ def _memory_off_status(detail: str) -> MemoryStatusResponse:
     )
 
 
+def _skill_model(entry: SkillEntry) -> SkillModel:
+    """Project one library entry onto the wire shape the Skills tab draws."""
+    return SkillModel(
+        name=entry.name,
+        description=entry.description,
+        trust=entry.trust,
+        capabilities=list(entry.capabilities),
+        lastRunAt=entry.last_run_at,
+        successCount=entry.success_count,
+        failCount=entry.fail_count,
+        entry=entry.entry,
+        path=entry.path,
+    )
+
+
 def _control_pending_model(pending: PendingRequest) -> ControlPendingModel:
     """One gate request, projected onto the wire shape ``permission.request`` uses."""
     return ControlPendingModel(
@@ -770,6 +863,7 @@ def create_app(
     voice: VoiceRuntime | None = None,
     memory: MemoryService | None = None,
     control: ControlService | None = None,
+    skills: SkillLibrary | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -794,6 +888,13 @@ def create_app(
     answers ``available: false`` with the reason, so the routes and the confirm page need no
     special case — and its waiters are resolved as ``cancelled`` on shutdown, because a parked task
     cannot be allowed to hold the process open for its 90 s timeout.
+
+    ``skills`` is the skills library (the folder scan plus the trust ladder). When it is not
+    injected it is built here from the memory service's store, because ``procedural_skills`` lives
+    in the memory database (schema v1 — no migration). With memory switched off, or its database
+    unopenable, there is no place to keep trust: ``/skills`` then answers ``available: false`` with
+    that reason instead of inventing a level, and the tab draws it. The library borrows the store,
+    so it has nothing of its own to close.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -809,6 +910,9 @@ def create_app(
                 else None
             )
         )
+    skill_library = skills
+    if skill_library is None and memory_service is not None and memory_service.store is not None:
+        skill_library = SkillLibrary(skills_dir(), TrustStore(memory_service.store))
     agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
     control_service = (
         control
@@ -890,6 +994,8 @@ def create_app(
     app.state.memory = memory_service
     # Exposed so the confirm window's routes, branch 3's planner and the tests share one object.
     app.state.control = control_service
+    # Exposed so the Skills routes' collaborator and the tests share one object.
+    app.state.skills = skill_library
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -1188,6 +1294,125 @@ def create_app(
         except MemoryUnavailable as exc:
             return MemoryRebuildResponse(available=False, detail=str(exc), facts=0)
         return MemoryRebuildResponse(available=True, detail=None, facts=count)
+
+    # ------------------------------------------------------------------ skills
+    #
+    # The Skills tab's surface: the list, one trust change at a time, the re-arm that is the only
+    # way out of quarantine, and the reveal button. It follows ``/memory/*``'s discipline — a
+    # library that cannot be read is a 200 with ``available: false`` and a truthful ``detail``,
+    # never a 500 — because the skills folder and the trust table are both things that can be
+    # missing while the rest of the app works. The two answers a person can act on are status
+    # codes instead: an unknown skill is 404 and a transition the ladder does not have is 409,
+    # with the refused pair in the body. Every mutation is a POST (CORS admits GET/POST/OPTIONS).
+
+    def _skills_unavailable() -> str:
+        """Why there is no skills library (used when no collaborator exists at all).
+
+        A library that exists but cannot read its trust table reports its own reason instead
+        (``status.detail`` / the exception's message).
+        """
+        return (
+            "skills are unavailable because the memory database is not open in this process; "
+            "skill trust is stored there"
+        )
+
+    @app.get("/skills", tags=["skills"])
+    async def skills_list() -> SkillsResponse:
+        """Every skill, rescanned on this request, with the trust level in force."""
+        library = skill_library
+        if library is None:
+            return SkillsResponse(
+                available=False, detail=_skills_unavailable(), skills=[], runner=False
+            )
+        status = await asyncio.to_thread(library.status)
+        if not status.available:
+            return SkillsResponse(
+                available=False,
+                detail=status.detail or _skills_unavailable(),
+                skills=[],
+                runner=False,
+            )
+        try:
+            entries = await asyncio.to_thread(library.list)
+        except SkillLibraryUnavailable as exc:
+            return SkillsResponse(available=False, detail=str(exc), skills=[], runner=False)
+        return SkillsResponse(
+            available=True,
+            detail=None,
+            skills=[_skill_model(entry) for entry in entries],
+            # Node 2.2 ships the runner and enables Run Now; nothing in this milestone can start
+            # a run, so the tab is told the truth rather than left to guess.
+            runner=False,
+        )
+
+    @app.post("/skills/{name}/trust", tags=["skills"])
+    async def skills_set_trust(name: str, request: SkillTrustRequest) -> SkillActionResponse:
+        """Apply one legal rung of the ladder (or a quarantine).
+
+        A 409 means the ladder has no such edge — ``draft → trusted``, ``trusted → reviewed``, or
+        ``quarantined → draft`` (that one comes back only through ``POST /skills/{name}/rearm``) —
+        and the body names the pair and what the current level does allow.
+        """
+        library = skill_library
+        if library is None:
+            return SkillActionResponse(
+                available=False, detail=_skills_unavailable(), skill=None
+            )
+        try:
+            entry = await asyncio.to_thread(library.set_trust, name, request.trust)
+        except UnknownSkill as exc:
+            raise HTTPException(
+                status_code=404, detail=f"the skill {name!r} does not exist"
+            ) from exc
+        except InvalidTrustTransition as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SkillLibraryUnavailable as exc:
+            return SkillActionResponse(available=False, detail=str(exc), skill=None)
+        return SkillActionResponse(available=True, detail=None, skill=_skill_model(entry))
+
+    @app.post("/skills/{name}/rearm", tags=["skills"])
+    async def skills_rearm(name: str) -> SkillActionResponse:
+        """Bring a quarantined skill back to ``draft`` (the only exit from quarantine).
+
+        The re-arm is deliberately not a ``trust`` request with ``{"trust": "draft"}``: it is a
+        separate, explicit action (GR-028), so no client can lift a quarantine by walking the
+        ordinary promotion path. A skill that is not quarantined has nothing to re-arm → 409.
+        """
+        library = skill_library
+        if library is None:
+            return SkillActionResponse(
+                available=False, detail=_skills_unavailable(), skill=None
+            )
+        try:
+            entry = await asyncio.to_thread(library.rearm, name)
+        except UnknownSkill as exc:
+            raise HTTPException(
+                status_code=404, detail=f"the skill {name!r} does not exist"
+            ) from exc
+        except InvalidTrustTransition as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SkillLibraryUnavailable as exc:
+            return SkillActionResponse(available=False, detail=str(exc), skill=None)
+        return SkillActionResponse(available=True, detail=None, skill=_skill_model(entry))
+
+    @app.post("/skills/reveal", tags=["skills"])
+    async def skills_reveal() -> SkillRevealResponse:
+        """Open the skills folder in the file manager (the tab's "Open folder" button).
+
+        The folder is the one the sidecar computed, never a path from the request: this is the
+        person's own click in their own settings window, so it does not go through the capability
+        gate (it is not a tool call) and it cannot be pointed anywhere else.
+        """
+        library = skill_library
+        if library is None:
+            return SkillRevealResponse(
+                available=False, detail=_skills_unavailable(), path=None
+            )
+        try:
+            root = await asyncio.to_thread(library.reveal)
+        except SkillLibraryUnavailable as exc:
+            return SkillRevealResponse(available=False, detail=str(exc), path=None)
+        return SkillRevealResponse(available=True, detail=None, path=str(root))
 
     # ------------------------------------------------------------------ control
     #
