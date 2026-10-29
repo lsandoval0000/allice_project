@@ -34,6 +34,9 @@ nodes that produce them):
 ``task.done``        ``{taskId, ok, steps, refusals?}`` — the task ended; ``ok`` is false if it fell
                      short, and ``refusals`` appears only when the run carried on after a refusal
 ``task.error``       ``{taskId, detail}`` — the task ended without a result, and why
+``skill.proposal``   ``{proposalId, name, description, capabilities, diff, lint}`` — a finished task
+                     produced a candidate skill; the chat page draws it as a review card and the
+                     answer travels over HTTP (``POST /skills/proposals/{id}``), never on the bus
 
 The two ``permission.*`` names exist for the *announcement* only. The answer travels over HTTP
 (``POST /control/requests/{request_id}``), because the bus is fan-out with no reply channel: a
@@ -64,6 +67,7 @@ __all__ = [
     "REPLY_ERROR",
     "REPLY_MOOD",
     "REPLY_START",
+    "SKILL_PROPOSAL",
     "TASK_DONE",
     "TASK_ERROR",
     "TASK_STARTED",
@@ -89,6 +93,7 @@ __all__ = [
     "ReplyError",
     "ReplyMood",
     "ReplyStart",
+    "SkillProposal",
     "TaskDone",
     "TaskError",
     "TaskStarted",
@@ -139,6 +144,12 @@ TASK_STEP: Final = "task.step"
 TASK_DONE: Final = "task.done"
 TASK_ERROR: Final = "task.error"
 
+#: A candidate skill is ready for review (SP-7 node 4.2 d) — the sub-plan's **only** new name. The
+#: card it opens is decided over HTTP (``POST /skills/proposals/{id}``), for the same reason the
+#: permission pair is: the bus has no reply channel. No ``turnId``: a proposal is produced by a task
+#: that already finished, so it is not part of a chat turn and must not be decoded as one.
+SKILL_PROPOSAL: Final = "skill.proposal"
+
 EVENT_NAMES: Final[tuple[str, ...]] = (
     REPLY_START,
     REPLY_DELTA,
@@ -160,6 +171,7 @@ EVENT_NAMES: Final[tuple[str, ...]] = (
     TASK_STEP,
     TASK_DONE,
     TASK_ERROR,
+    SKILL_PROPOSAL,
 )
 
 #: ``loading`` is used while a model warms up in the background (voice models at boot).
@@ -405,6 +417,24 @@ class TaskError(TypedDict):
 
     taskId: str
     detail: str
+
+
+class SkillProposal(TypedDict):
+    """A finished task produced a candidate skill, and a person has to decide about it.
+
+    Six fields, each the card's own: the id every later request names, what the skill would be
+    called and do, the closed-nine capabilities it declares, the unified diff against nothing (new
+    files), and the lint findings as readable lines (empty when clean). The dry run is deliberately
+    *not* here — its verdict is a sentence, and the card reads it from ``GET /skills/proposals`` on
+    the same id, which is also how a card drawn after a restart learns the current status.
+    """
+
+    proposalId: str
+    name: str
+    description: str
+    capabilities: list[str]
+    diff: str
+    lint: list[str]
 
 
 @dataclass(frozen=True, slots=True)

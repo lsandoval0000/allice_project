@@ -69,6 +69,58 @@ export interface SkillRevealResult {
   readonly path: string | null;
 }
 
+/** The dry run's four-valued verdict plus `skipped` for an instructions-only proposal. */
+export type ProposalDryRunStatus = "ok" | "failed" | "timeout" | "violation" | "skipped";
+
+/** Where a proposal stands. Both decisions are terminal: a proposal is decided once. */
+export type ProposalStatus = "pending" | "accepted" | "dismissed";
+
+/** One proposal, as `GET /skills/proposals` reports it and the review card draws it. */
+export interface SkillProposal {
+  readonly proposalId: string;
+  readonly name: string;
+  readonly description: string;
+  readonly capabilities: readonly string[];
+  /** A unified diff of the files an accept would create; bounded by the sidecar. */
+  readonly diff: string;
+  /** One readable line per lint finding; empty when clean. */
+  readonly lint: readonly string[];
+  /** The dry run's verdict — the sentence the card shows under the lint warnings. */
+  readonly dryRun: { readonly status: ProposalDryRunStatus; readonly detail: string };
+  readonly status: ProposalStatus;
+}
+
+/** `GET /skills/proposals`: the review queue, newest first. */
+export interface ProposalsListing {
+  readonly available: boolean;
+  readonly detail: string | null;
+  readonly proposals: readonly SkillProposal[];
+}
+
+/** The commit an accept made, or the reason there is none (the skill is kept either way). */
+export interface ProposalCommit {
+  readonly ok: boolean;
+  readonly detail: string;
+}
+
+/**
+ * The outcome of one decision.
+ *
+ * `status` is the HTTP status when the sidecar answered at all, so the card can tell a 409 (already
+ * decided — terminal, never retry) from a 422 (the loader refused this attempt) without parsing the
+ * detail string. `skill` is the accepted skill, `git` the commit: `ok: false` on the commit is a
+ * successful accept whose history is missing.
+ */
+export interface ProposalDecision {
+  readonly ok: boolean;
+  readonly available: boolean;
+  readonly status: number | null;
+  readonly detail: string | null;
+  readonly proposal: SkillProposal | null;
+  readonly skill: Skill | null;
+  readonly git: ProposalCommit | null;
+}
+
 /**
  * The outcome of pressing Run Now.
  *
@@ -211,8 +263,14 @@ function url(path: string, port: number): string {
 }
 
 type Reply =
-  | { readonly ok: true; readonly value: unknown }
-  | { readonly ok: false; readonly detail: string; readonly available: boolean };
+  | { readonly ok: true; readonly value: unknown; readonly status: number }
+  | {
+      readonly ok: false;
+      readonly detail: string;
+      readonly available: boolean;
+      /** The HTTP status the sidecar answered with, or `null` when it never answered. */
+      readonly status: number | null;
+    };
 
 /** Read FastAPI's `{detail: …}` body, so a refused transition says why. */
 async function failureDetail(response: SkillsFetchResponse, path: string): Promise<string> {
@@ -232,17 +290,27 @@ async function request(path: string, init: SkillsFetchInit, deps: SkillsApiDeps)
   const fetchImpl = deps.fetch ?? defaultFetch;
   const port = await discover();
   if (port === null) {
-    return { ok: false, detail: OFFLINE_DETAIL, available: false };
+    return { ok: false, detail: OFFLINE_DETAIL, available: false, status: null };
   }
   try {
     const response = await fetchImpl(url(path, port), init);
     if (!response.ok) {
-      return { ok: false, detail: await failureDetail(response, path), available: true };
+      return {
+        ok: false,
+        detail: await failureDetail(response, path),
+        available: true,
+        status: response.status,
+      };
     }
-    return { ok: true, value: await response.json() };
+    return { ok: true, value: await response.json(), status: response.status };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    return { ok: false, detail: `the skills library did not answer (${detail})`, available: false };
+    return {
+      ok: false,
+      detail: `the skills library did not answer (${detail})`,
+      available: false,
+      status: null,
+    };
   }
 }
 
@@ -372,4 +440,160 @@ export async function runSkill(name: string, deps: SkillsApiDeps = {}): Promise<
     };
   }
   return { ok: true, available: true, detail: null, taskId, runner };
+}
+
+// ------------------------------------------------------------------ skill proposals (4.2)
+
+/** A list of strings from a payload; one bad entry is dropped rather than failing the reply. */
+function strings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+/**
+ * A proposal's status, with the recoverable fallback the trust parser uses.
+ *
+ * An unknown word reads as `pending`: the card then offers both buttons and the sidecar answers the
+ * one that is no longer allowed with a 409 it explains. Claiming `accepted` from a word this client
+ * does not know would hide a decision the person can still make.
+ */
+export function parseProposalStatus(value: unknown): ProposalStatus {
+  return value === "accepted" || value === "dismissed" ? value : "pending";
+}
+
+/**
+ * The dry run's verdict.
+ *
+ * An unknown status reads as `skipped` on purpose: that is the "nothing to run" answer, which
+ * under-states what happened instead of claiming a failed run the sidecar never reported. The
+ * sentence beside it is the sidecar's own, so nothing is invented.
+ */
+export function parseDryRunStatus(value: unknown): ProposalDryRunStatus {
+  switch (value) {
+    case "ok":
+    case "failed":
+    case "timeout":
+    case "violation":
+    case "skipped":
+      return value;
+    default:
+      return "skipped";
+  }
+}
+
+/** One proposal; `null` when the payload has no id, which is the one field every request names. */
+export function parseProposal(value: unknown): SkillProposal | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const proposalId = value.proposalId;
+  if (typeof proposalId !== "string" || proposalId.length === 0) {
+    return null;
+  }
+  const dryRun = isRecord(value.dryRun) ? value.dryRun : {};
+  return {
+    proposalId,
+    name: optionalText(value.name) ?? "",
+    description: optionalText(value.description) ?? "",
+    capabilities: strings(value.capabilities),
+    diff: optionalText(value.diff) ?? "",
+    lint: strings(value.lint),
+    dryRun: {
+      status: parseDryRunStatus(dryRun.status),
+      detail: optionalText(dryRun.detail) ?? "",
+    },
+    status: parseProposalStatus(value.status),
+  };
+}
+
+/** An empty review queue, used whenever the sidecar cannot answer. */
+export function unavailableProposals(detail: string): ProposalsListing {
+  return { available: false, detail, proposals: [] };
+}
+
+/** Validates `GET /skills/proposals`; never throws. */
+export function parseProposalsListing(value: unknown): ProposalsListing {
+  if (!isRecord(value)) {
+    return unavailableProposals("the proposals response was not an object");
+  }
+  const proposals: SkillProposal[] = [];
+  if (Array.isArray(value.proposals)) {
+    for (const entry of value.proposals) {
+      const proposal = parseProposal(entry);
+      if (proposal !== null) {
+        proposals.push(proposal);
+      }
+    }
+  }
+  return {
+    available: value.available === true,
+    detail: optionalText(value.detail),
+    proposals,
+  };
+}
+
+/** Loads the review queue; never rejects. */
+export async function loadProposals(deps: SkillsApiDeps = {}): Promise<ProposalsListing> {
+  const reply = await getJson(`${SKILLS_PREFIX}/proposals`, deps);
+  if (!reply.ok) {
+    return unavailableProposals(reply.detail);
+  }
+  return parseProposalsListing(reply.value);
+}
+
+/**
+ * Accepts or dismisses one proposal; never rejects.
+ *
+ * `accept` is not an idempotent retry: the sidecar answers a second one with a 409 whose body is
+ * the reason, and the card shows it and stops offering the button. `dismiss` writes nothing, so its
+ * success is the whole card's removal.
+ */
+export async function decideProposal(
+  proposalId: string,
+  decision: "accept" | "dismiss",
+  deps: SkillsApiDeps = {},
+): Promise<ProposalDecision> {
+  const reply = await postJson(
+    `${SKILLS_PREFIX}/proposals/${encodeURIComponent(proposalId)}`,
+    { decision },
+    deps,
+  );
+  if (!reply.ok) {
+    return {
+      ok: false,
+      available: reply.available,
+      status: reply.status,
+      detail: reply.detail,
+      proposal: null,
+      skill: null,
+      git: null,
+    };
+  }
+  const payload = isRecord(reply.value) ? reply.value : {};
+  const proposal = parseProposal(payload.proposal);
+  const skill = parseSkill(payload.skill);
+  const commit = isRecord(payload.git)
+    ? { ok: payload.git.ok === true, detail: optionalText(payload.git.detail) ?? "" }
+    : null;
+  if (payload.available !== true || proposal === null) {
+    return {
+      ok: false,
+      available: payload.available === true,
+      status: reply.status,
+      detail: optionalText(payload.detail) ?? "the skills library did not answer with the decision",
+      proposal,
+      skill,
+      git: commit,
+    };
+  }
+  return {
+    ok: true,
+    available: true,
+    status: reply.status,
+    detail: null,
+    proposal,
+    skill,
+    git: commit,
+  };
 }

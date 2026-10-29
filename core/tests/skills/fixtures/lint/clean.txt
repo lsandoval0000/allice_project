@@ -1,0 +1,14 @@
+"""A clean generated script: capability calls only, no secrets, no escapes, no deletions.
+
+Stored as ``.txt``: see ``secret.txt``. This one is the negative case — the linter must find
+nothing here, or every proposal would arrive with a warning nobody can act on.
+"""
+
+import allice_skill
+
+TITLE = "Save the note"
+
+
+def main() -> None:
+    windows = allice_skill.call("uia.list_windows")
+    allice_skill.call("uia.click", window=windows[0], control=TITLE)

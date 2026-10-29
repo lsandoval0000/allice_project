@@ -532,8 +532,11 @@ describe("the task renders in 2.4's panel (5.4 b)", () => {
     ]);
   });
 
-  it("adds no SSE event name: the allow-list is still 2.4's fourteen", () => {
-    expect(CHAT_EVENT_NAMES).toHaveLength(14);
+  it("adds no SSE name of its own: the allow-list still has exactly one proposal entry", () => {
+    // 2.4 shipped fourteen names; SP-7 node 4.2 appends exactly one (`skill.proposal`), and it is
+    // not a task/permission name — the panel's six are unchanged.
+    expect(CHAT_EVENT_NAMES).toHaveLength(15);
+    expect(CHAT_EVENT_NAMES.filter((name) => name === "skill.proposal")).toHaveLength(1);
     expect(
       CHAT_EVENT_NAMES.filter((name) => name.startsWith("task.") || name.startsWith("permission.")),
     ).toEqual([

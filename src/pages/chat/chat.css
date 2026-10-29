@@ -41,11 +41,11 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
-/* Four rows: header, the task panel (hidden until a control task runs), the only scrollable
-   region, composer. */
+/* Five rows: header, the task panel (hidden until a control task runs), the proposal cards
+   (hidden until a skill is proposed), the only scrollable region, composer. */
 .chat {
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
 }
 
 /* --- header ------------------------------------------------------------- */
@@ -297,6 +297,224 @@ body {
 
 .task-panel__footer[data-tone="error"] {
   color: #ffc0c8;
+}
+
+/* --- skill proposals (SP-7) --------------------------------------------- */
+
+/* A review card is a decision, not history: the slot sits above the conversation and scrolls on
+   its own when a task produces more than one candidate. */
+.proposal-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  padding: 10px 20px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  scrollbar-gutter: stable;
+}
+
+.proposal-cards[hidden] {
+  display: none;
+}
+
+.proposal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, var(--border));
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+  font-size: 12.5px;
+}
+
+.proposal-card__eyebrow {
+  margin: 0;
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.proposal-card__name {
+  margin: 0;
+  color: var(--text);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.proposal-card__description {
+  margin: 0;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.proposal-card__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 10px;
+  margin: 0;
+}
+
+.proposal-card__fact-label {
+  color: var(--text-muted);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.proposal-card__fact-value {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.proposal-card__capabilities,
+.proposal-card__lint {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.proposal-card__lint {
+  flex-direction: column;
+}
+
+.proposal-card__capability {
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 10.5px;
+}
+
+.proposal-card__empty,
+.proposal-card__clean {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.proposal-card__lint-item {
+  color: var(--warning);
+}
+
+.proposal-card__dry-run {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.proposal-card__dry-run[data-state="failed"],
+.proposal-card__dry-run[data-state="violation"],
+.proposal-card__dry-run[data-state="timeout"] {
+  color: #ffc0c8;
+}
+
+.proposal-card__dry-run[data-state="ok"] {
+  color: #9ece6a;
+}
+
+/* Collapsed by default: the diff is the evidence behind the button, not the headline. */
+.proposal-card__diff-summary {
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.proposal-card__diff-body {
+  max-height: 220px;
+  margin: 6px 0 0;
+  padding: 8px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.proposal-card__actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* The two actions are not the composer's Send button: they keep the button metrics but sit in
+   the card, so `grid-area` from `.button` would put them in the composer grid. */
+.proposal-card__action {
+  grid-area: auto;
+  padding: 6px 14px;
+  font-size: 12px;
+}
+
+.proposal-card__dismiss {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.proposal-card__dismiss:hover:not(:disabled) {
+  background: var(--border);
+}
+
+.proposal-card__action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.proposal-card__status {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.proposal-card__status:empty {
+  display: none;
+}
+
+.proposal-card__status[data-tone="ok"] {
+  color: #9ece6a;
+}
+
+.proposal-card__status[data-tone="error"] {
+  color: #ffc0c8;
+}
+
+.proposal-card__commit {
+  margin: 0;
+  color: var(--text-muted);
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.proposal-card__commit[data-tone="ok"] {
+  color: #9ece6a;
+}
+
+.proposal-card__commit[data-tone="warn"] {
+  color: var(--warning);
+}
+
+.proposal-card[data-status="accepted"] {
+  border-color: color-mix(in srgb, #9ece6a 38%, var(--border));
+}
+
+.proposal-card[data-status="decided"] {
+  opacity: 0.7;
 }
 
 /* --- message list ------------------------------------------------------- */

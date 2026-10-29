@@ -49,9 +49,9 @@ import logging
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
 from allice_core.agent import ModelProvider
 from allice_core.config import Settings, SettingsProvider
@@ -69,6 +69,7 @@ from allice_core.control.planner import (
     ControlDeps,
     GroundingBudgetExceeded,
     StepCounter,
+    StepRecord,
     UiaUnusableError,
     click_target_spec,
     default_registry,
@@ -82,6 +83,7 @@ from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import TASK_ERROR, TASK_STARTED, TaskError, TaskStarted
 from allice_core.llm.opencode import RoutedModel, build_model, has_subscription_key
 from allice_core.llm.resolver import ModelResolver
+from allice_core.skills.proposer import PROPOSAL_MIN_STEPS
 
 if TYPE_CHECKING:
     from allice_core.control.screen import MonitorRect
@@ -93,12 +95,14 @@ __all__ = [
     "GROUNDING_OFF_DETAIL",
     "MAX_DECIDED",
     "MAX_GROUNDING_CALLS",
+    "PROPOSAL_COOLDOWN_S",
     "UIA_BLOCKER_DETAIL",
     "ControlService",
     "ControlStatus",
     "GroundingState",
     "GroundingStatus",
     "PlannerStatus",
+    "ProposalGenerator",
     "ResolveOutcome",
     "TaskAccepted",
     "uia_available",
@@ -147,6 +151,15 @@ MAX_GROUNDING_CALLS: Final = 6
 
 #: The exact ``task.error`` detail an exhausted grounding budget produces (4.2 c's contract).
 GROUNDING_BUDGET_DETAIL: Final = "grounding budget exhausted"
+
+#: How long this process must wait between two skill proposals (SP-7 node 4.1 e). A constant rather
+#: than a setting: the trigger is a heuristic about noise, not a preference, and a knob for it would
+#: invite tuning against one person's task cadence. Ten minutes means a session of "open the notes
+#: app and save a file" produces at most one card, which is the point — a proposal worth reviewing
+#: is rare, and a card after every task is a card nobody reads. Counted per **process**, from the
+#: moment a proposal is *scheduled* (not finished), so a slow or failing generation cannot be
+#: retried in a tight loop either.
+PROPOSAL_COOLDOWN_S: Final = 600.0
 
 #: What the model is told — and what ``task.error`` says — when a window cannot be observed and
 #: there is no grounded fallback. It names UIA, because that is the mechanism that failed (4.1 d).
@@ -256,6 +269,22 @@ def uia_available() -> bool:
         return False
 
 
+class ProposalGenerator(Protocol):
+    """What the service needs from the skill proposer: one method, called off the task's path.
+
+    A protocol rather than the concrete :class:`~allice_core.skills.proposer.SkillProposer`, for the
+    same reason :class:`~allice_core.control.planner.ObservationPolicy` is one: the service must not
+    gain a dependency on a module that imports a model stack, and a test must be able to hand in a
+    proposer that *waits* — which is the only way to prove a slow generation cannot delay
+    ``task.done`` (node 4.1 e).
+
+    The return value is ``object`` because the service has nothing to do with it: node 4.2's card
+    reads the proposal from disk, and the hand-off is fire-and-forget by design.
+    """
+
+    async def propose(self, transcript: Sequence[StepRecord], task_summary: str) -> object: ...
+
+
 class ControlService:
     """Computer control as one collaborator: the switch, the gate, the tasks and their status.
 
@@ -281,6 +310,12 @@ class ControlService:
             ``build_model(ModelResolver().resolve("vision", settings))`` — read per call so a model
             change applies to the next request. Tests inject one that returns a ``FunctionModel``;
             nothing here downloads or loads a local model.
+        proposer: Where a **successful** task is offered for skill generation (node 4.1 e).
+            ``None`` — the default, and the only state the rest of the tree ships with — means
+            self-improvement is simply off. When one is wired, a task that ends ``ok`` hands it a
+            *copy* of its bounded transcript on a background task: the proposer cannot delay
+            ``task.done`` (already published by the planner) or the task's own cleanup, and nothing
+            it raises can reach the task. See :meth:`_propose` for the three trigger conditions.
     """
 
     def __init__(
@@ -294,6 +329,7 @@ class ControlService:
         model_provider: ModelProvider | None = None,
         registry: Registry | None = None,
         vision_provider: Callable[[], RoutedModel] | None = None,
+        proposer: ProposalGenerator | None = None,
     ) -> None:
         self._settings = settings
         self._bus = bus
@@ -319,6 +355,12 @@ class ControlService:
         self._grounding_rejection: str | None = None
         # The number of vision requests this process has made — the number 4.3 reads back.
         self._grounding_calls = 0
+        # The skill proposer (node 4.1), or None: self-improvement is off unless it is wired.
+        self._proposer = proposer
+        # The proposal hand-offs in flight, kept so shutdown can cancel them and a test can await.
+        self._proposal_tasks: set[asyncio.Task[None]] = set()
+        # When the last proposal was *scheduled* (monotonic), for PROPOSAL_COOLDOWN_S.
+        self._last_proposal_at: float | None = None
         self._closed = False
 
     # ------------------------------------------------------------------ availability
@@ -413,6 +455,17 @@ class ControlService:
         it — :meth:`aclose` and :meth:`cancel` are the only supported ways to stop a task.
         """
         return self._pending_tasks
+
+    @property
+    def proposal_tasks(self) -> set[asyncio.Task[None]]:
+        """The live skill-proposal hand-offs, oldest first by creation.
+
+        Separate from :attr:`pending_tasks` on purpose: a proposal is **not** a task. It starts
+        after the task ended, it publishes nothing, and stopping the sidecar must not be reported
+        as cancelling a person's work. A test that wants to wait for the proposal (rather than
+        prove it does not block) gathers this set.
+        """
+        return self._proposal_tasks
 
     async def start_task(self, text: str) -> TaskAccepted:
         """Announce and start one task; never raises and never guesses.
@@ -784,6 +837,13 @@ class ControlService:
             running.task.cancel()
         if self._pending_tasks:
             await asyncio.gather(*tuple(self._pending_tasks), return_exceptions=True)
+        # A proposal is a background write, not a person's work: it is cancelled and awaited so the
+        # process does not exit mid-rename with a stray staging folder, and nothing it was doing can
+        # be mistaken for a task that had to be stopped.
+        for proposal in tuple(self._proposal_tasks):
+            proposal.cancel()
+        if self._proposal_tasks:
+            await asyncio.gather(*tuple(self._proposal_tasks), return_exceptions=True)
         await self._gate.aclose()
         self._grounding.clear()
 
@@ -820,7 +880,84 @@ class ControlService:
             cancel=cancel,
             steps=StepCounter(),
         )
-        await run_task(deps, routed, text=text, gate=self._gate, service=self)
+        outcome = await run_task(deps, routed, text=text, gate=self._gate, service=self)
+        if outcome is not None and outcome.ok:
+            # The hand-off is last and it does not await: `task.done` is already on the bus (the
+            # planner published it), so a proposer cannot delay it, delay the task's own cleanup, or
+            # reach the terminal events with a failure of its own.
+            self._propose(outcome.summary, list(deps.transcript))
+
+    # ------------------------------------------------------------------ the proposal hand-off
+
+    def _propose(self, task_summary: str, transcript: Sequence[StepRecord]) -> None:
+        """Offer a finished, successful task to the proposer — if this process may propose now.
+
+        Node 4.1 (e) names three conditions, and all three are here rather than inside the proposer
+        because two of them are facts about *this process*:
+
+        1. the task recorded at least :data:`~allice_core.skills.proposer.PROPOSAL_MIN_STEPS`
+           steps: two steps is a click and a keystroke, not a procedure;
+        2. no proposal was scheduled in the last :data:`PROPOSAL_COOLDOWN_S` seconds — the clock
+           starts when the proposal is **scheduled**, so a failing generation is not retried at task
+           cadence;
+        3. (checked by the proposer, after generation) the generated name is not already a skill.
+
+        Nothing here raises and nothing here awaits: the caller is the task coroutine, whose last
+        act must be to return.
+        """
+        proposer = self._proposer
+        if proposer is None:
+            return
+        if len(transcript) < PROPOSAL_MIN_STEPS:
+            logger.debug(
+                "no skill proposal for %r: %d step(s) recorded, below %d",
+                task_summary,
+                len(transcript),
+                PROPOSAL_MIN_STEPS,
+            )
+            return
+        now = time.monotonic()
+        if (
+            self._last_proposal_at is not None
+            and now - self._last_proposal_at < PROPOSAL_COOLDOWN_S
+        ):
+            logger.debug(
+                "no skill proposal for %r: one was scheduled less than %g s ago",
+                task_summary,
+                PROPOSAL_COOLDOWN_S,
+            )
+            return
+        self._last_proposal_at = now
+        task = asyncio.create_task(
+            self._let_propose(proposer, task_summary, tuple(transcript)),
+            name="control-skill-proposal",
+        )
+        self._proposal_tasks.add(task)
+        task.add_done_callback(self._proposal_tasks.discard)
+
+    async def _let_propose(
+        self,
+        proposer: ProposalGenerator,
+        task_summary: str,
+        transcript: tuple[StepRecord, ...],
+    ) -> None:
+        """Run one proposal and swallow everything: a background job may not surface anywhere.
+
+        ``CancelledError`` is re-raised (a shutdown is a shutdown, and swallowing it would leave a
+        task that looks finished); every other exception is a log line. A proposal that fails is a
+        card that never appears — never a broken task panel and never a traceback in the sidecar's
+        log without a name attached.
+        """
+        try:
+            await proposer.propose(transcript, task_summary)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "the skill proposal for %r failed, and nothing was written: %s",
+                task_summary,
+                describe_failure(exc),
+            )
 
     def _finished(self, task: asyncio.Task[None]) -> None:
         """Forget a finished task and surface a bug in it (the planner reports its own failures)."""

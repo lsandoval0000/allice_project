@@ -1,0 +1,12 @@
+"""A generated script that handed a string to a shell instead of using a capability.
+
+Stored as ``.txt``: see ``secret.txt``. The ``shell-escape`` rule must catch the ``os.popen`` call —
+the ``import os`` line above it must not be a finding, or every script that touches ``os`` would
+arrive flagged.
+"""
+
+import os
+
+
+def list_files(folder: str) -> str:
+    return os.popen(f"dir {folder}").read()

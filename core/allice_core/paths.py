@@ -22,10 +22,12 @@ from typing import Final
 __all__ = [
     "DATA_DIR_ENV",
     "DB_FILE_NAME",
+    "PROPOSALS_DIR_NAME",
     "SKILLS_DIR_NAME",
     "app_base",
     "data_dir",
     "db_path",
+    "proposals_dir",
     "skills_dir",
 ]
 
@@ -37,6 +39,9 @@ DB_FILE_NAME: Final = "allice.db"
 
 #: Folder under the data home that holds the skill library (one folder per skill).
 SKILLS_DIR_NAME: Final = "skills"
+
+#: Folder under the data home that holds generated-but-unaccepted proposals (SP-7 node 4.1).
+PROPOSALS_DIR_NAME: Final = "proposals"
 
 
 def app_base() -> Path:
@@ -75,3 +80,17 @@ def skills_dir() -> Path:
     accepted skill.
     """
     return data_dir() / SKILLS_DIR_NAME
+
+
+def proposals_dir() -> Path:
+    """Where generated skill proposals wait for review (``<data home>/proposals``).
+
+    Deliberately a **sibling** of :func:`skills_dir`, never a folder inside it: a proposal is a
+    candidate, and anything under the library root would be scanned, listed and (once trusted)
+    runnable before a person ever looked at it. Each proposal owns one hex-named folder with the
+    ``SKILL.md``/script it would become, so accepting one is a move rather than a rewrite.
+
+    Computed, never created — the same rule as the library root: a person who has never had a
+    proposal must not find an empty folder in ``%APPDATA%`` because they opened a settings tab.
+    """
+    return data_dir() / PROPOSALS_DIR_NAME

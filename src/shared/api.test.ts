@@ -773,6 +773,82 @@ describe("control-channel events", () => {
   });
 });
 
+/**
+ * The skill-proposal channel (SP-7 node 4.2).
+ *
+ * The frame is pushed through the whole transport — allow-list, decoder, handler — with an injected
+ * `fetch`. It has **no `turnId` at all**, which is the point: a name that is listed but not decoded,
+ * or decoded *below* the chat wire's guard, cannot reach its handler here.
+ */
+describe("skill.proposal frames", () => {
+  const FRAME = {
+    proposalId: "3027e194c7ecc1924ecede6af20912df",
+    name: "note-writer",
+    description: "Write the clipboard into a Notepad window and save it.",
+    capabilities: ["uia.act"],
+    diff: "--- /dev/null\n+++ b/note-writer/SKILL.md\n@@ -0,0 +1,3 @@\n+---\n",
+    lint: ["secret: a credential-looking literal (scripts/main.py:3)"],
+  } as const;
+
+  it("is in the chat allow-list exactly once", () => {
+    expect(CHAT_EVENT_NAMES.filter((name) => name === "skill.proposal")).toHaveLength(1);
+    expect(CHAT_EVENT_NAMES).toHaveLength(15);
+  });
+
+  it("decodes a frame with no turnId, above the chat guard, into its handler", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    // Typed, so a payload the interface does not declare fails `tsc` as well as the runtime test.
+    const seen: Partial<ChatEventPayloads> = {};
+    test.client.on("skill.proposal", (payload) => {
+      seen["skill.proposal"] = payload;
+    });
+
+    await test.client.connect();
+    stream.push(eventFrame("skill.proposal", FRAME));
+
+    await until(() => seen["skill.proposal"] !== undefined, "the proposal frame");
+    expect(seen["skill.proposal"]).toEqual(FRAME);
+    test.client.disconnect();
+  });
+
+  it("drops a malformed frame instead of drawing half a card", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    const seen: string[] = [];
+    test.client.on("skill.proposal", (payload) => {
+      seen.push(payload.proposalId);
+    });
+
+    await test.client.connect();
+    // No id: every decision names it, so the card could not be answered.
+    stream.push(eventFrame("skill.proposal", { ...FRAME, proposalId: "" }));
+    // A lint entry that is not a string would be inserted as text the card cannot show.
+    stream.push(eventFrame("skill.proposal", { ...FRAME, lint: ["ok", 3] }));
+    // `diff` missing entirely.
+    stream.push(eventFrame("skill.proposal", { ...FRAME, diff: undefined }));
+    // A chat-shaped frame with a turnId does not become a proposal either.
+    stream.push(eventFrame("skill.proposal", { ...FRAME, turnId: "turn-1", proposalId: "" }));
+
+    await flush();
+    await flush();
+    expect(seen).toEqual([]);
+
+    stream.push(eventFrame("skill.proposal", FRAME));
+    await until(() => seen.length === 1, "the valid proposal frame");
+    expect(seen).toEqual([FRAME.proposalId]);
+    test.client.disconnect();
+  });
+});
+
 describe("createControlClient", () => {
   interface ControlCall {
     readonly url: string;

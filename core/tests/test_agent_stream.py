@@ -30,6 +30,8 @@ from allice_core.agent import (
     SYSTEM_PROMPT,
     ChatAgent,
     ChatMessage,
+    SkillReply,
+    SkillRouter,
     TurnMemory,
     TurnModality,
     routing_model_provider,
@@ -77,10 +79,14 @@ async def _run(
     model_id: str = "glm-5.3-flash",
     memory: TurnMemory | None = None,
     modality: TurnModality = "chat",
+    skill_router: SkillRouter | None = None,
 ) -> list[Event]:
     bus = EventBus()
     agent = ChatAgent(
-        bus, model_provider=lambda _modality: _routed(model, model_id), memory=memory
+        bus,
+        model_provider=lambda _modality: _routed(model, model_id),
+        memory=memory,
+        skill_router=skill_router,
     )
     with bus.subscribe() as queue:
         await agent.run_turn("turn-1", message, history, modality=modality)
@@ -526,4 +532,137 @@ async def test_the_injected_block_is_what_the_model_receives_as_instructions(
     await _run(_scripted(["Vale. [mood:neutral:0.1]"]), memory=SentinelMemory())
 
     assert recorded == [SYSTEM_PROMPT + SENTINEL_BLOCK]
+
+
+# ------------------------------------------------------------------- skill routing (node 3.1)
+
+SKILL_LINE = "Running the skill note-writer. Its progress is in the task panel."
+
+
+def _route(text: str = SKILL_LINE) -> SkillRouter:
+    """A router that always matches: the cheap end of the seam, for the event-shape tests."""
+
+    async def router(_message: str, _turn_id: str) -> SkillReply | None:
+        return SkillReply(skill="note-writer", text=text)
+
+    return router
+
+
+async def test_a_skill_route_answers_the_turn_without_preparing_a_model() -> None:
+    """One delta, one done, on the turn id — and the model provider is never asked for a model."""
+    bus = EventBus()
+    memory = RecordingMemory()
+    prepared: list[str] = []
+    asked: list[tuple[str, str]] = []
+
+    async def router(message: str, turn_id: str) -> SkillReply | None:
+        asked.append((message, turn_id))
+        return SkillReply(skill="note-writer", text=SKILL_LINE)
+
+    def provide(modality: Modality) -> RoutedModel:
+        prepared.append(modality)
+        return _routed(_scripted(["unused [mood:neutral:0.0]"]))
+
+    agent = ChatAgent(bus, model_provider=provide, memory=memory, skill_router=router)
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "write this down")
+        events = _drain(queue)
+
+    assert _names(events) == [REPLY_DELTA, REPLY_DONE]
+    assert dict(events[0].payload) == {"turnId": "turn-1", "text": SKILL_LINE}
+    assert dict(events[1].payload) == {"turnId": "turn-1"}
+    assert asked == [("write this down", "turn-1")]
+    assert prepared == []
+    # The assistant row is written by the same ``finally`` as a model turn, with the line the
+    # person actually read and no mood (no model meant no mood tag to resolve).
+    assert memory.calls == ["user", "assistant"]
+    assert memory.assistants == [("turn-1", SKILL_LINE, "chat", "ok", None)]
+
+
+async def test_a_skill_route_also_answers_voice_turns() -> None:
+    """No modality gate: the voice loop calls ``run_turn`` too, and the pipeline is identical."""
+    memory = RecordingMemory()
+
+    events = await _run(
+        _scripted(["unused [mood:neutral:0.0]"]),
+        message="write this down",
+        memory=memory,
+        modality="voice",
+        skill_router=_route(),
+    )
+
+    assert _names(events) == [REPLY_DELTA, REPLY_DONE]
+    assert memory.users == [("turn-1", "write this down", "voice")]
+    assert memory.assistants == [("turn-1", SKILL_LINE, "voice", "ok", None)]
+
+
+async def test_a_router_that_declines_leaves_the_turn_to_the_model() -> None:
+    """A miss is not a special case: the reply is the model's, event for event."""
+    seen: list[tuple[str, str]] = []
+
+    async def router(message: str, turn_id: str) -> SkillReply | None:
+        seen.append((message, turn_id))
+        return None
+
+    events = await _run(
+        _scripted(["Hola desde el modelo. ", "[mood:neutral:0.1]"]), skill_router=router
+    )
+
+    assert _names(events) == [REPLY_START, BACKEND_STATUS, REPLY_DELTA, REPLY_DONE, REPLY_MOOD]
+    deltas = "".join(str(event.payload["text"]) for event in events if event.name == REPLY_DELTA)
+    assert deltas == "Hola desde el modelo. "
+    assert seen == [("hola", "turn-1")]
+
+
+async def test_a_broken_router_leaves_the_reply_byte_identical() -> None:
+    """The router is advisory: a failure is a reason to answer with the model, not to fail."""
+    baseline = await _run(_scripted(["Hola. ", "[mood:happy:0.5]"]))
+
+    async def router(_message: str, _turn_id: str) -> SkillReply | None:
+        raise RuntimeError("the index is on fire")
+
+    with_router = await _run(_scripted(["Hola. ", "[mood:happy:0.5]"]), skill_router=router)
+
+    assert _names(with_router) == _names(baseline)
+    assert [dict(event.payload) for event in with_router] == [
+        dict(event.payload) for event in baseline
+    ]
+
+
+async def test_a_skill_route_never_swallows_cancellation() -> None:
+    """A barge-in while routing is still a barge-in: labelled, persisted, and nothing published."""
+    bus = EventBus()
+    memory = RecordingMemory()
+    entered = asyncio.Event()
+    release = asyncio.Event()  # never set: the turn is parked inside the router
+
+    async def router(_message: str, _turn_id: str) -> SkillReply | None:
+        entered.set()
+        await release.wait()
+        return SkillReply(skill="note-writer", text="must never be published")
+
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(_scripted(["unused"])),
+        memory=memory,
+        skill_router=router,
+    )
+    with bus.subscribe() as queue:
+        task = asyncio.create_task(agent.run_turn("turn-1", "write this down"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        after_cancel = _drain(queue)
+
+    assert after_cancel == []
+    assert memory.calls == ["user", "assistant"]
+    assert memory.assistants == [("turn-1", "", "chat", "cancelled", None)]
+
+
+def test_the_skill_router_is_optional_and_defaults_to_absent() -> None:
+    agent = ChatAgent(EventBus(), model_provider=lambda _modality: _routed(_scripted(["hi"])))
+
+    assert agent.skill_router is None
+
 

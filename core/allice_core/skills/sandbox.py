@@ -42,6 +42,16 @@ The parent owns three things the child cannot do itself:
    ``taskkill /T /F /PID`` runs as well when that verification fails (and off Windows, where the job
    is inert).
 
+**The dry run (node 4.1 c).** ``run(..., dry_run=True)`` launches the same child, with the same
+clock, the same write guard and the same kill, and answers every capability request from
+:func:`_dry_dispatch` — ``{"dry_run": True}`` — instead of the caller's dispatcher. No gate is
+asked, no tool runs, no audit row is written, and the caller's dispatcher is never called (the
+substitution happens here, not in the caller, so it cannot be bypassed). The script still executes,
+which is the whole point: a generated proposal's syntax error, crash or loop surfaces before a
+person is asked to review it, while nothing it asks for can happen. ``allowed_tools`` is not
+enforced in a dry run because it exists to police a dispatcher and there is none; the real run
+(branch 2) enforces it.
+
 Why there is no suspend/resume dance: the child announces itself with one ``{"type":"ready"}`` frame
 carrying its own ``os.getpid()``, then blocks on the host's ``{"type":"start"}`` line before
 :func:`runpy.run_path` executes a single line of skill code. The host puts the launched process
@@ -205,6 +215,10 @@ class SandboxResult:
     a stripped ``os`` name, a blocked import — **including the refusals the script caught and
     carried on past**. That count exists because a caught refusal is otherwise invisible: the run
     ends ``ok`` with an empty trail, which reads exactly like a clean run (node 2.2 f).
+
+    ``dry_run`` says whether the calls were answered by the stub instead of the caller's dispatcher
+    (node 4.1 c). It is on the result, and not only on the call that asked for it, so a stored
+    verdict can never be mistaken for evidence that a real tool ran.
     """
 
     status: SandboxStatus
@@ -225,6 +239,8 @@ class SandboxResult:
     stderr_tail: str
     #: Refusals the child raised on its own (caught or not), read from its terminal frame.
     refusals: int = 0
+    #: Whether every capability request was answered by the dry-run stub rather than dispatched.
+    dry_run: bool = False
 
     @property
     def ok(self) -> bool:
@@ -428,6 +444,7 @@ class Sandbox:
         timeout_s: float | None = None,
         workspace: Path | None = None,
         allowed_paths: Collection[Path] = (),
+        dry_run: bool = False,
     ) -> SandboxResult:
         """Run ``skill.entry`` once and return what happened.
 
@@ -435,7 +452,7 @@ class Sandbox:
             skill: The loaded skill; ``entry`` must exist and ``timeout_s`` is the skill's bound.
             allowed_tools: Tool *names* the caller is willing to serve (not capabilities — the
                 runner maps capability → tool through its registry). A name outside this set is a
-                protocol violation.
+                protocol violation. Not consulted in a dry run (see ``dry_run``).
             dispatch: The caller's gate + dispatch step. The sandbox never performs it itself.
             timeout_s: Overrides the skill's declared bound (tests use a short one).
             workspace: Where the child runs. When omitted a temp folder is created and removed;
@@ -443,6 +460,14 @@ class Sandbox:
             allowed_paths: Folders the skill declared in ``allowed_paths``. They are sent to the
                 child, whose audit hook allows writes there (and inside the workspace) and refuses
                 them everywhere else. Empty means "the workspace only".
+            dry_run: Execute the child with every capability request answered by an internal stub
+                (``{"dry_run": True}``) instead of ``dispatch`` — no gate, no tool, no audit row,
+                and the caller's dispatcher is never called (node 4.1 c). The child still runs, the
+                write guard is still installed and the clock still applies, which is the point: a
+                syntax error, a crash or a loop in a generated script surfaces without the script
+                being able to do anything. ``allowed_tools`` is deliberately **not** enforced here:
+                it exists to police a dispatcher, and in a dry run there is none. The real run
+                (node 2.2) enforces it, and the declaration is what a person reviews.
 
         Raises:
             ValueError: ``timeout_s`` is zero or negative — a programming error, not a skill's.
@@ -530,7 +555,10 @@ class Sandbox:
                 await _send(process, _start_frame(workspace_path, allowed_roots))
                 async with asyncio.timeout(effective_timeout):
                     status, reason, quarantine, refusals = await self._serve(
-                        process, dispatch, frozenset(allowed_tools), calls
+                        process,
+                        _dry_dispatch if dry_run else dispatch,
+                        None if dry_run else frozenset(allowed_tools),
+                        calls,
                     )
             except TimeoutError:
                 timed_out = True
@@ -571,13 +599,14 @@ class Sandbox:
             calls=tuple(calls),
             stderr_tail=stderr_tail,
             refusals=refusals,
+            dry_run=dry_run,
         )
 
     async def _serve(
         self,
         process: asyncio.subprocess.Process,
         dispatch: Dispatcher,
-        allowed_tools: frozenset[str],
+        allowed_tools: frozenset[str] | None,
         calls: list[CapCall],
     ) -> tuple[SandboxStatus, str, bool, int]:
         """Read the child's frames until ``done``, ``error`` or EOF; answer each ``cap``.
@@ -585,6 +614,9 @@ class Sandbox:
         Returns the status, the reason, whether quarantine is recommended, and how many refusals the
         child reported in its terminal frame (its own ``SandboxViolation`` count, which is the only
         trace a script that *caught* a refusal leaves behind).
+
+        ``allowed_tools`` is ``None`` in a dry run: there is no dispatcher to police, so the stub
+        answers every name and the script's own declarations are left to the reviewer.
         """
         if process.stdin is None:  # pragma: no cover - stdin is a pipe by construction
             raise _ChannelClosed("the sandbox child has no stdio pipes")
@@ -622,7 +654,7 @@ class Sandbox:
                 raise _ProtocolViolation(
                     f"the capability request for {tool!r} carried 'args' that are not an object"
                 )
-            if tool not in allowed_tools:
+            if allowed_tools is not None and tool not in allowed_tools:
                 raise _ProtocolViolation(
                     f"the skill asked for {tool!r}, which is not in the tools it declared "
                     f"({', '.join(sorted(allowed_tools)) or 'none'})"
@@ -752,6 +784,22 @@ async def _dispatch(
     if not isinstance(cast(object, reply), CapReply):  # the protocol is typed; fail safe anyway
         return CapReply(ok=False, reason=f"the dispatcher returned {type(reply).__name__}")
     return reply
+
+
+async def _dry_dispatch(tool: str, args: Mapping[str, object]) -> CapReply:
+    """The dry run's dispatcher: answer a capability request without a gate, a tool or an audit row.
+
+    Node 4.1 (c). It exists **inside the sandbox** rather than as a stub the proposer passes for one
+    reason: "a dry run cannot reach a real tool" then holds by construction, whatever a caller hands
+    in. The shape is the contract — ``{"dry_run": True}`` — so a generated script can tell a stub
+    from a real answer, and a script that insists on real data fails the dry run instead of
+    pretending it ran.
+
+    Deliberately silent in the audit trail: a dry run is not an action, so it must not leave a row
+    that a person later reads as one.
+    """
+    logger.debug("dry run: %s(%s) answered without dispatching", tool, sorted(args))
+    return CapReply(ok=True, data={"dry_run": True})
 
 
 async def _drain(stream: asyncio.StreamReader | None) -> str:

@@ -51,14 +51,18 @@ from allice_core.control.planner import (
     MAX_OBSERVATION_CHARS,
     MAX_TASK_REFUSALS,
     MAX_TASK_STEPS,
+    MAX_TRANSCRIPT_STEPS,
     ControlDeps,
     StepCounter,
+    StepRecord,
     TaskOutcome,
+    append_step,
     build_agent,
     click_target_spec,
     default_registry,
     run_task,
 )
+from allice_core.control.redact import MASKED
 from allice_core.control.registry import (
     Observation,
     Registry,
@@ -2588,3 +2592,250 @@ async def test_a_rejected_image_is_remembered_for_the_session_and_never_asked_tw
     assert [row["outcome"] for row in grounding_rows] == ["unavailable"]
     assert grounding_rows[0]["capabilities"] == ["screen.capture"]
 
+
+# --------------------------------------------------------------------------- SP-7 node 4.1
+#
+# The transcript and the hand-off. Two of these tests drive the *planner* directly (a
+# ``ControlDeps`` built by the same ``Rig`` the rest of this module uses), because the thing under
+# test is what one tool call records; the others drive ``ControlService.start_task`` end to end,
+# because the hand-off is a fact about a *finished task*, and a hand-built deps object would prove a
+# path production never takes.
+
+
+class RecordingProposer:
+    """The service's proposal seam: what it was handed, and a gate that can park it.
+
+    Structural on purpose — the service depends on
+    :class:`~allice_core.control.service.ProposalGenerator`, so a test can hand in something that
+    *waits*, which is the only way to show that a slow generation cannot delay ``task.done``.
+    """
+
+    def __init__(self, *, release: asyncio.Event | None = None) -> None:
+        self.calls: list[tuple[int, str]] = []
+        self.transcripts: list[tuple[StepRecord, ...]] = []
+        self.started = asyncio.Event()
+        self._release = release
+
+    async def propose(self, transcript: Sequence[StepRecord], task_summary: str) -> None:
+        self.transcripts.append(tuple(transcript))
+        self.calls.append((len(transcript), task_summary))
+        self.started.set()
+        if self._release is not None:
+            await self._release.wait()
+
+
+#: A three-step plan that succeeds: look, act, look again — the shape a transcript needs to exist.
+WORKING_PLAN: tuple[ModelResponse, ...] = (
+    _call("uia.read_tree", {"window": "Notepad"}),
+    _call("uia.click", {"window": "Notepad", "control": "Save"}),
+    _call("uia.read_tree", {"window": "Save As"}),
+)
+
+
+def _proposing_control(
+    rig: Rig,
+    responses: Sequence[ModelResponse],
+    bus: EventBus,
+    proposer: RecordingProposer,
+) -> ControlService:
+    """The rig's collaborators plus a per-task script and the recording proposer.
+
+    A **fresh** ``FunctionModel`` per task (the provider is called once per run), so a test that
+    starts three tasks does not have to pad one script through all of them.
+    """
+    return ControlService(
+        rig.provider,
+        bus=bus,
+        gate=rig.gate,
+        audit=rig.audit,
+        registry=rig.registry,
+        timeout=1.0,
+        model_provider=lambda _modality: _routed(_scripted(responses)),
+        proposer=proposer,
+    )
+
+
+async def _drain_proposals(control: ControlService) -> None:
+    """Wait for every skill proposal the service handed off."""
+    tasks = tuple(control.proposal_tasks)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_the_transcript_records_each_dispatched_step(tmp_path: Path) -> None:
+    """4.1 (d): one record per step, beside the audit row, in the task's own numbering."""
+    rig = _rig(tmp_path)
+    deps = rig.deps()
+    model = _scripted(
+        [
+            _call("uia.read_tree", {"window": "Notepad"}),
+            _call("uia.click", {"window": "Notepad", "control": "Save"}),
+            _final("saved", True),
+        ]
+    )
+
+    outcome = await run_task(
+        deps, _routed(model), text="guarda una nota", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome is not None and outcome.ok is True
+    assert [record.tool for record in deps.transcript] == ["uia.read_tree", "uia.click"]
+    assert [record.index for record in deps.transcript] == [1, 2]
+    assert deps.transcript[0].target == "window=Notepad"
+    assert deps.transcript[0].status == "ok"
+    assert deps.transcript[1].args == {"window": "Notepad", "control": "Save"}
+    # The task's own step numbers, so a transcript lines up with the audit trail (which writes two
+    # rows per call — the gate's decision, then the outcome — both under the same step).
+    assert {row["step"] for row in rig.rows()} == {1, 2}
+
+
+async def test_the_transcript_never_carries_the_typed_text(tmp_path: Path) -> None:
+    """4.1 (d): a transcript is prompt material, so it reuses the audit's masking."""
+
+    async def set_text(window: str, control: str, text: str) -> Observation:
+        return Observation(status="ok", summary=f"wrote into {control}")
+
+    registry = Registry()
+    registry.register(
+        ToolSpec(
+            name="uia.set_text",
+            description="Write text into a control.",
+            capabilities=frozenset({"uia.act"}),
+            callable=set_text,
+        )
+    )
+    rig = _rig(tmp_path, registry=registry)
+    deps = rig.deps()
+    model = _scripted(
+        [
+            _call("uia.set_text", {"window": "Login", "control": "Password", "text": "hunter2"}),
+            _final("typed", True),
+        ]
+    )
+
+    await run_task(
+        deps, _routed(model), text="escribe la contrasena", gate=rig.gate, service=rig.service
+    )
+
+    record = deps.transcript[0]
+    assert record.args["text"] == MASKED
+    assert record.args["textLength"] == len("hunter2")
+    assert "hunter2" not in json.dumps(dict(record.args))
+    # The panel-safe target skips a masked key entirely: the secret never reaches a prompt either.
+    assert record.target == "window=Login control=Password"
+    assert "hunter2" not in record.target
+
+
+def test_the_transcript_is_a_ring_of_the_newest_forty_steps() -> None:
+    """4.1 (d): the cap is a ring — the oldest step is dropped, never the newest."""
+    transcript: list[StepRecord] = []
+
+    for index in range(1, 46):
+        append_step(
+            transcript,
+            StepRecord(index=index, tool="uia.read_tree", target="x", status="ok"),
+        )
+
+    assert MAX_TRANSCRIPT_STEPS == 40
+    assert len(transcript) == MAX_TRANSCRIPT_STEPS
+    assert transcript[0].index == 6  # steps 1-5 were dropped
+    assert transcript[-1].index == 45  # the end of the task is what a proposal needs
+
+
+async def test_a_task_that_did_not_reach_its_goal_proposes_nothing(tmp_path: Path) -> None:
+    """4.1 (e): only ``ok=True`` is worth learning from; a blocked task teaches the wrong skill."""
+    bus = EventBus()
+    proposer = RecordingProposer()
+    rig = _rig(tmp_path)
+    control = _proposing_control(
+        rig, [*WORKING_PLAN, _final("could not save it", False)], bus, proposer
+    )
+
+    accepted = await control.start_task("guarda una nota")
+    assert accepted.task_id is not None, accepted.detail
+    await _finish(control)
+    await asyncio.sleep(0)
+    await _drain_proposals(control)
+
+    assert proposer.calls == []
+
+
+async def test_a_successful_task_hands_the_transcript_to_the_proposer(tmp_path: Path) -> None:
+    """4.1 (e): the copy a proposer gets is the task's own transcript, in order."""
+    bus = EventBus()
+    proposer = RecordingProposer()
+    rig = _rig(tmp_path)
+    control = _proposing_control(
+        rig, [*WORKING_PLAN, _final("saved the note", True)], bus, proposer
+    )
+
+    accepted = await control.start_task("guarda una nota")
+    assert accepted.task_id is not None, accepted.detail
+    await _finish(control)
+    await _drain_proposals(control)
+
+    assert proposer.calls == [(3, "saved the note")]
+    handed = proposer.transcripts[0]
+    assert [record.tool for record in handed] == [
+        "uia.read_tree",
+        "uia.click",
+        "uia.read_tree",
+    ]
+    assert [record.index for record in handed] == [1, 2, 3]
+
+
+async def test_a_parked_proposal_cannot_delay_task_done(tmp_path: Path) -> None:
+    """4.1 (e): the hand-off is a background task, so ``task.done`` is already on the bus."""
+    bus = EventBus()
+    release = asyncio.Event()
+    proposer = RecordingProposer(release=release)
+    rig = _rig(tmp_path)
+    control = _proposing_control(
+        rig, [*WORKING_PLAN, _final("saved the note", True)], bus, proposer
+    )
+
+    with bus.subscribe() as queue:
+        accepted = await control.start_task("guarda una nota")
+        assert accepted.task_id is not None, accepted.detail
+        # The task's own coroutine ends here — while the proposer is still parked below.
+        await _finish(control)
+        await asyncio.wait_for(proposer.started.wait(), 2.0)
+        events = _drain(queue)
+
+    assert [event.name for event in events][-1] == TASK_DONE
+    assert release.is_set() is False
+    assert len(control.proposal_tasks) == 1
+    assert control.in_flight == ()
+
+    release.set()
+    await _drain_proposals(control)
+    assert proposer.calls == [(3, "saved the note")]
+
+
+async def test_only_one_proposal_per_cooldown_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.1 (e): a proposal every task would be noise, so the process has a cool-down."""
+    bus = EventBus()
+    proposer = RecordingProposer()
+    rig = _rig(tmp_path)
+    control = _proposing_control(
+        rig, [*WORKING_PLAN, _final("saved the note", True)], bus, proposer
+    )
+
+    for _ in range(2):
+        accepted = await control.start_task("guarda una nota")
+        assert accepted.task_id is not None, accepted.detail
+        await _finish(control)
+        await _drain_proposals(control)
+
+    assert len(proposer.calls) == 1
+
+    # The window is the only thing standing in the way: with it at zero, the next task proposes.
+    monkeypatch.setattr(service_module, "PROPOSAL_COOLDOWN_S", 0.0)
+    accepted = await control.start_task("guarda una nota")
+    assert accepted.task_id is not None, accepted.detail
+    await _finish(control)
+    await _drain_proposals(control)
+
+    assert len(proposer.calls) == 2

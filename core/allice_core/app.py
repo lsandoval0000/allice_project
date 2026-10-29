@@ -55,6 +55,7 @@ from allice_core.agent import (
     ChatAgent,
     ChatMessage,
     ModelProvider,
+    SkillReply,
     routing_model_provider,
 )
 from allice_core.config import SettingsProvider, load_settings
@@ -81,7 +82,20 @@ from allice_core.memory.extractor import MAX_FACT_CHARS
 from allice_core.memory.service import MemoryInvalid
 from allice_core.paths import skills_dir
 from allice_core.skills.library import SkillEntry, SkillLibrary, SkillLibraryUnavailable
+from allice_core.skills.matcher import SkillIndex, SkillMatch
+from allice_core.skills.proposer import (
+    Proposal,
+    ProposalConflict,
+    ProposalRejected,
+    ProposalReviewer,
+    ProposalStoreUnavailable,
+    SkillProposer,
+    UnknownProposal,
+    lint_messages,
+    proposal_diff,
+)
 from allice_core.skills.runner import RunHandle, SkillRunner
+from allice_core.skills.sandbox import Sandbox
 from allice_core.skills.trust import (
     InvalidTrustTransition,
     TrustLevel,
@@ -160,6 +174,25 @@ KEEP_ALIVE_SECONDS: Final = 15.0
 #: What ``POST /memory/reset`` requires in its body. A typed word, because the action is
 #: irreversible and a mis-click on a destructive button must not be enough.
 MEMORY_RESET_CONFIRMATION: Final = "FORGET"
+
+#: How long one chat turn waits for description matching before the model answers instead.
+#:
+#: Matching is a folder scan plus one embed; warm, that is milliseconds, and the expensive rebuild
+#: only runs when the library changed. The bound exists for the case that is not warm — a large
+#: library's first embed after a change, or a busy disk — because a turn that waits is worse than a
+#: turn answered by the model. The abandoned thread finishes on its own, so the rebuild still warms
+#: the index for the next turn; nothing is lost but this turn's match.
+SKILL_ROUTE_TIMEOUT_SECONDS: Final = 1.0
+
+#: The chat bubble's refusal for a quarantined match.
+#:
+#: It says what the task panel would say (``skills.runner`` owns the run-level sentence) because
+#: the person reads the bubble first, and it names the way back — a refusal with no route out is a
+#: dead end. The exact wording is pinned against the runner's by ``tests/skills/test_matcher.py``.
+SKILL_QUARANTINED_DETAIL: Final = (
+    "{name} is quarantined, so it refuses to run. Nothing runs until you re-arm it in "
+    "Settings > Skills, and a re-armed skill starts again as a draft."
+)
 
 #: Origins the sidecar answers, explicitly and without a wildcard.
 #:
@@ -559,6 +592,83 @@ class SkillRunResponse(BaseModel):
     runner: bool
 
 
+class GitCommitModel(BaseModel):
+    """The commit one accept made, or the reason there is none.
+
+    ``ok: false`` is not an error page: the skill **was** written and promoted, only its history is
+    missing, and ``detail`` is git's own bounded sentence so the card can say that honestly.
+    """
+
+    ok: bool
+    detail: str
+
+
+class ProposalDryRunModel(BaseModel):
+    """The dry run's verdict as the card reads it: the sandbox's own status and one sentence."""
+
+    status: Literal["ok", "failed", "timeout", "violation", "skipped"]
+    detail: str
+
+
+class SkillProposalModel(BaseModel):
+    """One pending (or decided) proposal: the event's fields plus the two the listing adds.
+
+    ``dryRun`` and ``status`` are what a card drawn *after a restart* needs and what the
+    ``skill.proposal`` event deliberately does not carry — see
+    :class:`allice_core.ipc.events.SkillProposal`. ``diff`` is bounded by
+    ``proposer.MAX_DIFF_CHARS`` and says so when it was cut; ``lint`` is a list of readable lines,
+    the same strings the event carries, so the stream and the listing cannot disagree.
+    """
+
+    proposalId: str
+    name: str
+    description: str
+    capabilities: list[str]
+    diff: str
+    lint: list[str]
+    dryRun: ProposalDryRunModel
+    status: Literal["pending", "accepted", "dismissed"]
+
+
+class SkillProposalsResponse(BaseModel):
+    """``GET /skills/proposals``: the review queue, newest first, or why there is none.
+
+    ``available: false`` is the degrade shape the other ``/skills`` routes use: a sidecar with no
+    library (no memory database) has nowhere to accept into, so the card list is a truthful empty
+    answer with a ``detail`` rather than an error.
+    """
+
+    available: bool
+    detail: str | None
+    proposals: list[SkillProposalModel]
+
+
+class ProposalDecisionRequest(BaseModel):
+    """``POST /skills/proposals/{id}`` body: the one decision the card offers.
+
+    A value outside the two words is refused by the model (422) before the review path sees it, so
+    "reject"/"approve" cannot half-apply.
+    """
+
+    decision: Literal["accept", "dismiss"]
+
+
+class ProposalDecisionResponse(BaseModel):
+    """The decision's outcome: the proposal as it now stands, the skill, and the commit.
+
+    ``skill`` is ``null`` for a dismissal (nothing was written) and ``git`` is ``null`` for it and
+    for an accept whose repository already matched. ``available: false`` with a ``detail`` is the
+    "the decision could not be recorded" case — sometimes the skill exists and only the marker
+    failed, which is exactly what the sentence says.
+    """
+
+    available: bool
+    detail: str | None
+    proposal: SkillProposalModel | None
+    skill: SkillModel | None
+    git: GitCommitModel | None
+
+
 class ControlGroundingStatus(BaseModel):
     """The vision fallback: the switch, whether it can run, why not, and what it has cost.
 
@@ -742,6 +852,25 @@ def _skill_model(entry: SkillEntry) -> SkillModel:
     )
 
 
+def _proposal_model(proposal: Proposal) -> SkillProposalModel:
+    """Project one proposal from disk onto the wire shape the card draws (and the event repeats).
+
+    The diff is computed per response rather than stored: it is derived from the files the reviewer
+    is looking at, so a proposal edited by hand shows the edit instead of a stale string. It is
+    bounded (``MAX_DIFF_CHARS``) and the bound is stated in the diff itself.
+    """
+    return SkillProposalModel(
+        proposalId=proposal.id,
+        name=proposal.name,
+        description=proposal.description,
+        capabilities=list(proposal.capabilities),
+        diff=proposal_diff(proposal),
+        lint=list(lint_messages(proposal)),
+        dryRun=ProposalDryRunModel(status=proposal.dry_run.status, detail=proposal.dry_run.detail),
+        status=proposal.status,
+    )
+
+
 def _control_pending_model(pending: PendingRequest) -> ControlPendingModel:
     """One gate request, projected onto the wire shape ``permission.request`` uses."""
     return ControlPendingModel(
@@ -875,6 +1004,33 @@ def _status_snapshot() -> tuple[BackendState, str]:
     )
 
 
+def _build_proposer(
+    settings_provider: SettingsProvider, bus: EventBus
+) -> SkillProposer | None:
+    """Build the skill proposer, or answer ``None`` when this process cannot propose (4.2 g).
+
+    Two conditions, each a reason not to *have* a proposer rather than a reason to fail boot:
+
+    * **no subscription key** — a proposal needs the ``utility`` model, and a sidecar whose key is
+      missing already answers chat with "chat is unavailable"; a generator that could only fail
+      would put a warning in the log of every successful task;
+    * **a buildable model route and sandbox** — either can raise on a broken install, and a factory
+      that raised here would take the whole sidecar down for a feature nobody asked for yet.
+
+    The model route is ``routing_model_provider(settings_provider)``, resolved per proposal, so a
+    model changed in Settings applies to the next one; the sandbox is the real branch-2 one, because
+    a dry run that is not the containment a real run gets would make the verdict meaningless.
+    """
+    if not has_subscription_key():
+        logger.info("skill proposals are off: %s is not set", KEY_ENV_VAR)
+        return None
+    try:
+        return SkillProposer(routing_model_provider(settings_provider), Sandbox(), bus=bus)
+    except Exception as exc:  # a broken install must not cost a bootable sidecar
+        logger.warning("skill proposals are off: the proposer could not be built: %s", exc)
+        return None
+
+
 def create_app(
     *,
     settings_provider: SettingsProvider = load_settings,
@@ -885,6 +1041,7 @@ def create_app(
     control: ControlService | None = None,
     skills: SkillLibrary | None = None,
     skill_runner: SkillRunner | None = None,
+    proposals: ProposalReviewer | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -923,6 +1080,23 @@ def create_app(
     library handed in by a test has no store this factory can see. With no runner,
     ``GET /skills`` reports ``runner: false`` and the run route answers ``available: false`` with
     the reason, so the tab never draws a button that cannot work.
+
+    ``skill_index`` (node 3.1) is the description matcher, built over the memory service's embedder
+    — so it is cold exactly when the embedding model is, and matching switches on by itself after
+    the boot warm-up. The chat turn is routed when the index, the library **and** the runner all
+    exist: a match starts the run under the runner's own id and answers the turn with one line,
+    while a miss (or any failure to decide) hands the turn to the model exactly as before.
+
+    ``proposals`` (node 4.2) is the review path: the accept/dismiss decision over the proposals
+    folder and the library's git repository. Built here whenever a library exists — accepting is
+    "copy a folder and promote a row", which needs nothing else — and injectable so a test can hand
+    in a reviewer whose git is deliberately broken.
+
+    The **proposer** (node 4.1, wired here for the first time in 4.2) is built only when this
+    process has a subscription key: generation needs a model, and a sidecar booted without one must
+    start anyway (the task loop, the memory, the skills tab all work; only self-improvement is off).
+    A construction failure is the same answer — a logged reason and no proposer — because a factory
+    that raises here would take the whole sidecar down for a feature nobody asked for yet.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -943,11 +1117,23 @@ def create_app(
     if skill_library is None and memory_service is not None and memory_service.store is not None:
         trust_store = TrustStore(memory_service.store)
         skill_library = SkillLibrary(skills_dir(), trust_store)
-    agent = ChatAgent(event_bus, model_provider=provider, memory=memory_service)
+    # The review path (node 4.2) is built with the library, because accepting means "copy a folder
+    # and promote its row": without a library there is nowhere to accept into and the routes answer
+    # ``available: false``. An injected reviewer is left alone — a test may want one whose git is
+    # deliberately broken, and replacing it would make that seam a lie.
+    proposal_reviewer = proposals
+    if proposal_reviewer is None and skill_library is not None:
+        proposal_reviewer = ProposalReviewer(skill_library)
+    skill_proposer = _build_proposer(settings_provider, event_bus) if control is None else None
     control_service = (
         control
         if control is not None
-        else ControlService(settings_provider, bus=event_bus, model_provider=provider)
+        else ControlService(
+            settings_provider,
+            bus=event_bus,
+            model_provider=provider,
+            proposer=skill_proposer,
+        )
     )
     if skill_runner is None and skill_library is not None and trust_store is not None:
         # The runner writes its outcome rows to the same ``audit.jsonl`` the gate's decision rows
@@ -962,6 +1148,106 @@ def create_app(
             event_bus,
             settings_provider,
         )
+
+    # Node 3.1: description matching rides the memory service's embedder, so it is cold exactly
+    # when memory is cold and turns itself on after the boot warm-up with no re-wiring. With no
+    # memory service there is no embedder to borrow and the route is simply absent.
+    skill_index = SkillIndex(memory_service.embedder) if memory_service is not None else None
+
+    def _match_skill(
+        library: SkillLibrary, index: SkillIndex, message: str
+    ) -> tuple[SkillMatch, SkillEntry] | None:
+        """Scan, refresh the index, and answer the match with the trust level in force for it.
+
+        One read gives both: ``list()`` is the only library read that merges the folder with the
+        ladder, and the level decides whether a match may run at all. Checking it here — rather
+        than letting the run discover it — is what keeps the bubble from announcing a run the
+        ladder has already refused.
+        """
+        entries = library.list()
+        index.rebuild(entries)
+        matched = index.match(message)
+        if matched is None:
+            return None
+        for entry in entries:
+            if entry.name == matched.name:
+                return matched, entry
+        return None  # pragma: no cover - the match came from this very list
+
+    async def route_skill(message: str, turn_id: str) -> SkillReply | None:
+        """Route one chat turn to a skill when a description is close enough; else ``None``.
+
+        ``None`` is the answer for a miss **and** for every way matching can fail (a cold embedder,
+        an unreadable trust table, a folder that vanished, a scan that took too long): the model
+        then answers the turn exactly as it did before this node. The one thing that is *not* a
+        silent fall-through is a refusal the ladder or the runner states — a quarantined skill, one
+        already running, a sidecar shutting down — because that is an answer the person can act on,
+        and claiming a run started would be a lie.
+        """
+        library = skill_library
+        index = skill_index
+        runner = skill_runner
+        if library is None or index is None or runner is None:
+            return None
+        try:
+            decision = await asyncio.wait_for(
+                asyncio.to_thread(_match_skill, library, index, message),
+                SKILL_ROUTE_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.debug("skill matching for turn %s took too long; the model answers", turn_id)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("skill matching for turn %s failed: %s", turn_id, exc)
+            return None
+        if decision is None:
+            return None
+        match, entry = decision
+        logger.debug(
+            "turn %s matched the skill %s (cosine %.3f)", turn_id, match.name, match.score
+        )
+        if entry.trust == "quarantined":
+            return SkillReply(
+                skill=entry.name, text=SKILL_QUARANTINED_DETAIL.format(name=entry.name)
+            )
+        # Resolve the matched name through the public lookup: a folder can be deleted between the
+        # scan that indexed it and this line, and starting a name that is gone would be a story.
+        skill = await asyncio.to_thread(library.get, entry.name)
+        if skill is None:
+            return None
+        try:
+            handle = await runner.start(skill.name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # UnknownSkill, SkillLibraryUnavailable, a runner bug
+            logger.warning("the skill %s could not be started: %s", skill.name, exc)
+            return SkillReply(skill=skill.name, text=f"{skill.name} could not be started: {exc}")
+        if not handle.available:
+            return SkillReply(
+                skill=skill.name,
+                text=handle.detail or f"{skill.name} could not be started.",
+            )
+        # Deliberately not awaiting the run: a skill may take its full timeout, and the bubble
+        # must settle now. The run's own task.started/step/done events carry the progress.
+        return SkillReply(
+            skill=skill.name,
+            text=f"Running the skill {skill.name}. Its progress is in the task panel.",
+        )
+
+    agent = ChatAgent(
+        event_bus,
+        model_provider=provider,
+        memory=memory_service,
+        # Only wired when there is something to route with; otherwise the agent is exactly the
+        # agent it was before SP-7 and every turn takes the model path unchanged.
+        skill_router=(
+            route_skill
+            if skill_index is not None and skill_library is not None and skill_runner is not None
+            else None
+        ),
+    )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
     elif enable_voice:
@@ -1045,6 +1331,12 @@ def create_app(
     app.state.skills = skill_library
     # Exposed so the run route, the lifespan's shutdown and the tests share one runner.
     app.state.skill_runner = skill_runner
+    # Exposed so the description matcher's state can be inspected without a turn.
+    app.state.skill_index = skill_index
+    # Exposed so the proposal card's routes and the tests share the reviewer, and so a test can
+    # assert the proposer 4.1 built is (or is not) wired into the control service.
+    app.state.proposals = proposal_reviewer
+    app.state.skill_proposer = skill_proposer
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -1512,6 +1804,98 @@ def create_app(
             detail=handle.detail,
             taskId=handle.task_id,
             runner=True,
+        )
+
+    # ------------------------------------------------------------------ proposals (4.2)
+    #
+    # The review card's two routes: the queue the chat page (and the Skills tab) lists, and the one
+    # decision a person makes about an entry. They follow the same discipline as the rest of
+    # ``/skills``: a sidecar with no library answers ``available: false`` with a truthful detail
+    # rather than a 500, the two answers a person can act on are status codes — 409 for a proposal
+    # that is gone or already decided, 422 for one the loader refuses — and every mutation is a POST
+    # (CORS admits GET/POST/OPTIONS only). Accept is *not* an idempotent retry: a second accept is a
+    # 409, because the first one already wrote the skill, promoted its row and committed.
+
+    def _proposals_unavailable() -> str:
+        """Why there is no review queue in this process (the ``available: false`` answer)."""
+        return (
+            "skill proposals are unavailable because the memory database is not open in this "
+            "process; accepting one writes a skill whose trust is stored there"
+        )
+
+    @app.get("/skills/proposals", tags=["skills"])
+    async def skills_proposals() -> SkillProposalsResponse:
+        """The proposals waiting for review, newest first, with their diffs and verdicts.
+
+        A missing proposals folder is an **empty queue**, not a failure: a person who has never had
+        a proposal has nothing to review. Each entry carries the status on disk, so a card whose
+        two buttons were pressed in an earlier session shows the decision instead of offering it
+        again.
+        """
+        reviewer = proposal_reviewer
+        if reviewer is None:
+            return SkillProposalsResponse(
+                available=False, detail=_proposals_unavailable(), proposals=[]
+            )
+        models = await asyncio.to_thread(
+            lambda: [_proposal_model(proposal) for proposal in reviewer.list()]
+        )
+        return SkillProposalsResponse(available=True, detail=None, proposals=models)
+
+    @app.post("/skills/proposals/{proposal_id}", tags=["skills"])
+    async def skills_decide_proposal(
+        proposal_id: str, request: ProposalDecisionRequest
+    ) -> ProposalDecisionResponse:
+        """Accept or dismiss one proposal (the card's two buttons).
+
+        ``accept`` copies the proposal into the library, promotes the new skill to ``reviewed``
+        through the trust ladder and commits the library, then answers with all three facts — the
+        commit included, because "saved, but not committed" is a state the card has to be able to
+        say. ``dismiss`` writes nothing at all.
+
+        A 409 means the proposal cannot be decided in the state it is in (already accepted or
+        dismissed, deleted, or its name is now taken) and the body says which. A 422 means the
+        loader refused the copied folder: the copy is removed and the body is the loader's own
+        sentence, so nothing half-loaded stays in the library.
+        """
+        reviewer = proposal_reviewer
+        if reviewer is None:
+            return ProposalDecisionResponse(
+                available=False,
+                detail=_proposals_unavailable(),
+                proposal=None,
+                skill=None,
+                git=None,
+            )
+        try:
+            outcome = await asyncio.to_thread(
+                reviewer.decide, proposal_id, request.decision
+            )
+        except UnknownProposal as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"the proposal {proposal_id!r} does not exist",
+            ) from exc
+        except ProposalConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ProposalRejected as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ProposalStoreUnavailable as exc:
+            # Sometimes the skill *was* written and only the marker failed: the sentence says so,
+            # and the alternative (a 500 after a successful copy) would be a lie about the library.
+            return ProposalDecisionResponse(
+                available=False, detail=str(exc), proposal=None, skill=None, git=None
+            )
+        return ProposalDecisionResponse(
+            available=True,
+            detail=None,
+            proposal=_proposal_model(outcome.proposal),
+            skill=_skill_model(outcome.skill) if outcome.skill is not None else None,
+            git=(
+                GitCommitModel(ok=outcome.git.ok, detail=outcome.git.detail)
+                if outcome.git is not None
+                else None
+            ),
         )
 
     # ------------------------------------------------------------------ control

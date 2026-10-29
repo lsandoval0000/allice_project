@@ -182,7 +182,10 @@ describe("mountChat slot (2.4 c)", () => {
     // Nothing is rendered until a task starts: the panel is a slot, not a placeholder.
     expect(panel.children).toHaveLength(0);
     expect(root.querySelector(".chat__header")?.nextElementSibling).toBe(panel);
-    expect(panel.nextElementSibling).toBe(list);
+    // SP-7 node 4.2 reserves the proposal-card slot directly after the panel, so the panel is still
+    // immediately below the header and the message list is still the only scrollable region.
+    expect(panel.nextElementSibling?.id).toBe("proposal-cards");
+    expect(panel.nextElementSibling?.nextElementSibling).toBe(list);
 
     // The mount contract is unchanged, and the first button in the window is still Send (the
     // shell tests read it that way; a collapsed header must not smuggle a button in).

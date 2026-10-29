@@ -147,6 +147,28 @@ export interface PermissionResolved {
   readonly decision: PermissionDecision;
 }
 
+/**
+ * A candidate skill is waiting for the person's review (SP-7 node 4.2).
+ *
+ * Keyed by `proposalId`, never by a chat turn's `turnId`: a proposal comes from a task that already
+ * finished, so it is decoded above the `turnId` guard, with the control channel. The dry run's
+ * verdict is deliberately **not** here — it is a sentence, and the card reads it from
+ * `GET /skills/proposals` on the same id, which is also how a card drawn after a restart learns the
+ * proposal's current status. The answer travels over HTTP (`POST /skills/proposals/{id}`): the bus
+ * is fan-out with no reply channel.
+ */
+export interface SkillProposalEvent {
+  readonly proposalId: string;
+  readonly name: string;
+  readonly description: string;
+  /** The closed-nine capabilities the proposal declares, sorted by the sidecar. */
+  readonly capabilities: readonly string[];
+  /** Unified diff of the files an accept would create; already bounded by the sidecar. */
+  readonly diff: string;
+  /** One readable line per lint finding, empty when clean. */
+  readonly lint: readonly string[];
+}
+
 /** Every event on `/events`, keyed by its name. */
 export interface ChatEventPayloads {
   "reply.start": ReplyStart;
@@ -163,6 +185,7 @@ export interface ChatEventPayloads {
   "task.error": TaskError;
   "permission.request": PermissionRequest;
   "permission.resolved": PermissionResolved;
+  "skill.proposal": SkillProposalEvent;
 }
 
 export type ChatEventName = keyof ChatEventPayloads;
@@ -186,6 +209,9 @@ export const CHAT_EVENT_NAMES: readonly ChatEventName[] = [
   "task.error",
   "permission.request",
   "permission.resolved",
+  // Appended for the skill-proposal review card (SP-7 node 4.2) — the sub-plan's only new name.
+  // It carries `proposalId` and is decoded in the control branch above the `turnId` guard.
+  "skill.proposal",
 ];
 
 const EVENT_NAME_SET: ReadonlySet<string> = new Set<string>(CHAT_EVENT_NAMES);
@@ -873,6 +899,10 @@ function decodePayload(
       return decodePermissionRequest(value);
     case "permission.resolved":
       return decodePermissionResolved(value);
+    case "skill.proposal":
+      // A proposal has no `turnId` at all: without this branch (and its place above the guard
+      // below) the card would never be handed a frame, however well the allow-list knew the name.
+      return decodeSkillProposal(value);
   }
 
   if (typeof value.turnId !== "string" || value.turnId.length === 0) {
@@ -970,6 +1000,30 @@ function decodePermissionResolved(value: Record<string, unknown>): PermissionRes
   return resolved === null ? null : { requestId, taskId, decision: resolved };
 }
 
+/**
+ * The proposal card's frame: six fields, each validated for what the card reads.
+ *
+ * `diff` and `lint` are model output (a generated script, findings about it) and are inserted as
+ * text by the card; they are checked here so a handler never has to. An empty `proposalId` is
+ * malformed because it is the id every later request names — a card without one could not be
+ * accepted or dismissed.
+ */
+function decodeSkillProposal(value: Record<string, unknown>): SkillProposalEvent | null {
+  const { proposalId, name, description, diff } = value;
+  if (!isId(proposalId) || typeof name !== "string" || typeof description !== "string") {
+    return null;
+  }
+  if (typeof diff !== "string") {
+    return null;
+  }
+  const capabilities = decodeStringList(value.capabilities);
+  const lint = decodeStringList(value.lint);
+  if (capabilities === null || lint === null) {
+    return null;
+  }
+  return { proposalId, name, description, capabilities, diff, lint };
+}
+
 function decodeTaskStepStatus(value: unknown): TaskStepStatus | null {
   switch (value) {
     case "ok":
@@ -998,17 +1052,22 @@ function decodeDecision(value: unknown): PermissionDecision | null {
 
 /** A capability list must be an array of strings; one bad entry invalidates the frame. */
 function decodeCapabilities(value: unknown): string[] | null {
+  return decodeStringList(value);
+}
+
+/** A list of strings (capabilities, lint lines); one bad entry invalidates the frame. */
+function decodeStringList(value: unknown): string[] | null {
   if (!Array.isArray(value)) {
     return null;
   }
-  const capabilities: string[] = [];
+  const entries: string[] = [];
   for (const entry of value) {
     if (typeof entry !== "string") {
       return null;
     }
-    capabilities.push(entry);
+    entries.push(entry);
   }
-  return capabilities;
+  return entries;
 }
 
 /** An identifier: empty is malformed, not "some other task". */

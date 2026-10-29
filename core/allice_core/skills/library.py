@@ -7,6 +7,8 @@ around it. Three properties shape it:
   call — a skill the user just dropped in appears without a restart, and one they deleted disappears
   — and then merges each :class:`~allice_core.skills.loader.Skill` with its trust row. The front
   matter declares a *starting* level; the database is what is in force after the first scan.
+  :meth:`skills` and :meth:`get` are the same scan without the merge: the chat router reads
+  descriptions there, because matching must not depend on the trust table.
 * **The database is the ladder.** Trust lives in ``procedural_skills`` (schema v1, no migration),
   reached only through :class:`~allice_core.skills.trust.TrustStore`. A broken or closed store is
   reported as :class:`SkillLibraryUnavailable` — a value the route turns into ``available: false``
@@ -143,9 +145,7 @@ class SkillLibrary:
         Raises:
             SkillLibraryUnavailable: the trust table could not be written or read.
         """
-        skills, errors = scan(self._root)
-        for error in errors:
-            logger.warning("the skill folder %s could not be loaded: %s", error.path, error.detail)
+        skills = _scan(self._root)
         try:
             self._trust.seed(skills)
             records = {record.name: record for record in self._trust.list()}
@@ -153,6 +153,29 @@ class SkillLibrary:
             logger.warning("the skills trust table could not be read: %s", exc)
             raise SkillLibraryUnavailable(f"{_STORAGE_FAILURE}: {exc}") from exc
         return tuple(_entry(skill, records.get(skill.name)) for skill in skills)
+
+    def skills(self) -> tuple[Skill, ...]:
+        """Every scanned skill, by name — the read the matcher indexes.
+
+        Deliberately a **pure scan**: unlike :meth:`list` it neither seeds the ladder nor reads the
+        trust table, because matching needs only the name and description and must keep working
+        while the database is unavailable (an advisory route may not fail a chat turn). Broken
+        folders are logged and skipped, exactly as :meth:`list` does.
+        """
+        return _scan(self._root)
+
+    def get(self, name: str) -> Skill | None:
+        """The scanned skill called ``name``, or ``None`` — under :meth:`list`'s scan rules.
+
+        Public so a caller that has only a name (the chat router, after a description match) can
+        resolve it without reaching for the private, raising lookup the writes use. ``None`` means
+        the folder is gone — a skill deleted between a scan and a start, which the caller must
+        treat as "not there" rather than as a failure.
+        """
+        for skill in self.skills():
+            if skill.name == name:
+                return skill
+        return None
 
     # ------------------------------------------------------------------ writes
 
@@ -217,9 +240,7 @@ class SkillLibrary:
 
     def _skill(self, name: str) -> Skill:
         """The scanned skill called ``name``, after re-seeding the ladder (shared by the writes)."""
-        skills, errors = scan(self._root)
-        for error in errors:
-            logger.warning("the skill folder %s could not be loaded: %s", error.path, error.detail)
+        skills = _scan(self._root)
         try:
             self._trust.seed(skills)
         except sqlite3.Error as exc:
@@ -228,6 +249,14 @@ class SkillLibrary:
             if skill.name == name:
                 return skill
         raise UnknownSkill(name)
+
+
+def _scan(root: Path) -> tuple[Skill, ...]:
+    """One folder scan, with every broken folder logged but never raised (loader's contract)."""
+    skills, errors = scan(root)
+    for error in errors:
+        logger.warning("the skill folder %s could not be loaded: %s", error.path, error.detail)
+    return skills
 
 
 def _entry(skill: Skill, record: TrustRecord | None) -> SkillEntry:

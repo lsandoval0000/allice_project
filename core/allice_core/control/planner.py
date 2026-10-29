@@ -83,7 +83,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
 from pydantic import BaseModel, Field
@@ -95,7 +95,7 @@ from allice_core.control import input as input_layer
 from allice_core.control.audit import AuditLog, AuditRecord
 from allice_core.control.capabilities import Capability
 from allice_core.control.gate import Gate, policy_for
-from allice_core.control.redact import redact_text, task_summary
+from allice_core.control.redact import redact_args, redact_text, task_summary
 from allice_core.control.registry import (
     Observation,
     Registry,
@@ -122,6 +122,7 @@ __all__ = [
     "MAX_OBSERVATION_CHARS",
     "MAX_TASK_REFUSALS",
     "MAX_TASK_STEPS",
+    "MAX_TRANSCRIPT_STEPS",
     "PLANNER_PROMPT",
     "ControlDeps",
     "GroundingBudgetExceeded",
@@ -129,9 +130,11 @@ __all__ = [
     "RefusalBudgetExceeded",
     "StepBudgetExceeded",
     "StepCounter",
+    "StepRecord",
     "TaskCancelled",
     "TaskOutcome",
     "UiaUnusableError",
+    "append_step",
     "build_agent",
     "click_target_spec",
     "default_registry",
@@ -159,6 +162,13 @@ MAX_TASK_STEPS: Final = 12
 #: enough that a spin cannot become a request storm. Counted per task and never reset — the *task*
 #: is the unit that has a budget, not the call.
 MAX_TASK_REFUSALS: Final = 6
+
+#: How many steps of one task the transcript keeps (SP-7 node 4.1). The transcript is what a skill
+#: proposal is generated from, so it is a **ring**: the oldest step is dropped when the list is
+#: full. Forty is chosen against the task's own bound (12 charged actions plus free reads and
+#: refusals, which the measured Notepad plan put at 25 steps end to end): a real task fits whole,
+#: and a pathological one keeps its *tail* — which is the part that shows how the task ended.
+MAX_TRANSCRIPT_STEPS: Final = 40
 
 #: The capabilities a call must spend a step on (GR-020). Everything that *changes* the machine is
 #: here — a click, a keystroke, a shell command, a process launch, a file operation — and the
@@ -335,6 +345,51 @@ class StepCounter:
     refusals: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class StepRecord:
+    """One step of a finished task, as the skill proposer needs to see it (SP-7 node 4.1 d).
+
+    Deliberately *not* the audit row and not the panel row, although it is built from the same
+    material at the same moment: a transcript is handed to a **model**, so it must carry nothing a
+    prompt should not see.
+
+    * ``target`` is :func:`~allice_core.control.redact.task_summary`'s line — already bounded and
+      path-free, which is what the panel shows. It is kept whole (tool name included) so a record
+      reads on its own when it is serialised into a prompt or a test fixture.
+    * ``args`` is :func:`~allice_core.control.redact.redact_args`'s mapping: ``text`` masked (typed
+      input can be a password) and every string clipped. A transcript must never become the
+      unmasked log the audit trail already refuses to be.
+    * ``status`` is the tool's outcome (``ok``/``denied``/``timeout``/…), so a proposal is generated
+      from steps that *worked* as well as from the ones that did not.
+    * ``index`` is the task's own step number (1-based, the same number the panel and the audit row
+      carry), which is what lets a reader line the transcript up with ``audit.jsonl``.
+
+    ``detail`` is the tool's explanation, redacted and bounded by :func:`redact_text`; it is what
+    says *why* a step failed, which is often the only hint a proposer has about the workaround.
+    """
+
+    index: int
+    tool: str
+    target: str
+    status: TaskStepStatus
+    detail: str = ""
+    args: Mapping[str, object] = field(default_factory=dict)
+
+
+def append_step(transcript: list[StepRecord], record: StepRecord) -> None:
+    """Append one step, dropping the oldest so the list never exceeds :data:`MAX_TRANSCRIPT_STEPS`.
+
+    A ring rather than a refusal: the *first* steps of a long task are the ones a proposer can spare
+    (they established what was on screen), while the last ones are how the task got to its end.
+    Written as a helper so the cap is one rule in one place and a test can drive it without an
+    agent.
+    """
+    transcript.append(record)
+    overflow = len(transcript) - MAX_TRANSCRIPT_STEPS
+    if overflow > 0:
+        del transcript[:overflow]
+
+
 @dataclass(slots=True)
 class ControlDeps:
     """What one task carries: its identity, its collaborators, and its own cancel/step state.
@@ -346,6 +401,11 @@ class ControlDeps:
 
     ``settings`` is the zero-argument provider rather than a ``Settings`` snapshot, so a switch the
     user flips mid-task applies to the next decision instead of the next launch (R-005/R-011).
+
+    ``transcript`` is the bounded record of what the task did (node 4.1 d). It is written beside the
+    audit row, in :func:`_run_tool`, and read once the task is over — a *successful* task hands a
+    copy to the skill proposer. Nothing else reads it: it exists for self-improvement, not for the
+    panel (which has its own ``task.step`` events) and not for the audit trail (which has its file).
     """
 
     task_id: str
@@ -355,6 +415,7 @@ class ControlDeps:
     settings: SettingsProvider
     cancel: asyncio.Event
     steps: StepCounter
+    transcript: list[StepRecord] = field(default_factory=list)
 
 
 class ObservationPolicy(Protocol):
@@ -870,6 +931,14 @@ async def _run_tool(
             duration_ms=duration_ms,
         )
     )
+    _remember_step(
+        deps,
+        spec,
+        step=step,
+        status=observation.status,
+        detail=observation.detail,
+        args=kwargs,
+    )
     await _announce_step(
         deps,
         spec,
@@ -984,6 +1053,36 @@ def _count_refusal(
         stopped = RefusalBudgetExceeded(tool=spec.name)
         _record_budget_stop(deps, spec, step=step, args=args, detail=str(stopped))
         raise stopped
+
+
+def _remember_step(
+    deps: ControlDeps,
+    spec: ToolSpec,
+    *,
+    step: int,
+    status: TaskStepStatus,
+    detail: str,
+    args: Mapping[str, object],
+) -> None:
+    """Record one dispatched step in the task's transcript, beside the audit row (4.1 d).
+
+    Same moment as the audit row, deliberately: the two records answer the same question ("what did
+    this task do?") for two different readers, and a transcript written anywhere else would drift
+    from the trail a person checks it against. The *content* differs — the panel-safe target instead
+    of the raw arguments, and the argument mapping masked rather than merely clipped — because a
+    transcript is prompt material, and a prompt must not carry someone's typed text.
+    """
+    append_step(
+        deps.transcript,
+        StepRecord(
+            index=step,
+            tool=spec.name,
+            target=_target(spec, args),
+            status=status,
+            detail=redact_text(detail)[:MAX_ERROR_CHARS] if detail else "",
+            args=redact_args(args),
+        ),
+    )
 
 
 def _outcome_decision(observation: Observation) -> str:

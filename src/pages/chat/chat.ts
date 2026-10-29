@@ -7,9 +7,10 @@
  *
  * Wiring lives in {@link attachBackend}: `reply.start` (model footer), `reply.delta`
  * (streamed text), `reply.done` (final text), `reply.mood` (chip), `reply.error` (bubble),
- * the two status sources (sidecar transport + `backend.status`) and the control channel's six
+ * the two status sources (sidecar transport + `backend.status`), the control channel's six
  * events (`task.*`, `permission.*`), which go to the read-only task panel — never to a decision
- * handler, because the confirm window is the only place an action is approved.
+ * handler, because the confirm window is the only place an action is approved — and
+ * `skill.proposal`, which opens a review card above the conversation.
  *
  * The composer has two explicit actions (SP-6 5.4): Enter or Send sends a chat message, while
  * Ctrl+Enter or "Run as task" posts the same text to `/control/tasks` and lets the panel report
@@ -31,6 +32,7 @@ import type {
   ControlStatusSnapshot,
 } from "../../shared/api";
 import { backendClient, controlClient } from "../../shared/api";
+import { attachProposalCard, PROPOSAL_LIST_ID } from "./proposalCard";
 import { attachTaskPanel, showTaskRefusal, TASK_PANEL_ID } from "./taskPanel";
 
 export const APP_NAME = "Allice";
@@ -739,6 +741,9 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
     // subscribed through the panel module so there is exactly one list of them — a name added
     // there cannot be half-wired here.
     ...attachTaskPanel(root, backend),
+    // The proposal review card (SP-7 node 4.2(e)): one name, its own module, the same composition —
+    // the card owns its buttons and its client, so nothing about it leaks into the chat wiring.
+    ...attachProposalCard(root, backend),
   ];
 
   return () => {
@@ -809,6 +814,14 @@ export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLEle
   panel.hidden = true;
   panel.setAttribute("aria-label", "Computer-control task");
 
+  // The skill-proposal slot (SP-7 node 4.2): reserved here, empty and hidden until a proposal
+  // arrives, for the same reason as the task panel — a widget that pops into existence shifts the
+  // layout mid-turn. It is deliberately *not* the message list: cards are not conversation turns.
+  const proposals = element("section", "proposal-cards");
+  proposals.id = PROPOSAL_LIST_ID;
+  proposals.hidden = true;
+  proposals.setAttribute("aria-label", "Skill proposals");
+
   const list = element("div", "chat__messages");
   list.id = MESSAGE_LIST_ID;
   list.tabIndex = 0;
@@ -828,6 +841,7 @@ export function mountChat(root: HTMLElement, options: ChatOptions = {}): HTMLEle
   shell.append(
     header,
     panel,
+    proposals,
     list,
     buildComposer(root, list, options.backend, options.control ?? null),
   );

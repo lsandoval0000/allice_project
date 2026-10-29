@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -49,6 +50,8 @@ __all__ = [
     "ChatMessage",
     "ChatRole",
     "ModelProvider",
+    "SkillReply",
+    "SkillRouter",
     "TurnMemory",
     "TurnModality",
     "TurnStatus",
@@ -105,6 +108,28 @@ TurnModality: TypeAlias = Literal["chat", "voice"]
 
 #: How a turn ended, as persisted on its assistant row.
 TurnStatus: TypeAlias = Literal["ok", "error", "cancelled"]
+
+
+@dataclass(frozen=True, slots=True)
+class SkillReply:
+    """What a skill route answers: the bubble's line, and which skill decided on it.
+
+    The router has already done the work — matched the turn, started (or refused) the run — so this
+    is only the text the person reads. It is published verbatim as one ``reply.delta``, which is why
+    it must be the whole truth in one line: the router never gets a second chance to correct it.
+    """
+
+    skill: str
+    text: str
+
+
+#: ``(message, turnId) -> SkillReply | None``: an optional collaborator that answers a turn itself.
+#:
+#: ``None`` means "no skill is close enough" (or matching is off) and the model answers as it always
+#: has. The turn id is passed because a router that starts something wants to log which turn asked
+#: for it. Asynchronous: the production router embeds the query off the event loop and awaits the
+#: runner's start, and a chat turn must not be blocked by either.
+SkillRouter: TypeAlias = Callable[[str, str], Awaitable[SkillReply | None]]
 
 
 class TurnMemory(Protocol):
@@ -167,15 +192,22 @@ class ChatAgent:
         *,
         model_provider: ModelProvider,
         memory: TurnMemory | None = None,
+        skill_router: SkillRouter | None = None,
     ) -> None:
         self._bus = bus
         self._model_provider = model_provider
         self._memory = memory
+        self._skill_router = skill_router
 
     @property
     def memory(self) -> TurnMemory | None:
         """The memory collaborator (``None`` ⇒ every turn behaves exactly as before SP-5)."""
         return self._memory
+
+    @property
+    def skill_router(self) -> SkillRouter | None:
+        """The optional skill route (``None`` ⇒ every turn goes to the model, as before SP-7)."""
+        return self._skill_router
 
     async def run_turn(
         self,
@@ -190,6 +222,11 @@ class ChatAgent:
         The user row is written *before* the model call and the assistant row from a ``finally``,
         so a barge-in (``CancelledError``, which ``except Exception`` does not catch) and an
         upstream failure are both persisted — with the text the user actually saw.
+
+        A skill route answers the turn when one is configured and a description is close enough
+        (:data:`allice_core.skills.matcher.MATCH_THRESHOLD`): the reply is then one ``reply.delta``
+        naming the skill plus ``reply.done``, no model is prepared, and the run's progress arrives
+        as ``task.*`` events under the runner's own id.
         """
         self._remember_user(turn_id, message, modality)
         status: TurnStatus = "error"
@@ -198,6 +235,21 @@ class ChatAgent:
         text = ""
 
         try:
+            # The one seam a skill answers through: after the user row is persisted (so the turn is
+            # remembered either way) and before any model is prepared (so a skill turn never pays
+            # for one). A miss returns None and everything below runs byte-identically.
+            skill_reply = await self._route_to_skill(turn_id, message)
+            if skill_reply is not None:
+                # A skill answered. One line, then done (the run's own progress travels as task.*
+                # events under the runner's id). ``reply.start`` is deliberately skipped: it names
+                # the model that is answering, and no model answered here.
+                text = skill_reply.text
+                emitted.append(text)
+                await self._publish_delta(turn_id, text)
+                await self._bus.publish(REPLY_DONE, ReplyDone(turnId=turn_id))
+                status = "ok"
+                return
+
             try:
                 routed = self._model_provider("chat")
             except NoKeyError as exc:
@@ -264,6 +316,29 @@ class ChatAgent:
 
     async def _publish_delta(self, turn_id: str, text: str) -> None:
         await self._bus.publish(REPLY_DELTA, ReplyDelta(turnId=turn_id, text=text))
+
+    async def _route_to_skill(self, turn_id: str, message: str) -> SkillReply | None:
+        """Ask the optional skill router; ``None`` hands the turn to the model.
+
+        The router is advisory, so a failure is a reason to answer with the model rather than to
+        fail the turn — the same bargain ``_memory_block`` makes. ``CancelledError`` is the one
+        exception that passes through untouched: a barge-in while routing is still a barge-in, and
+        swallowing it here would leave a cancelled turn that looks finished.
+        """
+        router = self._skill_router
+        if router is None:
+            return None
+        try:
+            return await router(message, turn_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "skill routing for turn %s failed, so the model answers: %s",
+                turn_id,
+                _describe_failure(exc),
+            )
+            return None
 
     async def _instructions(self, message: str) -> str:
         """The system prompt, plus this turn's memory block when there is one."""

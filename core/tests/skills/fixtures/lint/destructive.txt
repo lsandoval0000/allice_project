@@ -1,0 +1,11 @@
+"""A generated script that deleted a whole tree directly instead of asking the host.
+
+Stored as ``.txt``: see ``secret.txt``. The ``destructive`` rule must catch the folder delete on the
+last line and nothing else.
+"""
+
+import shutil
+
+
+def clear_notes(folder: str) -> None:
+    shutil.rmtree(folder)
