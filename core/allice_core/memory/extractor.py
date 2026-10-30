@@ -24,6 +24,7 @@ module owns only the call and the validation.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal, Protocol, TypeAlias
@@ -39,16 +40,16 @@ from allice_core.memory.embedder import Embedder
 __all__ = [
     "EPISODE_BATCH",
     "EPISODE_MESSAGE_LIMIT",
-    "EXTRACTION_INSTRUCTIONS",
+    "LANGUAGE_NAMES",
     "MAX_FACT_CHARS",
     "MAX_KNOWN_FACTS",
-    "SUMMARY_INSTRUCTIONS",
     "EpisodeDigest",
     "EpisodeSummary",
     "EpisodeTranscript",
     "ExtractTurn",
     "FactOp",
     "FactOpResult",
+    "LanguageMismatch",
     "MemoryOpRejected",
     "MemoryOps",
     "ModelProvider",
@@ -56,6 +57,9 @@ __all__ = [
     "UtilityExtractor",
     "apply_ops",
     "apply_summaries",
+    "detect_language",
+    "extraction_instructions",
+    "summary_instructions",
     "turn_prompt",
 ]
 
@@ -82,6 +86,15 @@ ModelProvider: TypeAlias = Callable[[Modality], RoutedModel]
 
 class MemoryOpRejected(ValueError):
     """The batch referenced something that does not exist; **nothing** was written."""
+
+
+class LanguageMismatch(RuntimeError):
+    """The batch was confidently written in another language than the turn's own (node 8.4).
+
+    Raised *before* anything is written, on purpose: the service's existing one-retry
+    (:meth:`~allice_core.memory.service.MemoryService._ask`) re-asks with the language restated.
+    Dropping the offending operations instead would silently lose the fact the user asked for.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,16 +375,134 @@ def _provenance(ids: Sequence[int], turn: TurnSnapshot) -> tuple[int, ...]:
 # --------------------------------------------------------------------------- prompts
 
 
-EXTRACTION_INSTRUCTIONS: Final = """\
-You keep Allice's long-term memory about the user. You read one finished turn and return the
-smallest set of operations that keeps the fact list correct.
+#: The languages :func:`detect_language` can tell apart, and the name each one is called in a
+#: prompt. A language outside this map is reported as ``"und"`` — named as unknown, never guessed.
+LANGUAGE_NAMES: Final[dict[str, str]] = {
+    "en": "English",
+    "es": "Spanish",
+    "pt": "Portuguese",
+}
 
+#: Words both Iberian languages spell the same: evidence of neither, so they count for both.
+_SHARED_BLOB: Final = """\
+a o me se de que no para por sobre entre como este esta estes estas era ser está vive vivo
+todo toda nada idioma"""
+
+#: Function words and everyday verbs only Spanish spells this way (the lists are evidence, not a
+#: full lexicon: enough to tell one Iberian language from the other, and both from English).
+_ES_BLOB: Final = """\
+el la los las un una unos unas del al es son están estaba este ese esa esos esas esto eso
+aquel mi mis tu tus su sus le les lo sí más pero porque aunque mientras siempre nunca cuando
+donde dónde hay hace hacer fue llama llamo llamaba gusta gustan quiere quiero puede puedo
+tiene tengo trabaja estudia habla hablo otro otra otros otras muy también desde hacia hasta sin
+con ahora entonces aquí allí gracias señor señora usuario nombre ciudad año años trabajo proyecto
+español"""
+
+#: The same for Portuguese (``chama-se`` is two words to :data:`_WORD_RE`: ``chama`` + ``se``).
+_PT_BLOB: Final = """\
+o os as um uma uns umas do da dos das em no na nos nas ao aos à às é são estão estes estas esses
+essas esse essa isto isso aquilo meu minha meus minhas teu tua seu sua seus suas lhe lhes não sim
+mais mas porque embora enquanto sempre nunca quando onde há tem tenho foi chama chamo chamava
+gosta gostam quer quero pode posso vai vou trabalha estuda fala falo outro outra outros outras
+muito também desde até sem com agora então aqui ali obrigado obrigada senhor senhora utilizador
+usuário nome cidade ano anos trabalho projeto português portugal brasileiro"""
+
+#: English function words: the third language the utility slot sees (the UI is English).
+_EN_BLOB: Final = """\
+the and is are was were be been am in of to on at for from with my your his her their our i you
+he she it we they me him them this that these those not but or as by about into than then there
+here have has had do does did will would can could should name live lives user city year years
+project work language english"""
+
+#: Orthography that only one of the two Iberian languages uses. ``ñ`` vs ``nh``/``ã``/``ç`` is the
+#: pair that decides "España" from "Espanha" without any lexicon at all.
+_ES_MARKERS: Final = ("ñ", "¿", "¡", "ción", "ciones")
+_PT_MARKERS: Final = ("ã", "õ", "ç", "nh", "lh", "ção", "ções", "â", "ê", "ô")
+
+#: Letters only, Unicode-aware: ``2026`` is no word, and ``Luis.`` is one.
+_WORD_RE: Final = re.compile(r"[^\W\d_]+", re.UNICODE)
+
+_SHARED_WORDS: Final = frozenset(_WORD_RE.findall(_SHARED_BLOB))
+_ES_WORDS: Final = frozenset(_WORD_RE.findall(_ES_BLOB)) | _SHARED_WORDS
+_PT_WORDS: Final = frozenset(_WORD_RE.findall(_PT_BLOB)) | _SHARED_WORDS
+_EN_WORDS: Final = frozenset(_WORD_RE.findall(_EN_BLOB))
+
+#: Evidence a language needs before it is named; below it, or on a tie, the answer is ``"und"``.
+_MIN_EVIDENCE: Final = 2
+
+
+def detect_language(text: str) -> str:
+    """The language of one piece of text: ``"es"``, ``"pt"``, ``"en"`` or ``"und"`` (node 8.4).
+
+    Dependency-free on purpose: no language-detection package, just two kinds of evidence —
+
+    * **orthography** — ``ñ``/``¿``/``¡`` against ``ã``/``õ``/``ç``/``nh``/``lh``, which is what
+      separates "España" from "Espanha" and "Sevilla" from "Sevilha";
+    * **stopwords** — the function words and everyday verbs that only one of es/pt spells that
+      way (``y``/``e``, ``en``/``em``, ``del``/``do``, ``usuario``/``utilizador``).
+
+    A word both languages share counts for both, so it cannot decide anything; a text with too
+    little evidence answers ``"und"`` rather than guessing, and the prompt then says "write it in
+    the language of the user's line" instead of naming a language it does not know.
+
+    Args:
+        text: One turn's user text (or the text of a batch of facts).
+
+    Returns:
+        The ISO code, or ``"und"`` when the evidence is not decisive.
+    """
+    lowered = text.casefold()
+    scores = {"es": 0, "pt": 0, "en": 0}
+    for word in _WORD_RE.findall(lowered):
+        for language, lexicon in (("es", _ES_WORDS), ("pt", _PT_WORDS), ("en", _EN_WORDS)):
+            if word in lexicon:
+                scores[language] += 1
+    for language, markers in (("es", _ES_MARKERS), ("pt", _PT_MARKERS)):
+        scores[language] += 2 * sum(lowered.count(marker) for marker in markers)
+
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    (best, best_score), (_second, second_score) = ranked[0], ranked[1]
+    if best_score < _MIN_EVIDENCE or best_score - second_score < 1:
+        return "und"
+    return best
+
+
+def _language_rule(language: str) -> str:
+    """The one sentence that names the language a fact must be written in (node 8.4a)."""
+    name = LANGUAGE_NAMES.get(language)
+    if name is None:
+        return (
+            "Write every fact in the language of the user's own message (the `user:` line), "
+            "never in the assistant's language."
+        )
+    return (
+        f"Write every fact in {name} ({language}), the language of the user's message, "
+        "never in the assistant's language."
+    )
+
+
+def _summary_language_rule(language: str) -> str:
+    """The same sentence for summaries (node 8.4b), against the session rather than the turn."""
+    name = LANGUAGE_NAMES.get(language)
+    if name is None:
+        return (
+            "Write each summary in the language of the users' own lines, never in the "
+            "assistant's language."
+        )
+    return (
+        f"Write each summary in {name} ({language}), the session's language, never in the "
+        "assistant's language."
+    )
+
+
+_EXTRACTION_RULES: Final = """\
 Rules:
 - Store only durable facts about the user worth remembering next week: their name, language,
   preferences, projects, people, plans, constraints. Never store small talk, the assistant's own
   words, moods, or anything that is only true inside this conversation.
-- One fact per operation, third person, in the language the user writes in, at most 160
-  characters. Split conjunctions into separate facts.
+- One fact per operation, third person, at most 160 characters. Split conjunctions into separate
+  facts.
+{language_rule}
 - "add" a fact that is not in the known list.
 - "update" only to correct or refine a known fact: give its id and the replacement text.
 - "delete" only when the user asked to forget something or a known fact became false: give its id.
@@ -385,15 +516,37 @@ Example output for a turn where the user says "me llamo Luis y odio el café":
          {"op": "add", "text": "Odia el café.", "source_msg_ids": [12, 13]}]}
 """
 
-SUMMARY_INSTRUCTIONS: Final = """\
-You summarise one finished conversation session for Allice's long-term memory.
-
+_SUMMARY_RULES: Final = """\
 Rules:
-- One line per session, at most 160 characters, third person, in the language of the session.
+- One line per session, at most 160 characters, third person.
+{language_rule}
 - Say what the user wanted and what was decided or learned. No greetings, no filler, no mood.
 - Use only the episode id you were given; never invent one.
 - Return one summary per session you were given, and nothing for a session that has no content.
 """
+
+
+def extraction_instructions(language: str) -> str:
+    """The extraction instructions for one turn, in the language that turn was written in.
+
+    The language is stated, not inferred (node 8.4a): the prompt this applies to carries **two**
+    authors — the user's turn and the assistant's reply — so "the language the user writes in" left
+    the model free to pick the other one, which is how a Spanish conversation produced Portuguese
+    facts (worklog 3.3, scenario 5).
+    """
+    return (
+        "You keep Allice's long-term memory about the user. You read one finished turn and return "
+        "the smallest set of operations that keeps the fact list correct.\n\n"
+        + _EXTRACTION_RULES.replace("{language_rule}", "- " + _language_rule(language))
+    )
+
+
+def summary_instructions(language: str) -> str:
+    """The summary instructions, with the same stated language (node 8.4b)."""
+    return (
+        "You summarise one finished conversation session for Allice's long-term memory.\n\n"
+        + _SUMMARY_RULES.replace("{language_rule}", "- " + _summary_language_rule(language))
+    )
 
 
 class UtilityExtractor:
@@ -408,42 +561,89 @@ class UtilityExtractor:
         self._provider = provider
 
     async def extract(self, turn: TurnSnapshot) -> MemoryOps:
-        """Ask the utility model for this turn's operations."""
+        """Ask the utility model for this turn's operations.
+
+        Raises:
+            LanguageMismatch: the batch is confidently in another language than the user's turn.
+                Raising (rather than filtering the rows afterwards) hands the re-ask to the
+                service's existing one-retry, which restates the same language and keeps the
+                turn's facts whole — one extra utility call instead of a silently lost fact.
+        """
+        language = detect_language(turn.user_text)
         agent: Agent[None, MemoryOps] = Agent(
             self._provider("utility").model,
             output_type=MemoryOps,
-            instructions=EXTRACTION_INSTRUCTIONS,
+            instructions=extraction_instructions(language),
         )
-        result = await agent.run(turn_prompt(turn))
+        result = await agent.run(turn_prompt(turn, language))
+        _check_language(language, result.output)
         return result.output
 
     async def summarise(self, episodes: Sequence[EpisodeTranscript]) -> EpisodeDigest:
         """Ask the utility model for one summary line per closed episode."""
+        language = _episode_language(episodes)
         agent: Agent[None, EpisodeDigest] = Agent(
             self._provider("utility").model,
             output_type=EpisodeDigest,
-            instructions=SUMMARY_INSTRUCTIONS,
+            instructions=summary_instructions(language),
         )
         result = await agent.run(_episode_prompt(episodes))
         return result.output
 
 
-def turn_prompt(turn: TurnSnapshot) -> str:
-    """The per-turn user prompt: the known facts, then the turn with its row ids.
+def turn_prompt(turn: TurnSnapshot, language: str | None = None) -> str:
+    """The per-turn user prompt: the language, the known facts, then the turn with its row ids.
+
+    The language sentence is explicit (node 8.4a) because this prompt carries **two** authors: the
+    user's turn and the assistant's reply. Naming the user's language — the one the facts must be
+    written in — is what stops the model from following the other one.
 
     Bounded on purpose: an extractor prompt that grows with the fact table costs more per turn
     as memory fills up, so the snapshot carries at most :data:`MAX_KNOWN_FACTS` facts.
     """
+    resolved = language if language is not None else detect_language(turn.user_text)
+    name = LANGUAGE_NAMES.get(resolved)
+    if name is None:
+        stated = (
+            "Language: not identifiable from the user's message; write every fact in the language "
+            "of the `user:` line, never in the assistant's language."
+        )
+    else:
+        stated = (
+            f"Language: the user wrote this turn in {name} ({resolved}). Write every fact in "
+            f"{name}, never in the assistant's language."
+        )
     known = "\n".join(f"[{fact.id}] {fact.text}" for fact in turn.known_facts) or "(none)"
     user_ids = ", ".join(str(value) for value in turn.message_ids)
     return (
-        f"Turn {turn.turn_id}.\n\n"
+        f"Turn {turn.turn_id}.\n"
+        f"{stated}\n\n"
         "Known facts (id in brackets):\n"
         f"{known}\n\n"
         f"This turn (message ids [{user_ids}]):\n"
         f"user: {turn.user_text}\n"
         f"assistant: {turn.assistant_text}\n\n"
         "Return the operations."
+    )
+
+
+def _check_language(language: str, ops: MemoryOps) -> None:
+    """Refuse a batch written confidently in another language than the turn's own (node 8.4c).
+
+    Only operations that carry text are evidence: a ``delete`` has none, and an undetermined
+    language on either side is not a mismatch — the check never guesses, and it never touches the
+    batch it inspects. One raise per call, on purpose: the re-ask is the service's existing single
+    retry (:meth:`~allice_core.memory.service.MemoryService._ask`), not a loop in here.
+    """
+    written = " ".join(op.text for op in ops.ops if op.op != "delete" and op.text.strip())
+    if language == "und" or not written:
+        return
+    found = detect_language(written)
+    if found == "und" or found == language:
+        return
+    raise LanguageMismatch(
+        f"the extraction for a {LANGUAGE_NAMES.get(language, language)} ({language}) turn was "
+        f"written in {LANGUAGE_NAMES.get(found, found)} ({found})"
     )
 
 
@@ -457,3 +657,16 @@ def _episode_prompt(episodes: Sequence[EpisodeTranscript]) -> str:
             lines.append(f"  {message.role}: {text}")
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks) + "\n\nReturn one summary per episode id above."
+
+
+def _episode_language(episodes: Sequence[EpisodeTranscript]) -> str:
+    """The session's language, read from the users' own lines (node 8.4b).
+
+    Only ``role == "user"``: the assistant's reply is the other author, and its language is exactly
+    what must not decide the fact's.
+    """
+    sample = " ".join(
+        " ".join(message.text for message in episode.messages if message.role == "user")
+        for episode in episodes
+    )
+    return detect_language(sample)

@@ -27,11 +27,13 @@ word (R-003):
 
 ``LISTEN`` ends on the VAD's ``end_of_utterance`` (700 ms of silence) or the 10 s overflow guard.
 VAD start/end markers inside ``listen`` are informational: a mid-sentence pause must not end the
-turn. ``THINK`` is STT + the chat turn, and ``think_failed`` (no transcript, or no STT installed
-yet) returns to ``idle`` instead of trapping the app in a thinking state. ``SPEAK`` is TTS
-playback; a ``speech_start`` there is a barge-in, but only above
-:data:`ECHO_BARGE_IN_THRESHOLD` — with speakers, Allice hears herself and would otherwise cut
-herself off.
+turn, and an utterance that captured no voiced frames ends ``idle`` without a turn. ``THINK`` is STT
++ the chat turn, and ``think_failed`` (no transcript, or no STT installed yet) returns to ``idle``
+instead of trapping the app in a thinking state. ``SPEAK`` is TTS playback; a ``speech_start``
+there is a barge-in, but only above :data:`ECHO_BARGE_IN_THRESHOLD` — with speakers, Allice hears
+herself and would otherwise cut herself off — and only once the driver has seen the utterance
+outlast :data:`BARGE_IN_MIN_VOICED_MS`: her own voice crosses the threshold in blips, a person
+does not.
 
 Two guards keep the open microphone honest, and they are deliberately in different layers:
 
@@ -100,6 +102,7 @@ from allice_core.voice.vad import (
 )
 
 __all__ = [
+    "BARGE_IN_MIN_VOICED_MS",
     "DEFAULT_PRE_ROLL_MS",
     "ECHO_BARGE_IN_THRESHOLD",
     "ECHO_TAIL_MS",
@@ -143,6 +146,15 @@ ECHO_BARGE_IN_THRESHOLD: Final = 0.8
 
 #: How long after playback ends an open-mic start is ignored (the room is still echoing).
 ECHO_TAIL_MS: Final = 250.0
+
+#: How long the driver's clock must see a barge-in before it may cut playback (node 8.3). The
+#: packaged run's five ``barge-in at vad 0.80`` turns were Allice's own TTS crossing the threshold
+#: through the speakers (worklog 3.3, issue 2): a blip is the room, an utterance is a person. This
+#: is the driver's own clock, not the VAD's — nothing here retunes :data:`ECHO_BARGE_IN_THRESHOLD`.
+BARGE_IN_MIN_VOICED_MS: Final = 240.0
+
+#: Events that close an utterance, so a held barge-in is decided when one of them arrives.
+_CLOSE_KINDS: Final = ("speech_end", "end_of_utterance", "utterance_overflow")
 
 
 @dataclass(slots=True)
@@ -224,6 +236,12 @@ class VoiceStateMachine:
 
         if state == "listening":
             if kind in ("end_of_utterance", "utterance_overflow"):
+                if event.audio is not None and event.audio.size == 0:
+                    # Node 8.3(b): a manual trigger that captured no voiced frames is not a turn.
+                    # The 10 s overflow used to run the turn anyway, and STT answered "no speech
+                    # recognised" — an empty utterance is the room, not a question, so it ends
+                    # idle without a run_turn, a transcript or a failed latency record.
+                    return self._move("idle")
                 return self._move("thinking", ("run_turn",))
             # speech_start/speech_end inside an utterance, and a repeated trigger, are noise:
             # the utterance is closed by the VAD's EOU, not by a pause.
@@ -509,6 +527,12 @@ class VoiceLoop:
         # Node 5.2: one stopwatch per turn, shared with the speak pipeline and the player.
         self._latency: LatencyRecorder = latency if latency is not None else LatencyRecorder()
         self._latency_turn_id: str | None = None
+        # Node 8.3(a): a barge-in candidate from the VAD and the instant the driver saw it. The
+        # start does not reach the reducer until the utterance has outlasted
+        # :data:`BARGE_IN_MIN_VOICED_MS` on this clock — a blip is the room, an utterance is a
+        # person — and the timer is what keeps a real barge-in inside SP-3's 300 ms budget.
+        self._pending_barge_in: tuple[VoiceEvent, float] | None = None
+        self._barge_in_timer: asyncio.TimerHandle | None = None
 
     @property
     def state(self) -> VoiceState:
@@ -565,6 +589,7 @@ class VoiceLoop:
         self._latency_turn_id = None
         self._machine.reset()
         self._utterance_id = None
+        self._clear_barge_in("the loop stopped")
         self._loop = None
 
     def submit(self, event: VoiceEvent) -> None:
@@ -597,7 +622,21 @@ class VoiceLoop:
             # Self-hearing right after playback: drop it before the machine can start a turn.
             return Transition(state=self._machine.state)
 
+        if self._defer_barge_in(event):
+            # Heard while she is speaking: held until the utterance proves it is not a blip.
+            return Transition(state=self._machine.state)
+
+        if self._pending_barge_in is not None and event.kind in _CLOSE_KINDS:
+            return await self._resolve_barge_in(event)
+
+        return await self._apply_locked(event)
+
+    async def _apply_locked(self, event: VoiceEvent) -> Transition:
         transition = self._machine.handle(event)
+        if transition.state != "speaking":
+            # The turn is over (ok, failed, cancelled or barged in): a candidate that was still
+            # being confirmed can no longer cut anything, so it is dropped, not replayed later.
+            self._clear_barge_in("the turn ended first")
         if event.kind == "speak_done":
             self._speak_ended_at = self._clock()
         if transition.changed and transition.state == "listening":
@@ -641,7 +680,9 @@ class VoiceLoop:
         Three rules, in order:
 
         * the while-speaking case belongs to the reducer's :data:`ECHO_BARGE_IN_THRESHOLD` rule, so
-          it is never dropped here — a person above the threshold still barges in;
+          it is never dropped here — a person above the threshold still barges in, and since node
+          8.3(a) the driver holds that start for :data:`BARGE_IN_MIN_VOICED_MS` instead of dropping
+          it, so a blip of her own voice is not a barge-in either;
         * playback that is *active* in any other state is her voice: ``/voice/preview`` plays while
           the loop is ``idle``, and the 6.2 run turned two previews into user turns because the old
           guard only looked at ``SPEAK`` (node 5.4);
@@ -666,6 +707,95 @@ class VoiceLoop:
         if ended is None:
             return False
         return self._clock() - ended < ECHO_TAIL_MS / 1_000.0
+
+    # ------------------------------------------------------------- barge-in confirmation (8.3)
+
+    def _defer_barge_in(self, event: VoiceEvent) -> bool:
+        """Hold a start that would barge in, until the driver's clock confirms it (node 8.3a).
+
+        The reducer's rule (:data:`ECHO_BARGE_IN_THRESHOLD` while ``speaking``) is untouched: the
+        driver simply refuses to *deliver* the start yet. ``speaking`` **is** "playback is active"
+        for this guard — the player's ``note_playback`` boundary is what the echo rules above use,
+        and depending on it here would make the guard race the player's own reporting.
+
+        Returns:
+            Whether the event was held (it must not reach the reducer on this dispatch).
+        """
+        if event.kind != "speech_start" or self._machine.state != "speaking":
+            return False
+        if event.score < ECHO_BARGE_IN_THRESHOLD:
+            return False
+        if self._pending_barge_in is not None:
+            # One candidate per utterance: the VAD cannot emit two starts without a close, so a
+            # second one is a duplicate of the first, not a new utterance.
+            return True
+        self._pending_barge_in = (event, self._clock())
+        self._arm_barge_in_timer()
+        return True
+
+    async def _resolve_barge_in(self, event: VoiceEvent) -> Transition:
+        """Decide a held start when its utterance closes (8.3a): commit it, or drop the blip."""
+        pending = self._pending_barge_in
+        if pending is None:  # pragma: no cover - the caller checks the slot
+            return await self._apply_locked(event)
+        start, stamp = pending
+        if (self._clock() - stamp) * 1_000.0 < BARGE_IN_MIN_VOICED_MS:
+            self._clear_barge_in("the utterance was a blip")
+            return Transition(state=self._machine.state)
+        self._clear_barge_in("the utterance outlasted a blip")
+        transition = await self._apply_locked(start)
+        if event.kind != "speech_end":
+            # The close carries the utterance this barge-in opened (a stream that closes straight
+            # into EOU/overflow): it still runs its turn, once, on that one event.
+            await self._apply_locked(event)
+        return transition
+
+    def _arm_barge_in_timer(self) -> None:
+        """Schedule the confirmation, so a real barge-in never waits for the VAD's EOU (SP-3 5b)."""
+        delay = BARGE_IN_MIN_VOICED_MS / 1_000.0
+        self._barge_in_timer = asyncio.get_running_loop().call_later(
+            delay, self._on_barge_in_timeout
+        )
+
+    def _on_barge_in_timeout(self) -> None:
+        """The held utterance outlived a blip: confirm it on the driver's clock."""
+        self._barge_in_timer = None
+        if self._pending_barge_in is None:
+            return
+        try:
+            asyncio.get_running_loop().create_task(
+                self._commit_barge_in(), name="allice-voice-barge-in"
+            )
+        except RuntimeError:  # pragma: no cover - the loop is closing under us
+            self._clear_barge_in("the loop closed")
+
+    async def _commit_barge_in(self) -> None:
+        """Deliver a held start the clock has confirmed (never the close, when it never comes)."""
+        try:
+            async with self._dispatch_lock:
+                pending = self._pending_barge_in
+                if pending is None or self._machine.state != "speaking":
+                    self._clear_barge_in("the turn ended first")
+                    return
+                start, stamp = pending
+                self._clear_barge_in("confirmed by the clock")
+                logger.debug(
+                    "voice: barge-in confirmed after %.0f ms of speech",
+                    (self._clock() - stamp) * 1_000,
+                )
+                await self._apply_locked(start)
+        except Exception:  # the confirm task has no caller to raise to
+            logger.exception("voice: the barge-in confirmation failed")
+
+    def _clear_barge_in(self, reason: str) -> None:
+        """Forget the held start and its timer (already applied, dropped, or out of scope)."""
+        if self._pending_barge_in is not None:
+            logger.debug("voice: the barge-in candidate was dropped (%s)", reason)
+        self._pending_barge_in = None
+        timer = self._barge_in_timer
+        self._barge_in_timer = None
+        if timer is not None:
+            timer.cancel()
 
     # ------------------------------------------------------------------ latency (node 5.2)
 
@@ -717,11 +847,18 @@ class VoiceLoop:
         """Wait until the queue is drained and no turn/playback task is running.
 
         Used by the tests and by shutdown. A turn finishes by *submitting* an event, so "done"
-        means the queue is empty again, not just that the task ended.
+        means the queue is empty again, not just that the task ended. A barge-in held for its
+        :data:`BARGE_IN_MIN_VOICED_MS` is work in flight too: settling before it is decided would
+        hide the very turn the confirmation produces.
         """
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
-            if self._queue.empty() and not self._active():
+            if (
+                self._queue.empty()
+                and not self._active()
+                and self._pending_barge_in is None
+                and self._barge_in_timer is None
+            ):
                 return
             await asyncio.sleep(0.005)
         raise TimeoutError("the voice loop did not settle")
