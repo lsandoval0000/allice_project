@@ -68,6 +68,29 @@ export const NO_LINT_TEXT = "No lint warnings.";
 /** Shown when a proposal declares no capability (an instructions-only skill). */
 export const NO_CAPABILITIES_TEXT = "none";
 
+/**
+ * The dry-run verdicts that forbid an accept (GR-035, node 8.2).
+ *
+ * The sidecar refuses these server-side with a 422; the card must not offer a button that can only
+ * fail. `ok` and `skipped` are the two that may be accepted, exactly like `DryRun.ok` in Python.
+ */
+export const BLOCKING_DRY_RUN_STATUSES: ReadonlySet<ProposalDryRunStatus> = new Set([
+  "failed",
+  "timeout",
+  "violation",
+]);
+
+/** The line the card shows when the dry run forbids accepting it. */
+export const ACCEPT_BLOCKED_TEXT = "Accept is disabled: the dry run did not pass";
+
+/** The blocked line with the sidecar's own verdict and sentence, so the cause is on screen. */
+export function acceptBlockedText(status: ProposalDryRunStatus, detail: string): string {
+  const reason = detail.trim();
+  return reason.length > 0
+    ? `${ACCEPT_BLOCKED_TEXT} (${status}: ${reason}).`
+    : `${ACCEPT_BLOCKED_TEXT} (${status}).`;
+}
+
 /** The queued decisions, as the card renders them. */
 export type ProposalDecisionKind = "accept" | "dismiss";
 
@@ -152,7 +175,10 @@ function existingCard(list: HTMLElement, proposalId: string): HTMLElement | null
 
 function setButtonsEnabled(card: HTMLElement, enabled: boolean): void {
   for (const button of card.querySelectorAll<HTMLButtonElement>(".proposal-card__action")) {
-    button.disabled = !enabled;
+    // A blocked dry run keeps Accept dead even when a retryable refusal restores the buttons
+    // (GR-035, node 8.2): Dismiss stays available, accepting does not.
+    const blocked = card.dataset.dryRun === "blocking" && button.dataset.decision === "accept";
+    button.disabled = !enabled || blocked;
   }
 }
 
@@ -328,6 +354,11 @@ export function renderProposal(
     if (card.dataset.status !== "pending") {
       return;
     }
+    if (decision === "accept" && card.dataset.dryRun === "blocking") {
+      // The button is disabled; this is the second wall, so a synthetic click cannot post a
+      // decision the sidecar would refuse with a 422 (GR-035, node 8.2).
+      return;
+    }
     // A second click while the first request is in flight would be a second accept attempt.
     card.dataset.status = "deciding";
     setButtonsEnabled(card, false);
@@ -363,15 +394,14 @@ export function renderProposal(
       if (!card.isConnected) {
         return;
       }
-      if (described.dryRun === null) {
+      const verdict = described.dryRun;
+      if (verdict === null) {
         dryRun.textContent = described.detail ?? DRY_RUN_UNKNOWN_TEXT;
         dryRun.dataset.state = "unknown";
       } else {
-        const detail = described.dryRun.detail.trim();
-        dryRun.textContent = detail
-          ? `${described.dryRun.status} — ${detail}`
-          : described.dryRun.status;
-        dryRun.dataset.state = described.dryRun.status;
+        const detail = verdict.detail.trim();
+        dryRun.textContent = detail ? `${verdict.status} — ${detail}` : verdict.status;
+        dryRun.dataset.state = verdict.status;
       }
       if (
         described.known &&
@@ -382,6 +412,19 @@ export function renderProposal(
         card.dataset.status = "decided";
         status.textContent = `This proposal was already ${described.status}.`;
         setButtonsEnabled(card, false);
+        return;
+      }
+      if (
+        verdict !== null &&
+        BLOCKING_DRY_RUN_STATUSES.has(verdict.status) &&
+        card.dataset.status === "pending"
+      ) {
+        // The server says 422 for exactly this verdict, so the card must not offer the decision
+        // (GR-035, node 8.2). The sentence is the dry run's own, and Dismiss stays available.
+        card.dataset.dryRun = "blocking";
+        status.dataset.tone = "error";
+        status.textContent = acceptBlockedText(verdict.status, verdict.detail);
+        setButtonsEnabled(card, true);
       }
     },
     (error: unknown) => {

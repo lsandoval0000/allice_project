@@ -11,6 +11,12 @@
  * - `quarantined` → **Re-arm to draft** only, because leaving quarantine is an explicit action
  *   rather than a rung of the ordinary ladder (GR-028).
  *
+ * One edge can be drawn dead: when the skill's originating proposal recorded a blocking dry run,
+ * a promotion to `trusted` answers **409** server-side, so the Promote button is disabled and
+ * carries the same sentence the row shows (`actionAvailability`, GR-035 node 8.2). The button is
+ * still drawn — the ladder's shape does not change — it simply no longer offers an action that can
+ * only fail.
+ *
  * Everything the sidecar answers is drawn as data — the library can be missing (no memory
  * database, so nowhere to keep trust) or unreadable, and the tab says so instead of failing. Run Now
  * starts a run through `POST /skills/{name}/run`; the run's own steps appear in the **chat** window's
@@ -186,6 +192,50 @@ export function lastRunLine(skill: Skill): string {
 }
 
 /**
+ * Why this skill's dry run blocks it, in the words the row carries (GR-035, node 8.2).
+ *
+ * `null` when nothing blocks. This is the reason the sidecar put on the row — the scan that
+ * quarantined an already-trusted skill writes exactly this — so the tab never invents a cause and
+ * never shows a bare "quarantined" without it.
+ */
+export function blockedReasonLine(skill: Skill): string | null {
+  if (!skill.dryRunBlocked) {
+    return null;
+  }
+  const reason = skill.blockedReason ?? "the dry run of the proposal that created it failed";
+  return `Blocked by its dry run: ${reason}`;
+}
+
+/** Whether one ladder button may be pressed, and the sentence that says why not. */
+export interface SkillControlState {
+  readonly enabled: boolean;
+  /** Why the control is disabled — always a sentence a person can act on. */
+  readonly reason: string | null;
+}
+
+/**
+ * The one place a trust button's state is decided (GR-035, node 8.2).
+ *
+ * Promotion to `trusted` is the only edge the sidecar can refuse for a reason this page already
+ * knows: when the skill's originating proposal recorded a blocking dry run, `POST /skills/{name}/
+ * trust` answers **409**, and the row carries that same sentence. Offering the button anyway would
+ * be a control that can only fail — the untruth 8.2(d) removed from the chat card's Accept. The
+ * server's 409 stays in place as the real gate; this only stops the page from promising it.
+ *
+ * Every other edge is never blocked here: quarantining is always allowed, and re-arming is the
+ * only way out of quarantine, so a blocked row must still offer it.
+ */
+export function actionAvailability(skill: Skill, action: SkillAction): SkillControlState {
+  if (action.kind === "promote") {
+    const reason = blockedReasonLine(skill);
+    if (reason !== null) {
+      return { enabled: false, reason };
+    }
+  }
+  return { enabled: true, reason: null };
+}
+
+/**
  * The library folder, derived from a skill's own path (every skill is a folder directly under it).
  *
  * `null` for an empty library: with no skill there is nothing to derive from, and inventing a path
@@ -334,8 +384,8 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
 
   function renderSkill(skill: Skill, listing: SkillsListing): HTMLElement {
     const actions = actionsFor(skill.trust);
-    const buttons = actions.map((action) =>
-      h("button", {
+    const buttons = actions.map((action) => {
+      const button = h("button", {
         class: action.kind === "quarantine" ? "button button--danger" : "button",
         text: action.label,
         attrs: {
@@ -343,8 +393,18 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
           "data-action": action.kind,
           "data-skill-name": skill.name,
         },
-      }),
-    );
+      });
+      // A promotion the sidecar would answer with 409 is drawn dead, with the row's own sentence
+      // as its explanation (GR-035, node 8.2) — never a button that can only fail.
+      const availability = actionAvailability(skill, action);
+      if (!availability.enabled) {
+        button.disabled = true;
+        if (availability.reason !== null) {
+          button.title = availability.reason;
+        }
+      }
+      return button;
+    });
     actions.forEach((action, index) => {
       buttons[index]?.addEventListener("click", () => {
         void apply(skill, action, buttons);
@@ -393,6 +453,18 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
     if (run.reason !== null) {
       children.push(
         h("p", { class: "hint skill__run-hint", text: `Run Now is off: ${run.reason}.` }),
+      );
+    }
+    const blocked = blockedReasonLine(skill);
+    if (blocked !== null) {
+      // The row's own reason, drawn beside the badge: a quarantined skill must never read as a
+      // decision the person made without the cause that produced it (GR-035, node 8.2).
+      children.push(
+        h("p", {
+          class: "hint skill__blocked",
+          text: blocked,
+          attrs: { "data-blocked": "true" },
+        }),
       );
     }
 

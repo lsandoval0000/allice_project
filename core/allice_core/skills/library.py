@@ -35,14 +35,17 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from allice_core.skills.loader import Skill, scan
 from allice_core.skills.trust import TrustLevel, TrustRecord, TrustStore, UnknownSkill
 
 __all__ = [
+    "DryRunBlocked",
+    "ProposalGate",
     "SkillEntry",
     "SkillLibrary",
     "SkillLibraryStatus",
@@ -62,6 +65,28 @@ class SkillLibraryUnavailable(RuntimeError):
     the same degrade shape ``/memory/*`` uses: a feature that is off or broken is a state the tab
     draws, not a 500.
     """
+
+
+class ProposalGate(Protocol):
+    """What the library needs from the review queue: which of its skills a dry run blocks (8.2).
+
+    Structural on purpose. ``proposer`` builds a reviewer over a library, so the library cannot
+    import ``proposer`` without a cycle; a protocol keeps the dependency pointing one way and still
+    lets a test hand in a two-line fake instead of a real queue. ``Mapping`` is *skill name* →
+    the blocking sentence :func:`allice_core.skills.proposer.dry_run_block` produced.
+    """
+
+    def dry_run_blocks(self) -> Mapping[str, str]: ...
+
+
+class DryRunBlocked(RuntimeError):
+    """A promotion to ``trusted`` was refused because the skill's proposal failed its dry run.
+
+    A 409 at the route, and deliberately *not* :class:`InvalidTrustTransition`: the ladder has the
+    ``reviewed → trusted`` edge, and this refusal comes from the skill's own history instead
+    (GR-035, node 8.2). Nothing is written when it is raised.
+    """
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +110,10 @@ class SkillEntry:
     ``capabilities`` is a sorted tuple of the closed-nine literals; ``entry`` and ``path`` are
     absolute strings because that is what the loader resolved, and the tab shows them as the places
     a person has to look at.
+
+    ``blocked_reason`` is why the skill's originating proposal may not run — a dry run that failed,
+    timed out or was refused as a violation (GR-035, node 8.2). ``None`` is the ordinary case; a
+    reason on a ``trusted`` row means the scan has just quarantined it, and the tab draws it.
     """
 
     name: str
@@ -96,6 +125,12 @@ class SkillEntry:
     fail_count: int
     entry: str | None
     path: str
+    blocked_reason: str | None = None
+
+    @property
+    def dry_run_blocked(self) -> bool:
+        """Whether a failed dry run is on record for this skill (the wire's ``dryRunBlocked``)."""
+        return self.blocked_reason is not None
 
 
 class SkillLibrary:
@@ -103,11 +138,32 @@ class SkillLibrary:
 
     Constructing this touches nothing: the root is computed (never created) and the store is
     borrowed from the memory service, so building an app costs no I/O.
+
+    ``proposals`` is the review queue the dry-run rule reads (node 8.2). It is optional — a library
+    with no queue (a hand-built one in a test, a skill dropped in by hand) simply has no opinions
+    about dry runs — and it is **injected**, never opened here: the proposals folder belongs to
+    :class:`~allice_core.skills.proposer.ProposalReviewer`, and a second reader would be a second
+    source of truth. :meth:`attach_proposals` is how production wires it.
     """
 
-    def __init__(self, root: Path, trust_store: TrustStore) -> None:
+    def __init__(
+        self,
+        root: Path,
+        trust_store: TrustStore,
+        *,
+        proposals: ProposalGate | None = None,
+    ) -> None:
         self._root = Path(root)
         self._trust = trust_store
+        self._proposals = proposals
+
+    def attach_proposals(self, queue: ProposalGate) -> None:
+        """Wire the review queue this library checks before trusting (or keeping trusted) a skill.
+
+        Called by :class:`~allice_core.skills.proposer.ProposalReviewer`'s constructor: the queue is
+        built over the library, so it cannot be passed in when the library is built.
+        """
+        self._proposals = queue
 
     @property
     def root(self) -> Path:
@@ -142,6 +198,13 @@ class SkillLibrary:
         front matter exactly once, and an existing row is left where it is (only its ``path`` is
         refreshed). That is why a promotion or a quarantine survives the next scan.
 
+        It is also where a **trusted** skill whose originating proposal recorded a blocking dry run
+        is quarantined (GR-035, node 8.2). A skill accepted before the rule existed — the measured
+        artefact ``notepad-write-verify-text`` — would otherwise keep running silently after a dry
+        run that raised; the scan is the one moment that sees every skill and can still act. A
+        ``trusted → quarantined`` is a legal ladder edge, the reason is logged and carried on the
+        entry, and a quarantine is never lifted here (only an explicit re-arm does that).
+
         Raises:
             SkillLibraryUnavailable: the trust table could not be written or read.
         """
@@ -152,7 +215,21 @@ class SkillLibrary:
         except sqlite3.Error as exc:
             logger.warning("the skills trust table could not be read: %s", exc)
             raise SkillLibraryUnavailable(f"{_STORAGE_FAILURE}: {exc}") from exc
-        return tuple(_entry(skill, records.get(skill.name)) for skill in skills)
+        blocked = self._blocks()
+        entries: list[SkillEntry] = []
+        for skill in skills:
+            reason = blocked.get(skill.name)
+            record = records.get(skill.name)
+            if reason is not None and record is not None and record.trust == "trusted":
+                logger.warning(
+                    "the skill %r was quarantined at scan time: %s", skill.name, reason
+                )
+                try:
+                    record = self._trust.set(skill.name, "quarantined")
+                except sqlite3.Error as exc:
+                    raise SkillLibraryUnavailable(f"{_STORAGE_FAILURE}: {exc}") from exc
+            entries.append(_entry(skill, record, blocked_reason=reason))
+        return tuple(entries)
 
     def skills(self) -> tuple[Skill, ...]:
         """Every scanned skill, by name — the read the matcher indexes.
@@ -186,17 +263,26 @@ class SkillLibrary:
         than a stale row the person can no longer see — and so the row exists for a skill that was
         dropped in since the last read.
 
+        **A promotion to ``trusted`` is also a dry-run question** (GR-035, node 8.2): the ladder
+        has the edge, but a skill whose originating proposal recorded a failed, timed-out or
+        violating dry run must not reach the one level that runs silently. That is checked before
+        the ladder is asked, so nothing is written when it refuses.
+
         Raises:
             UnknownSkill: no folder with that name.
+            DryRunBlocked: the skill's proposal recorded a blocking dry run (a 409 at the route).
             InvalidTrustTransition: the ladder has no edge from the current level to ``target``.
             SkillLibraryUnavailable: the trust table could not be read or written.
         """
         skill = self._skill(name)
+        reason = self._blocks().get(name)
+        if target == "trusted" and reason is not None:
+            raise DryRunBlocked(f"the skill {name!r} cannot become 'trusted': {reason}")
         try:
             record = self._trust.set(name, target)
         except sqlite3.Error as exc:
             raise SkillLibraryUnavailable(f"{_STORAGE_FAILURE}: {exc}") from exc
-        return _entry(skill, record)
+        return _entry(skill, record, blocked_reason=reason)
 
     def rearm(self, name: str) -> SkillEntry:
         """Bring a quarantined skill back to ``draft`` (the only way out of quarantine).
@@ -211,7 +297,7 @@ class SkillLibrary:
             record = self._trust.rearm(name)
         except sqlite3.Error as exc:
             raise SkillLibraryUnavailable(f"{_STORAGE_FAILURE}: {exc}") from exc
-        return _entry(skill, record)
+        return _entry(skill, record, blocked_reason=self._blocks().get(name))
 
     def reveal(self) -> Path:
         """Open the library folder in the person's file manager; create it when it is missing.
@@ -238,6 +324,16 @@ class SkillLibrary:
 
     # ------------------------------------------------------------------ internals
 
+    def _blocks(self) -> Mapping[str, str]:
+        """The blocking dry-run sentence per skill name, or an empty map with no queue.
+
+        One call per scan/promotion rather than one per skill: the queue reads its folder once, and
+        a library tick must not become a directory walk per row.
+        """
+        if self._proposals is None:
+            return {}
+        return self._proposals.dry_run_blocks()
+
     def _skill(self, name: str) -> Skill:
         """The scanned skill called ``name``, after re-seeding the ladder (shared by the writes)."""
         skills = _scan(self._root)
@@ -259,11 +355,14 @@ def _scan(root: Path) -> tuple[Skill, ...]:
     return skills
 
 
-def _entry(skill: Skill, record: TrustRecord | None) -> SkillEntry:
+def _entry(
+    skill: Skill, record: TrustRecord | None, *, blocked_reason: str | None = None
+) -> SkillEntry:
     """Merge one scanned folder with its row (falling back to the declaration if it is unseeded).
 
     The fallback is unreachable through :meth:`SkillLibrary.list`, which seeds first; it exists so
-    this function cannot invent a level when it is handed a skill alone.
+    this function cannot invent a level when it is handed a skill alone. ``blocked_reason`` is the
+    queue's verdict, passed through so a row and its reason cannot disagree.
     """
     return SkillEntry(
         name=skill.name,
@@ -275,6 +374,7 @@ def _entry(skill: Skill, record: TrustRecord | None) -> SkillEntry:
         fail_count=record.fail_count if record is not None else 0,
         entry=str(skill.entry) if skill.entry is not None else None,
         path=str(skill.path),
+        blocked_reason=blocked_reason,
     )
 
 

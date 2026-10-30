@@ -273,6 +273,16 @@ def test_seeding_never_overwrites_a_promoted_or_quarantined_level(
     assert record is not None
     assert record.trust == "trusted"
 
+    # The second half the name claims: the same re-scan does not lift a quarantine either, even
+    # when the folder now declares ``trusted`` — GR-028 makes ``rearm`` the only door.
+    ladder.set("grown", "quarantined")
+    assert ladder.seed([_skill(tmp_path / "lib", "grown", trust="trusted")]) == 0
+    quarantined = ladder.get("grown")
+    assert quarantined is not None
+    assert quarantined.trust == "quarantined"
+    # ...and the level in force still refuses to run, even with the opt-in flag on.
+    assert ladder.run_permission("grown", PERMISSIVE) == "refuse"
+
 
 def test_seeding_refreshes_the_path_of_an_existing_row(store: MemoryStore, tmp_path: Path) -> None:
     """A relocated data home must not leave the row pointing at the old folder."""

@@ -23,6 +23,7 @@ import type { BackendStatus, ChatEventName, ChatEventPayloads } from "../../shar
 import type { ProposalDecision, Skill, SkillProposal } from "../settings/skillsApi";
 import { attachBackend, type ChatBackend, MESSAGE_LIST_ID, mountChat } from "./chat";
 import {
+  ACCEPT_BLOCKED_TEXT,
   ACCEPT_TEXT,
   attachProposalCard,
   DISMISS_TEXT,
@@ -131,6 +132,8 @@ function skill(overrides: Partial<Skill> = {}): Skill {
     failCount: 0,
     entry: "scripts/main.py",
     path: "C:\\Users\\tester\\AppData\\Roaming\\Allice\\skills\\note-writer",
+    dryRunBlocked: false,
+    blockedReason: null,
     ...overrides,
   };
 }
@@ -210,6 +213,10 @@ function card(): HTMLElement | null {
 
 function buttons(): HTMLButtonElement[] {
   return [...root.querySelectorAll<HTMLButtonElement>(".proposal-card__action")];
+}
+
+function dryRunRow(): string {
+  return card()?.querySelector(".proposal-card__dry-run")?.textContent ?? "";
 }
 
 // --- the slot -------------------------------------------------------------
@@ -493,6 +500,57 @@ describe("the listing read", () => {
       "the skills library is not running yet",
     );
     expect(buttons().every((button) => button.disabled)).toBe(false);
+  });
+
+  it("disables Accept and shows the sentence when the dry run blocks it", async () => {
+    // GR-035 / node 8.2: the sidecar answers 422 for exactly this verdict, so the card must not
+    // offer the click. Dismiss stays available, because dismissing writes nothing.
+    const detail = "AttributeError: 'NoneType' object has no attribute 'call'";
+    const { api } = fakeApi({
+      describe: async () => ({
+        known: true,
+        status: "pending",
+        dryRun: { status: "failed", detail },
+        detail: null,
+      }),
+    });
+    renderProposal(root, ANNOUNCEMENT, api);
+
+    await until(
+      () =>
+        card()?.querySelector<HTMLElement>(".proposal-card__dry-run")?.dataset.state === "failed",
+      "the failed verdict",
+    );
+    const [accept, dismiss] = buttons();
+    expect(accept?.disabled).toBe(true);
+    expect(dismiss?.disabled).toBe(false);
+    expect(dryRunRow()).toBe(`failed — ${detail}`);
+    const sentence = card()?.querySelector(".proposal-card__status")?.textContent ?? "";
+    expect(sentence).toContain(ACCEPT_BLOCKED_TEXT);
+    expect(sentence).toContain(detail);
+  });
+
+  it("never posts an accept for a blocked verdict, even from a synthetic click", async () => {
+    const { api, calls } = fakeApi({
+      describe: async () => ({
+        known: true,
+        status: "pending",
+        dryRun: { status: "violation", detail: "the script called an undeclared tool" },
+        detail: null,
+      }),
+    });
+    renderProposal(root, ANNOUNCEMENT, api);
+
+    await until(() => card()?.dataset.dryRun === "blocking", "the blocked card");
+    const accept = buttons()[0];
+    expect(accept?.disabled).toBe(true);
+    // Widen the wall the button itself cannot: a synthetic click must still not post the accept.
+    if (accept !== undefined) {
+      accept.disabled = false;
+      accept.click();
+    }
+
+    expect(calls).toEqual([]);
   });
 });
 

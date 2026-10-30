@@ -78,6 +78,9 @@ SKILL_KEYS = {
     "failCount",
     "entry",
     "path",
+    # GR-035 / node 8.2: the dry-run rule's verdict on the proposal that created the skill.
+    "dryRunBlocked",
+    "blockedReason",
 }
 
 

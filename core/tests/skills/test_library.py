@@ -17,6 +17,7 @@ install gets the folder created first.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 from collections.abc import Iterator
@@ -26,6 +27,7 @@ import pytest
 
 from allice_core.memory.db import MemoryStore
 from allice_core.skills.library import (
+    DryRunBlocked,
     SkillLibrary,
     SkillLibraryUnavailable,
 )
@@ -291,3 +293,95 @@ def test_reveal_reports_a_folder_it_cannot_create(
         library.reveal()
 
     assert "could not be created" in str(raised.value)
+
+
+# ------------------------------------------------------- GR-035 / node 8.2: the dry-run rule
+# The library is one of the three gates the rule has: a promotion to ``trusted`` is refused, and a
+# skill already at ``trusted`` is quarantined by the next scan. Both read the queue's verdict, never
+# the filesystem's — the queue is injected, so these tests can state it in one line.
+
+
+class _Queue:
+    """A ``ProposalGate`` with one blocking sentence per skill name."""
+
+    def __init__(self, blocks: dict[str, str]) -> None:
+        self._blocks = blocks
+
+    def dry_run_blocks(self) -> dict[str, str]:
+        return dict(self._blocks)
+
+
+BLOCK = "the dry run failed: AttributeError: 'NoneType' object has no attribute 'call'"
+
+
+def test_promotion_to_trusted_is_refused_when_the_queue_blocks_and_nothing_is_written(
+    store: MemoryStore, root: Path
+) -> None:
+    """8.2 (b) at the ladder: the edge exists, but the skill's history forbids taking it."""
+    _write(root, "note-writer", trust="reviewed")
+    library = SkillLibrary(
+        root, TrustStore(store), proposals=_Queue({"note-writer": BLOCK})
+    )
+
+    with pytest.raises(DryRunBlocked) as raised:
+        library.set_trust("note-writer", "trusted")
+
+    assert "cannot become 'trusted'" in str(raised.value)
+    assert BLOCK in str(raised.value)
+    row = TrustStore(store).get("note-writer")
+    assert row is not None
+    assert row.trust == "reviewed", "a refused promotion writes nothing"
+
+
+def test_a_trusted_skill_blocked_by_the_queue_is_quarantined_by_the_scan(
+    store: MemoryStore, root: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """8.2 (c) at the scan: the row moves, the entry carries the reason, and the log says so."""
+    caplog.set_level(logging.WARNING, logger="allice_core.skills.library")
+    _write(root, "note-writer", trust="trusted")
+    library = SkillLibrary(
+        root, TrustStore(store), proposals=_Queue({"note-writer": BLOCK})
+    )
+
+    entry = library.list()[0]
+
+    assert entry.trust == "quarantined"
+    assert entry.dry_run_blocked is True
+    assert entry.blocked_reason == BLOCK
+    assert "was quarantined at scan time" in caplog.text
+    assert BLOCK in caplog.text
+    row = TrustStore(store).get("note-writer")
+    assert row is not None
+    assert row.trust == "quarantined"
+    # A quarantine is not lifted by the scan that made it: a second read is stable.
+    assert library.list()[0].trust == "quarantined"
+
+
+def test_a_blocked_skill_that_is_not_trusted_is_reported_but_left_where_it_is(
+    store: MemoryStore, root: Path
+) -> None:
+    """The scan only quarantines ``trusted``; a draft/reviewed skill just carries the reason."""
+    _write(root, "note-writer", trust="reviewed")
+    library = SkillLibrary(
+        root, TrustStore(store), proposals=_Queue({"note-writer": BLOCK})
+    )
+
+    entry = library.list()[0]
+
+    assert entry.trust == "reviewed"
+    assert entry.dry_run_blocked is True
+    assert entry.blocked_reason == BLOCK
+
+
+def test_a_library_with_no_queue_has_no_opinion_about_dry_runs(
+    store: MemoryStore, root: Path
+) -> None:
+    """The dependency is optional: a hand-built library keeps working exactly as before."""
+    _write(root, "note-writer", trust="trusted")
+    library = SkillLibrary(root, TrustStore(store))
+
+    entry = library.list()[0]
+
+    assert entry.trust == "trusted"
+    assert entry.blocked_reason is None
+

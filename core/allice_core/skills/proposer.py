@@ -27,11 +27,20 @@ Four rules shape it, and each one is a place the design could have gone wrong:
   audit row and no chance of the proposal acting on the machine before anyone read it. A failed dry
   run does **not** suppress the proposal either: it is recorded as a verdict and the card shows it,
   because "it crashed on a `KeyError`" is exactly the sort of thing a reviewer should know.
+* **The script must speak tools, not capabilities.** The RPC takes a *tool* name (``app.launch``)
+  and its capability (``proc.run``) is only what the runner checks. A model shown a list of
+  capabilities wrote ``call("proc.run")``, the proposal was accepted, and the skill quarantined
+  itself on its first run. So the instructions carry the **live registry's** catalogue — each tool
+  with the parameters read off its own declaration — and the dry run refuses any call the catalogue
+  (or the declared capabilities) cannot serve, naming the bad name in the verdict.
 
 One bounded model call, one attempt, no retries (node 4.1). A failure at any stage — no key, a
 timeout, prose instead of JSON, a name the loader refuses, a folder that cannot be written — writes
-nothing at all and returns ``None`` with the reason in the log. A half-written proposal on a card is
-worse than no card: it would be reviewed as if it were complete.
+nothing and returns ``None``. Every **generation** failure is also made visible rather than logged
+and forgotten: a ``WARNING`` on the sidecar's stderr and one JSON line in
+``<data home>/proposal-failures.jsonl`` (:data:`FAILURE_FILE_NAME`). A half-written proposal on a
+card is worse than no card: it would be reviewed as if it were complete, but a generation that
+silently never happened is worse still — the person sees no card and no reason.
 
 **Triggers** (node 4.1 (e), deliberately narrow): at least :data:`PROPOSAL_MIN_STEPS` recorded
 steps, no skill of the generated name in the library, and — enforced one level up, per process — at
@@ -44,6 +53,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import inspect
 import json
 import logging
 import os
@@ -54,6 +64,7 @@ import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 
@@ -64,7 +75,9 @@ from pydantic_ai import Agent
 from allice_core import paths as paths_module
 from allice_core.agent import ModelProvider
 from allice_core.control.capabilities import ALL_CAPABILITIES
+from allice_core.control.files import fs_tools
 from allice_core.control.redact import redact_text
+from allice_core.control.registry import ToolSpec
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import SKILL_PROPOSAL, SkillProposal
 from allice_core.skills import lint as lint_module
@@ -79,7 +92,9 @@ if TYPE_CHECKING:
     from allice_core.control.planner import StepRecord
 
 __all__ = [
+    "BLOCKING_DRY_RUN_STATUSES",
     "DRY_RUN_TIMEOUT_S",
+    "FAILURE_FILE_NAME",
     "GENERATION_TIMEOUT_S",
     "MAX_DIFF_CHARS",
     "PROPOSAL_FILE_NAME",
@@ -96,6 +111,7 @@ __all__ = [
     "ReviewOutcome",
     "SkillProposer",
     "UnknownProposal",
+    "dry_run_block",
     "lint_messages",
     "load_proposal",
     "proposal_diff",
@@ -114,7 +130,29 @@ _STAGING_PREFIX: Final = ".skill-proposal-"
 #: How long one proposal may take to write a skill. A generation is a single structured answer, not
 #: a conversation; anything slower is the gateway, and the task's own success must not be waiting on
 #: it (the hand-off is a background task, so this bound only decides when to give up).
-GENERATION_TIMEOUT_S: Final = 20.0
+#:
+#: Measured on the reference machine's gateway (``mimo-v2.6-flash``, SP-7 node 6.2): one 6,947
+#: character answer took **154.5 s**, and a full ``propose()`` **183.6 s**. The 20 s this constant
+#: used to hold was ~8x below what the gateway actually does, so the post-task hook could never
+#: finish and the person simply saw no card. 240 s is the measured worst case plus ~55 % headroom —
+#: enough for a slower day, still bounded, and overridable per instance
+#: (``SkillProposer(generation_timeout_s=…)``) exactly like :data:`DRY_RUN_TIMEOUT_S`, which is the
+#: module's established pattern for a clock a test or a deployment needs to change. It is
+#: deliberately **not** a settings section: a person has no way to reason about this number, and a
+#: configurable generation budget is how "it sometimes makes no card" becomes unexplainable.
+GENERATION_TIMEOUT_S: Final = 240.0
+
+#: Where a failed generation is recorded, under the data home
+#: (``%APPDATA%\\Allice\\proposal-failures.jsonl``): one JSON object per attempt, appended.
+#:
+#: It exists because the sidecar's stderr is not a surface a person has: the Rust supervisor drains
+#: it into a one-line tail that is only printed when the process dies
+#: (``src-tauri/src/sidecar.rs``), so a ``logger.warning`` about a timed-out proposal never reaches
+#: the app's window. This file is the durable half of
+#: :meth:`SkillProposer._report_failure`; the warning on stderr is the other half, for a sidecar run
+#: in a terminal. Bounded per field and one line per failed generation, the same shape (and the same
+#: no-rotation rule) as ``audit.jsonl``.
+FAILURE_FILE_NAME: Final = "proposal-failures.jsonl"
 
 #: How long a generated script may run in the dry run. Short on purpose: this proves the script
 #: starts, not that it finishes a job — a proposal that needs more is one a person should run.
@@ -135,6 +173,20 @@ MAX_STEP_FIELD_CHARS: Final = 200
 #: 200 KB answer is a runaway, and writing it into an approved-looking folder would be worse than
 #: dropping it.
 MAX_SCRIPT_CHARS: Final = 60_000
+
+#: Longest one-line description of a tool in the prompt's catalogue. Every tool's own description is
+#: written for a task model (full sentences, sometimes a list of aliases), and the catalogue repeats
+#: all of them in one prompt; this keeps it a page rather than a document.
+MAX_TOOL_DESCRIPTION_CHARS: Final = 260
+
+#: Longest dry-run verdict sentence kept. Longer than a step field because this one is *read as
+#: the explanation* on the card: it names the tool the script called and the capabilities the
+#: SKILL.md declares, and a sentence cut in the middle would hide the correction it carries.
+MAX_DRY_RUN_DETAIL_CHARS: Final = 400
+
+#: Longest reason kept in a failure line. The reason is a schema error, an exception sentence or a
+#: timeout, and the file is read by a person — a bounded sentence, never a traceback.
+MAX_FAILURE_REASON_CHARS: Final = 400
 
 #: The one shape a generated entry may take: a ``.py`` file under ``scripts/`` inside the proposal.
 #: Enforced here rather than by the loader because the loader resolves ``entry`` (and would accept
@@ -160,6 +212,24 @@ DryRunStatus: TypeAlias = Literal["ok", "failed", "timeout", "violation", "skipp
 #: second accept after a restart is still a 409 (node 4.2 b).
 ProposalStatus: TypeAlias = Literal["pending", "accepted", "dismissed"]
 
+#: The dry-run verdicts that make a proposal unacceptable (GR-035, node 8.2). The complement —
+#: ``ok`` and ``skipped`` — is exactly what :attr:`DryRun.ok` allows; this set exists so the *rule*
+#: has one place to be read, by accept, promotion and the library scan.
+BLOCKING_DRY_RUN_STATUSES: Final[frozenset[DryRunStatus]] = frozenset(
+    {"failed", "timeout", "violation"}
+)
+
+#: How much of a traceback a blocking sentence quotes. The end is the exception, which is the part a
+#: reviewer needs; the frames above it are the sandbox's own.
+_DRY_RUN_TAIL_CHARS: Final = 300
+
+#: The verb a blocking verdict reads as in a sentence ("the dry run <verb>: <detail>").
+_VERDICT_TEXT: Final[dict[str, str]] = {
+    "failed": "failed",
+    "timeout": "timed out",
+    "violation": "was refused as a violation",
+}
+
 
 class DryRunSandbox(Protocol):
     """The one thing the proposer needs from the sandbox: a dry run of a candidate script.
@@ -167,7 +237,9 @@ class DryRunSandbox(Protocol):
     Structural, so the branch-2 :class:`~allice_core.skills.sandbox.Sandbox` is the only production
     implementation while a test can hand in one that never starts a process. ``dry_run`` is part of
     the signature on purpose: a fake that drops it would make the guarantee this module claims
-    untestable.
+    untestable. ``tool_catalog`` is there for the same reason — a dry run that is not told the
+    registry's names cannot refuse a script that calls a capability, which is exactly the defect
+    this module now guards against, and a fake that swallowed the argument would hide it.
     """
 
     async def run(
@@ -180,6 +252,7 @@ class DryRunSandbox(Protocol):
         workspace: Path | None = None,
         allowed_paths: Collection[Path] = (),
         dry_run: bool = False,
+        tool_catalog: Mapping[str, Collection[str]] | None = None,
     ) -> SandboxResult: ...
 
 
@@ -274,6 +347,35 @@ class Proposal:
         return not self.lint and self.dry_run.ok
 
 
+def dry_run_block(proposal: Proposal) -> str | None:
+    """Why this proposal may not become — or stay — a runnable skill, or ``None`` when it may.
+
+    One pure rule in one place, read by the three gates node 8.2 names: accept
+    (:meth:`ProposalReviewer._accept`), promotion (:meth:`SkillLibrary.set_trust`) and the library
+    scan that quarantines an already-trusted skill. :attr:`Proposal.clean` states it as a boolean;
+    this states it as the sentence a person and a card can read, so the gates cannot drift.
+
+    ``failed``, ``timeout`` and ``violation`` block — the complement of :attr:`DryRun.ok` — because
+    the measured artefact (GR-035) was a proposal with a clean lint and a dry run that raised
+    ``AttributeError``: it was accepted at ``reviewed``, promoted to ``trusted`` and then ran
+    silently and failed with the same error. ``skipped`` does not block: an instructions-only skill
+    has nothing to run and is not a failure.
+
+    The sentence is the sandbox's own detail plus, when there is one, the tail of the traceback —
+    bounded, because it ends up in a 422 body and on a card.
+    """
+    if proposal.dry_run.ok:
+        return None
+    verdict = proposal.dry_run.status
+    detail = proposal.dry_run.detail.strip()
+    tail = " ".join(proposal.dry_run.stderr_tail.split())[-_DRY_RUN_TAIL_CHARS:]
+    if tail and tail not in detail:
+        detail = f"{detail} ({tail})" if detail else tail
+    if not detail:
+        detail = "the sandbox reported no detail"
+    return f"the dry run {_VERDICT_TEXT.get(verdict, verdict)}: {detail}"
+
+
 class SkillProposer:
     """Writes one candidate skill per successful task, and never touches the live library.
 
@@ -294,6 +396,18 @@ class SkillProposer:
             trust row, never written. :func:`allice_core.paths.skills_dir` by default.
         dry_run_timeout_s: The dry run's wall clock (:data:`DRY_RUN_TIMEOUT_S`); a test lowers it to
             exercise the ``timeout`` verdict without a five-second test.
+        generation_timeout_s: The generation's wall clock (:data:`GENERATION_TIMEOUT_S`, 240 s —
+            the gateway's measured 154.5 s plus headroom); a test lowers it to reach the timeout
+            path without waiting four minutes, and a deployment whose gateway is slower can raise
+            it.
+        tools: The tool declarations the prompt's catalogue and the dry run's vocabulary check are
+            built from — **the live registry**, so a renamed tool or a renamed parameter cannot
+            drift away from what the prompt says. Defaults to the shipped set
+            (:func:`allice_core.control.planner.default_registry`), read on first use; the ``fs.*``
+            tools are always added, because they are bound per skill rather than registered
+            globally. A test passes its own tuple to prove the catalogue follows the declarations.
+        failures_path: Where a failed generation is recorded (:data:`FAILURE_FILE_NAME` under the
+            data home); injected so a test can pin it.
         clock: Epoch seconds, so the metadata's ``createdAt`` is assertable.
         bus: Where a finished proposal is announced as ``skill.proposal`` (node 4.2 d). Optional:
             a test that only cares about the files passes none, and the generation still works —
@@ -308,6 +422,9 @@ class SkillProposer:
         proposals_root: Path | None = None,
         skills_root: Path | None = None,
         dry_run_timeout_s: float = DRY_RUN_TIMEOUT_S,
+        generation_timeout_s: float = GENERATION_TIMEOUT_S,
+        tools: Sequence[ToolSpec] | None = None,
+        failures_path: Path | None = None,
         clock: Callable[[], float] = time.time,
         bus: EventBus | None = None,
     ) -> None:
@@ -320,6 +437,13 @@ class SkillProposer:
             Path(skills_root) if skills_root is not None else paths_module.skills_dir()
         )
         self._dry_run_timeout_s = dry_run_timeout_s
+        self._generation_timeout_s = generation_timeout_s
+        self._tools: tuple[ToolSpec, ...] | None = None if tools is None else tuple(tools)
+        self._failures_path = (
+            Path(failures_path)
+            if failures_path is not None
+            else paths_module.data_dir() / FAILURE_FILE_NAME
+        )
         self._clock = clock
         self._bus = bus
 
@@ -327,6 +451,11 @@ class SkillProposer:
     def root(self) -> Path:
         """Where this proposer writes (never the library root — that is the point of the split)."""
         return self._root
+
+    @property
+    def failures_path(self) -> Path:
+        """The file where a failed generation lands (the durable surface of the same failure)."""
+        return self._failures_path
 
     # ------------------------------------------------------------------ the one entry point
 
@@ -354,6 +483,10 @@ class SkillProposer:
             )
             return None
 
+        # From here on the clock is what the success line reports: generation, staging, the dry run
+        # and the write. It is the number a reviewer cannot otherwise see (node 6.2 measured 183.6 s
+        # end to end on the reference gateway).
+        started = time.perf_counter()
         draft = await self._generate(transcript, task_summary)
         if draft is None:
             return None
@@ -382,7 +515,7 @@ class SkillProposer:
             )
             return None
 
-        proposal = await self._write(draft, entry, task_summary)
+        proposal = await self._write(draft, entry, task_summary, started=started)
         if proposal is None:
             return None
         # The write is already durable, so the announcement is a best-effort *after* it: a bus that
@@ -396,38 +529,156 @@ class SkillProposer:
     async def _generate(
         self, transcript: Sequence[StepRecord], task_summary: str
     ) -> DraftSkill | None:
-        """One bounded ``utility``-slot request; the draft, or ``None`` with a logged reason."""
+        """One bounded ``utility``-slot request; the draft, or ``None`` with a *reported* reason.
+
+        Every way this can fail — no model, a gateway that never answers, a model error, an answer
+        that is not the JSON object asked for — goes through :meth:`_report_failure`, so the person
+        gets a warning on stderr and a line in :attr:`failures_path` instead of silence.
+        """
+        steps = len(transcript)
+        started = time.perf_counter()
         try:
             routed = self._model_provider("utility")
         except Exception as exc:
-            logger.info("no skill proposal: the utility model could not be resolved: %s", exc)
+            self._report_failure(
+                "resolve",
+                f"the utility model could not be resolved: {_reason(exc)}",
+                steps=steps,
+                started=started,
+            )
+            return None
+
+        try:
+            instructions = _instructions(self._catalog(()))
+        except Exception as exc:  # a registry that cannot be read is a generation failure too
+            self._report_failure(
+                "catalogue",
+                f"the tool catalogue could not be read: {_reason(exc)}",
+                steps=steps,
+                started=started,
+            )
             return None
 
         agent: Agent[None, str] = Agent(
             routed.model,
             output_type=str,
-            instructions=GENERATION_INSTRUCTIONS,
+            instructions=instructions,
             retries=0,
         )
         prompt = _prompt(transcript, task_summary)
         try:
-            async with asyncio.timeout(GENERATION_TIMEOUT_S):
+            async with asyncio.timeout(self._generation_timeout_s):
                 result = await agent.run(prompt)
         except TimeoutError:
-            logger.info(
-                "no skill proposal: the utility model did not answer within %g s",
-                GENERATION_TIMEOUT_S,
+            self._report_failure(
+                "timeout",
+                f"the utility model did not answer within {self._generation_timeout_s:g} s",
+                steps=steps,
+                started=started,
             )
             return None
         except Exception as exc:
-            logger.info("no skill proposal: the utility model failed: %s", _reason(exc))
+            self._report_failure(
+                "model", f"the utility model failed: {_reason(exc)}", steps=steps, started=started
+            )
             return None
-        return _draft_from(result.output)
+        draft, reason = _draft_from(result.output)
+        if draft is None:
+            self._report_failure("parse", reason, steps=steps, started=started)
+        return draft
+
+    def _catalog(self, allowed_paths: Collection[Path]) -> tuple[ToolSpec, ...]:
+        """The declarations the prompt and the dry run read: the shipped tools plus ``fs.*``.
+
+        Read from the live registry, never from prose: a tool that is renamed or whose parameter is
+        renamed changes the prompt with it. The ``fs.*`` tools are added here because
+        :func:`~allice_core.control.files.fs_tools` binds them to a skill's folders and they are
+        therefore not in the shipped set.
+
+        Args:
+            allowed_paths: The skill's declared folders, when there are any. They only give
+                :func:`fs_tools` a root to build the specs with — no call is ever dispatched from a
+                catalogued spec by this module — so a draft that declares none still gets the three
+                tools, and can be told it needs a capability it did not declare rather than being
+                told its tool name is nonsense.
+        """
+        roots = tuple(allowed_paths) or (paths_module.data_dir(),)
+        return (*self._tool_specs(), *fs_tools(*roots))
+
+    def _tool_specs(self) -> tuple[ToolSpec, ...]:
+        """The shipped tool declarations, imported on first use.
+
+        The import is deferred rather than module-level for the reason
+        :class:`~allice_core.control.planner.ObservationPolicy` is a protocol in the control
+        package: the planner pulls pydantic-ai and every control primitive, and nothing here needs a
+        tool until a task has already succeeded. The result is cached — the specs are immutable.
+        """
+        if self._tools is None:
+            from allice_core.control.planner import default_registry
+
+            self._tools = default_registry().specs()
+        return self._tools
+
+    def _report_failure(self, stage: str, reason: str, *, steps: int, started: float) -> None:
+        """Make a failed generation visible: a ``WARNING`` and a line in the data home.
+
+        Two surfaces on purpose, because neither reaches a person alone:
+
+        * the warning goes to the sidecar's stderr, which is what a developer running
+          ``uv run python -m allice_core.main`` (or ``pnpm tauri dev``, when the supervisor prints a
+          failing start) sees immediately;
+        * the line is appended to :attr:`failures_path`
+          (``%APPDATA%\\Allice\\proposal-failures.jsonl`` on this machine), which is the only place
+          a person or a developer can look **after** the fact — the Rust supervisor drains stderr
+          into a one-line tail that is only shown when the sidecar dies
+          (``src-tauri/src/sidecar.rs``), so a running app never displays it.
+
+        It is deliberately not an event. GR-027/D2 allows exactly one new SSE name in this sub-plan
+        (``skill.proposal``), and a generation that produced nothing has no card for an event to
+        fill; inventing ``skill.proposal.failed`` would break the plan's one-name rule to say
+        something a file says better (with a reason, a stage and a duration).
+
+        Nothing here may raise: the caller is a background task whose contract is "the task already
+        ended", so a full or read-only data home costs the record, never the process.
+        """
+        detail = _clip(redact_text(reason), MAX_FAILURE_REASON_CHARS)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        logger.warning(
+            "no skill proposal (%s): %s [%d step(s), %.1f s]; recorded in %s",
+            stage,
+            detail,
+            steps,
+            elapsed_ms / 1000.0,
+            self._failures_path,
+        )
+        record = {
+            "at": _timestamp(),
+            "stage": stage,
+            "reason": detail,
+            "steps": steps,
+            "durationMs": elapsed_ms,
+            "generationTimeoutS": self._generation_timeout_s,
+        }
+        try:
+            self._failures_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._failures_path.open("a", encoding="utf-8", newline="\n") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            logger.warning(
+                "the proposal failure could not be recorded in %s: %s",
+                self._failures_path,
+                _reason(exc),
+            )
 
     # ------------------------------------------------------------------ writing
 
     async def _write(
-        self, draft: DraftSkill, entry: str | None, task_summary: str
+        self,
+        draft: DraftSkill,
+        entry: str | None,
+        task_summary: str,
+        *,
+        started: float | None = None,
     ) -> Proposal | None:
         """Stage, load-check, dry-run, then rename into ``<proposals root>/<id>``.
 
@@ -490,9 +741,10 @@ class SkillProposer:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
         logger.info(
-            "skill proposal %s (%s) written with %d lint finding(s) and a %s dry run",
+            "skill proposal %s (%s) written in %.1f s with %d lint finding(s) and a %s dry run",
             proposal.id,
             proposal.name,
+            (time.perf_counter() - started) if started is not None else 0.0,
             len(proposal.lint),
             proposal.dry_run.status,
         )
@@ -550,6 +802,11 @@ class SkillProposer:
                 dispatch=_unreachable_dispatch,
                 timeout_s=self._dry_run_timeout_s,
                 dry_run=True,
+                # The vocabulary the RPC accepts, from the same declarations the prompt was built
+                # from: a script that calls a capability (`proc.run`) or a tool whose capability it
+                # never declared is refused here, with the bad name in the verdict, instead of
+                # quarantining the skill on its first real run.
+                tool_catalog=_catalog_map(self._catalog(skill.allowed_paths)),
             )
         except Exception as exc:  # a sandbox bug must not cost the reviewer the proposal
             logger.warning("the dry run of %s could not run: %s", skill.name, _reason(exc))
@@ -592,19 +849,98 @@ markdown fence:
 Rules:
 - `name` must be a slug: lowercase letters, digits and single hyphens. It becomes the folder name.
 - `capabilities` must be drawn ONLY from this closed list: {", ".join(sorted(ALL_CAPABILITIES))}.
-  Declare the fewest that make the task possible. A tool name (such as "uia.click") is not a
-  capability and is refused.
+  Declare the fewest that make the task possible, and declare the capability of every tool the
+  script calls (see TOOLS below). A tool name (such as "uia.click") is not a capability and is
+  refused.
 - Any `fs.*` capability requires at least one `allowed_paths` entry. Use a folder the task actually
   wrote to. Prefer no `fs.*` capability when the task only read.
 - `entry` must be `scripts/<file>.py`, and `script` must be that file's complete contents. Omit both
   for a skill that only needs instructions.
-- A script imports `allice_skill` and calls `allice_skill.call("<tool>", **arguments)`. Nothing
-  else: no subprocess, no os.system, no sockets, no ctypes, no file writes outside the capability
-  channel, no eval/exec, no credentials or tokens of any kind.
+- The skill RUNS that file from top to bottom, as `__main__`, and nothing calls your functions for
+  you: a script that only defines `def run(): ...` runs cleanly and does nothing. Call the entry
+  point at the end (`if __name__ == "__main__": run()`), or write the steps at module level. The dry
+  run executes the same file, so the two verdicts match.
+- Make the script work **as generated**: bake in the values the task used (the text, the window
+  titles, the paths) from the task summary, and never leave a placeholder that makes the script
+  refuse to run. The transcript redacts what was typed; the summary is where the real value is.
+- A script imports `allice_skill` and calls `allice_skill.call("<tool>", **arguments)` with a name
+  and keyword arguments from TOOLS below. A capability is not a tool: `call("proc.run")` is
+  refused, `call("app.launch", name="notepad")` is right. Nothing else: no subprocess, no
+  os.system, no sockets, no ctypes, no file writes outside the capability channel, no eval/exec,
+  no credentials or tokens of any kind.
 - The dry run answers every capability call with {{"dry_run": true}}, so read results defensively
   and do not assume real data.
 - Write the SKILL.md body as instructions a future run can follow, in the language of the task.
 """
+
+
+#: What follows the rules: the catalogue itself, read off the live registry at generation time.
+_TOOL_CATALOGUE_LEAD: Final = (
+    "\nTOOLS — the only names `allice_skill.call()` accepts, each with its parameters, the"
+    " capability it needs in brackets, and what it does. Nothing outside this list is callable:"
+)
+
+_TOOL_CATALOGUE_TAIL: Final = (
+    "\n"
+    "`capabilities` must contain the bracketed capability of every tool the script calls, or the"
+    " call is refused. Call tools, never capabilities: `proc.run` is the capability of"
+    ' `app.launch`, so `call("proc.run", ...)` is a mistake even when `proc.run` is declared.'
+)
+
+
+def _instructions(specs: Sequence[ToolSpec]) -> str:
+    """The agent's instructions: the fixed rules, then the catalogue of the live registry.
+
+    Composed per generation rather than frozen as a constant because the catalogue has to be
+    *derived*: the hand-written prose this replaces listed capabilities and never tool names, a
+    generated script called ``proc.run`` where the RPC wants ``app.launch``, and the accepted skill
+    quarantined itself on its first run. Reading the declarations means a renamed tool or a renamed
+    parameter changes the prompt with it.
+    """
+    lines = [_TOOL_CATALOGUE_LEAD]
+    lines.extend(f"- {_tool_line(spec)}" for spec in specs)
+    lines.append(_TOOL_CATALOGUE_TAIL)
+    return "\n".join([GENERATION_INSTRUCTIONS, *lines])
+
+
+def _tool_line(spec: ToolSpec) -> str:
+    """One catalogue line: ``tool(parameters) [capabilities] — description``."""
+    return (
+        f"{spec.name}({_parameters(spec)})"
+        f" [{', '.join(sorted(str(capability) for capability in spec.capabilities))}]"
+        f" — {_clip(spec.description, MAX_TOOL_DESCRIPTION_CHARS)}"
+    )
+
+
+def _parameters(spec: ToolSpec) -> str:
+    """A tool's parameter list, read from the declaration's own signature.
+
+    ``inspect.signature`` sees through :func:`functools.wraps` (``control_tool`` preserves
+    ``__wrapped__``), so this is the same signature the planner turns into the task model's schema —
+    which is why the prompt cannot say ``shell.run(command=...)`` where the tool takes ``cmdlet``.
+    Defaults are shown because a caller may omit them; ``*args``/``**kwargs`` are skipped because no
+    declaration has any (the registry's own contract rules them out).
+    """
+    try:
+        signature = inspect.signature(spec.callable)
+    except (TypeError, ValueError):  # pragma: no cover - every declaration is a plain function
+        return "…"
+    parts: list[str] = []
+    for parameter in signature.parameters.values():
+        if parameter.kind in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD):
+            continue
+        text = parameter.name
+        if parameter.default is not parameter.empty:
+            text += f"={parameter.default!r}"
+        parts.append(text)
+    return ", ".join(parts)
+
+
+def _catalog_map(specs: Sequence[ToolSpec]) -> dict[str, frozenset[str]]:
+    """The catalogue as the sandbox's dry run reads it: tool name → the capabilities it needs."""
+    return {
+        spec.name: frozenset(str(capability) for capability in spec.capabilities) for spec in specs
+    }
 
 
 def _prompt(transcript: Sequence[StepRecord], task_summary: str) -> str:
@@ -721,37 +1057,36 @@ def _load_staged(staging: Path, name: str) -> Skill | None:
 # --------------------------------------------------------------------------- parsing
 
 
-def _draft_from(output: str) -> DraftSkill | None:
-    """Parse the model's answer into a draft; ``None`` when it is not the JSON object asked for.
+def _draft_from(output: str) -> tuple[DraftSkill | None, str]:
+    """Parse the model's answer into a draft, and say why when it is not the JSON object asked for.
 
     Tolerant about the wrapping (a fenced block, a stray sentence around the object) and strict
     about the content, because the two failures are different: prose around a correct object is a
     formatting slip, while a missing ``name`` is a generation that has to be dropped.
+
+    Returns:
+        ``(draft, "")`` when the answer is usable, else ``(None, reason)`` — the reason goes into
+        the failure line the person can read, which is why it is returned, not only logged.
     """
     body = output.strip()
     if not body:
-        logger.info("no skill proposal: the utility model answered with nothing")
-        return None
+        return None, "the utility model answered with nothing"
     if body.startswith("```"):
         body = re.sub(r"^```[A-Za-z]*\s*", "", body)
         body = re.sub(r"\s*```$", "", body)
     document = _json_object(body)
     if document is None:
-        logger.info("no skill proposal: the utility model did not answer with a JSON object")
-        return None
+        return None, "the utility model did not answer with a JSON object"
     try:
         draft = DraftSkill.model_validate(document)
     except ValidationError as exc:
-        logger.info("no skill proposal: the draft is not the shape asked for: %s", exc)
-        return None
+        return None, f"the draft is not the shape asked for: {_reason(exc)}"
     if len(draft.script or "") > MAX_SCRIPT_CHARS:
-        logger.info(
-            "no skill proposal: the generated script is %d characters, above the %d allowed",
-            len(draft.script or ""),
-            MAX_SCRIPT_CHARS,
+        return None, (
+            f"the generated script is {len(draft.script or '')} characters, above the "
+            f"{MAX_SCRIPT_CHARS} allowed"
         )
-        return None
-    return draft
+    return draft, ""
 
 
 def _json_object(body: str) -> dict[str, object] | None:
@@ -1001,11 +1336,34 @@ class ProposalReviewer:
         )
         self._repo = repo if repo is not None else SkillRepo(library.root)
         self._clock = clock
+        # The queue is the **only** reader of the proposals folder, so the library asks it rather
+        # than opening a second store of its own (node 8.2). Registration happens here because the
+        # reviewer is built over the library: there is no way to pass it in at construction.
+        library.attach_proposals(self)
 
     @property
     def root(self) -> Path:
         """The folder proposals wait in (never the library root)."""
         return self._root
+
+    def dry_run_blocks(self) -> dict[str, str]:
+        """The blocking dry-run sentence per skill name this queue created (GR-035, node 8.2).
+
+        The library's promotion guard and scan read this. Only a proposal that *created* a skill
+        counts (``proposal.skill`` is set when the accept was recorded): a pending proposal that
+        happens to share a name with a hand-written skill says nothing about that skill. When two
+        proposals name the same skill the newest blocking one wins, because ``list()`` is newest
+        first and that is the verdict a reader would see on the card.
+        """
+        blocks: dict[str, str] = {}
+        for proposal in self.list():
+            name = proposal.skill
+            if name is None:
+                continue
+            block = dry_run_block(proposal)
+            if block is not None:
+                blocks.setdefault(name, block)
+        return blocks
 
     # ------------------------------------------------------------------ reads
 
@@ -1075,6 +1433,11 @@ class ProposalReviewer:
 
         The order is the safety property and each step can be read off the code:
 
+        0. **A blocking dry run stops it before anything is written** (GR-035, node 8.2). The
+           measured artefact had a clean lint and a dry run that raised ``AttributeError``; it was
+           accepted, promoted and then ran silently into the same error. The refusal is a
+           :class:`ProposalRejected` — the route's 422 — and it precedes the copy, so no folder
+           and no ``procedural_skills`` row exists afterwards.
         1. **Copy, never move.** The card keeps showing the diff it was opened with — a diff of a
            folder that no longer exists would be a story — so the accepted bytes are a copy, with
            the proposal's metadata file left behind (``proposal.json`` is the review record, not
@@ -1091,6 +1454,9 @@ class ProposalReviewer:
            missing.
         5. **Then the marker**, so a second accept — of this process or the next — is a 409.
         """
+        block = dry_run_block(proposal)
+        if block is not None:
+            raise ProposalRejected(block)
         target = self._library.root / proposal.name
         if target.exists():
             raise ProposalConflict(
@@ -1282,7 +1648,7 @@ def _verdict(result: SandboxResult) -> DryRun:
         detail = "the script started and finished with every capability stubbed"
     return DryRun(
         status=result.status,
-        detail=_clip(detail, MAX_STEP_FIELD_CHARS),
+        detail=_clip(detail, MAX_DRY_RUN_DETAIL_CHARS),
         stderr_tail=result.stderr_tail,
         duration_ms=result.duration_ms,
     )
@@ -1315,3 +1681,8 @@ def _reason(exc: BaseException) -> str:
     """A short, redacted description of a failure (never a stack trace, never a credential)."""
     detail = str(exc).strip() or type(exc).__name__
     return redact_text(f"{type(exc).__name__}: {detail}")[:MAX_STEP_FIELD_CHARS]
+
+
+def _timestamp() -> str:
+    """UTC now, spelled as :mod:`allice_core.control.audit` does (``…Z``, milliseconds)."""
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")

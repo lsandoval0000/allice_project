@@ -41,6 +41,13 @@ export interface Skill {
   readonly entry: string | null;
   /** The skill's own folder. */
   readonly path: string;
+  /**
+   * Whether the dry run of the proposal that created this skill failed (GR-035, node 8.2).
+   * A `true` on a `trusted` row means the last scan quarantined it; the reason says why.
+   */
+  readonly dryRunBlocked: boolean;
+  /** The blocking dry-run sentence, or `null` when there is nothing to report. */
+  readonly blockedReason: string | null;
 }
 
 /** `GET /skills`: the library, rescanned on every request. */
@@ -214,6 +221,9 @@ export function parseSkill(value: unknown): Skill | null {
     failCount: numberOr(value.failCount, 0),
     entry: optionalText(value.entry),
     path: optionalText(value.path) ?? "",
+    // GR-035 / node 8.2: the dry-run rule's verdict, and its reason when it blocked.
+    dryRunBlocked: value.dryRunBlocked === true,
+    blockedReason: optionalText(value.blockedReason),
   };
 }
 

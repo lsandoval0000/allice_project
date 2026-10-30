@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -151,6 +152,9 @@ def _write_proposal(
         "ok",
         "the script started and finished with every capability stubbed",
     ),
+    stderr_tail: str = "",
+    status: str = "pending",
+    skill: str | None = None,
     created_at: float = 1_700_000_000.0,
     body: str = "Open Notepad and write the note.",
 ) -> str:
@@ -201,10 +205,11 @@ def _write_proposal(
                 "dryRun": {
                     "status": dry_run[0],
                     "detail": dry_run[1],
-                    "stderrTail": "",
+                    "stderrTail": stderr_tail,
                     "durationMs": 12.0,
                 },
-                "status": "pending",
+                "status": status,
+                **({"skill": skill} if skill is not None else {}),
             },
             indent=2,
         )
@@ -471,6 +476,166 @@ async def test_a_proposal_the_loader_refuses_is_a_422_and_leaves_no_folder(
     assert not (paths.skills_dir() / "note-writer").exists()
     assert not (paths.skills_dir() / ".git").exists()
     assert queue.json()["proposals"][0]["status"] == "pending"
+
+
+# ------------------------------------------------------- GR-035 / node 8.2: a blocked dry run
+# The measured artefact: a proposal with a clean lint and a dry run that raised ``AttributeError``
+# was accepted at ``reviewed``, survived a restart, was promoted to ``trusted`` and ran silently
+# into the same error. These tests pin the three gates that now read the same rule, and prove a
+# refused accept writes nothing at all.
+
+
+def _write_skill(name: str, *, trust: str = "reviewed") -> Path:
+    """One skill folder in the library, at the level the front matter declares."""
+    folder = paths.skills_dir() / name
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "SKILL.md").write_text(
+        "---\n"
+        f"name: {name}\n"
+        f"description: {name} writes a note.\n"
+        "version: 1.0.0\n"
+        f"trust: {trust}\n"
+        "---\n\n"
+        f"# {name}\n\nOpen Notepad and write the note.\n",
+        encoding="utf-8",
+    )
+    return folder
+
+
+#: What the measured proposal's dry run actually said (GR-035, worklog 3.3 issue 4).
+BLOCKED_DETAIL = "AttributeError: 'NoneType' object has no attribute 'call'"
+
+
+@pytest.mark.parametrize("verdict", ["failed", "timeout", "violation"])
+async def test_a_blocking_dry_run_cannot_be_accepted_and_writes_nothing(
+    verdict: str, service: MemoryService, store: MemoryStore
+) -> None:
+    """8.2 (a) — before: accept stored ``reviewed`` with the dry run's AttributeError on record;
+    after: 422 with the dry-run sentence, and no folder, no row, and a pending proposal.
+    """
+    proposal_id = _write_proposal(
+        "note-writer",
+        capabilities=("uia.act",),
+        entry="scripts/main.py",
+        script="import allice_skill\n\nallice_skill.call('uia.list_windows')\n",
+        dry_run=(verdict, BLOCKED_DETAIL),
+        stderr_tail=f"Traceback (most recent call last):\n  ...\n{BLOCKED_DETAIL}",
+    )
+    app = _app(service)
+
+    async with _client(app) as client:
+        response = await client.post(
+            f"/skills/proposals/{proposal_id}", json={"decision": "accept"}
+        )
+        queue = await client.get("/skills/proposals")
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert "the dry run" in detail
+    assert BLOCKED_DETAIL in detail
+    # Nothing was written: no library folder, no trust row, and the proposal is still decidable.
+    assert not (paths.skills_dir() / "note-writer").exists()
+    assert TrustStore(store).list() == ()
+    assert queue.json()["proposals"][0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("verdict", ["ok", "skipped"])
+async def test_a_clean_or_skipped_dry_run_still_accepts(
+    verdict: str, service: MemoryService
+) -> None:
+    """The rule is narrow: "nothing to run" and "ran clean" are not failures."""
+    proposal_id = _write_proposal("note-writer", dry_run=(verdict, "clean"))
+    app = _app(service)
+
+    async with _client(app) as client:
+        response = await client.post(
+            f"/skills/proposals/{proposal_id}", json={"decision": "accept"}
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["skill"]["trust"] == "reviewed"
+    assert response.json()["skill"]["dryRunBlocked"] is False
+
+
+async def test_promotion_to_trusted_is_a_409_when_the_proposal_blocked(
+    service: MemoryService,
+) -> None:
+    """8.2 (b) — before: the ladder's edge was taken and the skill ran silently; after: 409 and
+    the row stays ``reviewed``. The ladder's own edge is unchanged (a clean skill still promotes).
+    """
+    _write_skill("note-writer", trust="reviewed")
+    _write_proposal(
+        "note-writer",
+        dry_run=("failed", BLOCKED_DETAIL),
+        status="accepted",
+        skill="note-writer",
+    )
+    app = _app(service)
+
+    async with _client(app) as client:
+        response = await client.post("/skills/note-writer/trust", json={"trust": "trusted"})
+        listed = await client.get("/skills")
+
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert "cannot become 'trusted'" in detail
+    assert "the dry run failed" in detail
+    entry = listed.json()["skills"][0]
+    assert entry["trust"] == "reviewed"
+    assert entry["dryRunBlocked"] is True
+    assert BLOCKED_DETAIL in entry["blockedReason"]
+
+
+async def test_a_trusted_skill_whose_dry_run_failed_is_quarantined_at_the_next_scan(
+    service: MemoryService, store: MemoryStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """8.2 (c) — before: ``trusted`` survived every scan; after: the scan quarantines it, the row
+    says why, and the log records the decision. This is ``notepad-write-verify-text`` on the
+    reference machine.
+    """
+    caplog.set_level(logging.WARNING, logger="allice_core.skills.library")
+    _write_skill("notepad-write-verify-text", trust="trusted")
+    _write_proposal(
+        "notepad-write-verify-text",
+        dry_run=("failed", BLOCKED_DETAIL),
+        status="accepted",
+        skill="notepad-write-verify-text",
+    )
+    app = _app(service)
+
+    async with _client(app) as client:
+        listed = await client.get("/skills")
+
+    entry = listed.json()["skills"][0]
+    assert entry["name"] == "notepad-write-verify-text"
+    assert entry["trust"] == "quarantined", "a trusted skill must not survive a failed dry run"
+    assert entry["dryRunBlocked"] is True
+    assert BLOCKED_DETAIL in entry["blockedReason"]
+    assert any(
+        "notepad-write-verify-text" in record.message and "quarantined" in record.message
+        for record in caplog.records
+    ), [record.message for record in caplog.records]
+    # The row itself moved, so a restart reads the same level rather than re-deriving it from disk.
+    assert TrustStore(store).get("notepad-write-verify-text") is not None
+    assert TrustStore(store).get("notepad-write-verify-text").trust == "quarantined"  # type: ignore[union-attr]
+
+
+async def test_a_clean_skill_still_promotes_and_keeps_its_no_block_flag(
+    service: MemoryService,
+) -> None:
+    """The rule adds no refusal where the ladder already had an edge: a clean skill promotes."""
+    _write_skill("note-writer", trust="reviewed")
+    _write_proposal(
+        "note-writer", dry_run=("ok", "clean"), status="accepted", skill="note-writer"
+    )
+    app = _app(service)
+
+    async with _client(app) as client:
+        response = await client.post("/skills/note-writer/trust", json={"trust": "trusted"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["skill"]["trust"] == "trusted"
+    assert response.json()["skill"]["dryRunBlocked"] is False
 
 
 @requires_git

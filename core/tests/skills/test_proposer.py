@@ -26,7 +26,9 @@ The five properties worth naming:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import cast
@@ -39,7 +41,9 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from allice_core import paths
 from allice_core.config import Modality
-from allice_core.control.planner import StepRecord
+from allice_core.control.files import fs_tools
+from allice_core.control.planner import StepRecord, default_registry
+from allice_core.control.registry import Observation, control_tool, spec_of
 from allice_core.llm.catalog import ModelInfo
 from allice_core.llm.opencode import RoutedModel
 from allice_core.skills import proposer as proposer_module
@@ -49,8 +53,10 @@ from allice_core.skills.proposer import (
     PROPOSAL_FILE_NAME,
     PROPOSAL_MIN_STEPS,
     DryRun,
+    DryRunStatus,
     Proposal,
     SkillProposer,
+    dry_run_block,
     load_proposal,
 )
 from allice_core.skills.sandbox import (
@@ -115,12 +121,15 @@ class CountingProvider:
     """A provider that answers with one fixed reply and counts how often it was asked.
 
     The call count is the assertion for the two "nothing was generated" triggers: a task with two
-    steps, and an unresolvable model, must not even reach the ``utility`` slot.
+    steps, and an unresolvable model, must not even reach the ``utility`` slot. ``instructions``
+    records what each request was given, which is how a test reads the prompt's tool catalogue back
+    out of the model call the proposer really made.
     """
 
     def __init__(self, answer: str | Exception | None = None) -> None:
         self.answer = answer if answer is not None else _draft()
         self.calls: list[str] = []
+        self.instructions: list[str] = []
 
     def __call__(self, modality: Modality) -> RoutedModel:
         self.calls.append(modality)
@@ -128,9 +137,31 @@ class CountingProvider:
 
         def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
             self.calls.append("request")
+            self.instructions.append(info.instructions or "")
             if isinstance(answer, Exception):
                 raise answer
             return ModelResponse(parts=[TextPart(answer)])
+
+        return _routed(FunctionModel(model_fn))
+
+
+class SlowProvider:
+    """A provider whose answer never arrives inside a short test timeout.
+
+    The failure D1 was measured with is a gateway that answers in 154.5 s; this reproduces the shape
+    (a request that outlives the budget) without waiting four minutes.
+    """
+
+    def __init__(self, delay: float = 5.0) -> None:
+        self.delay = delay
+        self.calls: list[str] = []
+
+    def __call__(self, modality: Modality) -> RoutedModel:
+        self.calls.append(modality)
+
+        async def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            await asyncio.sleep(self.delay)
+            return ModelResponse(parts=[TextPart(_draft())])
 
         return _routed(FunctionModel(model_fn))
 
@@ -166,6 +197,7 @@ class FakeSandbox:
         workspace: Path | None = None,
         allowed_paths: Collection[Path] = (),
         dry_run: bool = False,
+        tool_catalog: Mapping[str, Collection[str]] | None = None,
     ) -> SandboxResult:
         self.calls.append(
             {
@@ -174,6 +206,9 @@ class FakeSandbox:
                 "dispatch": dispatch,
                 "timeout_s": timeout_s,
                 "dry_run": dry_run,
+                # Kept, not swallowed: a fake that dropped the catalogue would hide the one argument
+                # that makes the dry run refuse a capability name.
+                "tool_catalog": dict(tool_catalog or {}),
             }
         )
         return SandboxResult(
@@ -328,7 +363,7 @@ async def test_a_model_answer_that_is_not_json_writes_nothing() -> None:
 
 
 async def test_a_model_that_cannot_be_reached_writes_nothing() -> None:
-    """No key, no catalog entry: a logged reason and no card — never an exception out of propose."""
+    """No key, no catalog entry: a reported reason and no card, never an exception."""
     proposer = SkillProposer(
         CountingProvider(RuntimeError("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY is not set")),
         FakeSandbox(),
@@ -336,6 +371,9 @@ async def test_a_model_that_cannot_be_reached_writes_nothing() -> None:
 
     assert await proposer.propose(_transcript(), "saved the note") is None
     assert not paths.proposals_dir().exists()
+    record = json.loads(proposer.failures_path.read_text(encoding="utf-8").splitlines()[0])
+    assert record["stage"] == "model"
+    assert "ALLICE_OPEN_CODE_SUBSCRIPTION_KEY" in record["reason"]
 
 
 @pytest.mark.parametrize(
@@ -498,6 +536,13 @@ async def test_the_proposer_asks_for_a_dry_run_with_an_unreachable_dispatcher() 
     dispatcher = cast(Dispatcher, call["dispatch"])
     with pytest.raises(AssertionError):
         await dispatcher("uia.click", {})
+    # The catalogue is the live registry, keyed by tool: a capability is never a key, because the
+    # RPC takes tool names and that is the mistake the dry run now refuses.
+    catalog = cast(Mapping[str, Collection[str]], call["tool_catalog"])
+    assert "proc.run" not in catalog
+    assert catalog["app.launch"] == frozenset({"proc.run"})
+    assert catalog["uia.click"] == frozenset({"uia.act"})
+    assert {"fs.read", "fs.write", "fs.delete"} <= set(catalog)
 
 
 async def test_a_script_that_cannot_run_is_still_written_and_marked() -> None:
@@ -624,6 +669,64 @@ def test_the_proposal_dataclass_is_frozen() -> None:
         proposal.name = "other"  # type: ignore[misc]
 
 
+def _verdict(status: DryRunStatus, *, detail: str = "", stderr_tail: str = "") -> Proposal:
+    """One proposal carrying exactly the dry-run verdict a gate reads (GR-035 / node 8.2)."""
+    return Proposal(
+        id="abc",
+        name="notepad-write-verify-text",
+        description="d",
+        capabilities=(),
+        directory=Path("x"),
+        skill_file=Path("x") / SKILL_FILE_NAME,
+        script=None,
+        lint=(),
+        dry_run=DryRun(status=status, detail=detail, stderr_tail=stderr_tail),
+        created_at=0.0,
+    )
+
+
+@pytest.mark.parametrize("status", ["ok", "skipped"])
+def test_a_clean_or_skipped_dry_run_blocks_nothing(status: DryRunStatus) -> None:
+    """``DryRun.ok``'s two allowed verdicts are exactly the ones that do not block."""
+    proposal = _verdict(status, detail="clean")
+
+    assert proposal.clean is True
+    assert dry_run_block(proposal) is None
+
+
+@pytest.mark.parametrize(
+    ("status", "phrase"),
+    [
+        ("failed", "the dry run failed"),
+        ("timeout", "the dry run timed out"),
+        ("violation", "the dry run was refused as a violation"),
+    ],
+)
+def test_a_blocking_dry_run_is_a_sentence_with_its_reason_and_tail(
+    status: DryRunStatus, phrase: str
+) -> None:
+    """One rule, as the sentence accept/promotion/scan all raise (8.2 a)."""
+    proposal = _verdict(
+        status,
+        detail="AttributeError: 'NoneType' object has no attribute 'call'",
+        stderr_tail="Traceback (most recent call last):\n  ...\nAttributeError: boom",
+    )
+
+    block = dry_run_block(proposal)
+
+    assert block is not None
+    assert block.startswith(phrase)
+    assert "'NoneType' object has no attribute 'call'" in block
+    assert "AttributeError: boom" in block  # the tail of a traceback is what a reviewer needs
+
+
+def test_a_blocking_dry_run_with_no_detail_still_says_something() -> None:
+    """An empty verdict is still refused — silence is not a clean run."""
+    block = dry_run_block(_verdict("failed"))
+
+    assert block == "the dry run failed: the sandbox reported no detail"
+
+
 async def test_a_provider_is_asked_for_the_utility_slot_only() -> None:
     """R-002: a proposal never spends the chat or vision model."""
     provider = CountingProvider()
@@ -631,3 +734,264 @@ async def test_a_provider_is_asked_for_the_utility_slot_only() -> None:
 
     assert await proposer.propose(_transcript(), "saved the note") is not None
     assert provider.calls[:2] == ["utility", "request"]
+
+
+# --------------------------------------------------------------------------- the tool catalogue
+
+
+def _catalogue_specs() -> tuple[object, ...]:
+    """The shipped tools plus the three ``fs.*`` ones, exactly as the proposer builds them."""
+    return (*default_registry().specs(), *fs_tools(paths.data_dir()))
+
+
+def test_the_instructions_carry_every_live_tool_name_and_parameters() -> None:
+    """Node 4.1 (defect fix): the prompt lists tools, read off the declarations, not prose.
+
+    The two names the measured defect got wrong are asserted by name: ``app.launch`` (the tool for
+    ``proc.run``) and ``shell.run(cmdlet)`` (whose parameter the old prompt called ``command``).
+    """
+    specs = _catalogue_specs()
+    text = proposer_module._instructions(specs)  # type: ignore[arg-type]
+
+    for spec in specs:
+        assert f"- {spec.name}(" in text  # type: ignore[attr-defined]
+        capabilities = ", ".join(sorted(spec.capabilities))  # type: ignore[attr-defined]
+        assert f"[{capabilities}]" in text
+
+    assert "- app.launch(name) [proc.run]" in text
+    assert "- shell.run(cmdlet) [shell.run]" in text
+    assert "- fs.read(path) [fs.read]" in text
+    assert "- fs.write(path, text) [fs.write]" in text
+    assert "- uia.set_text(window, control, text) [uia.act]" in text
+    # The parameter list is the declaration's own, so no hand-written spelling survives:
+    assert "command=" not in text
+    assert "Call tools, never capabilities" in text
+
+
+def test_the_instructions_say_the_script_runs_from_top_to_bottom() -> None:
+    """A function-only script is "ok" and does nothing: the child runs the file, not a ``main``.
+
+    Measured live (node 6.2 fix pass): the first proposal after the catalogue fix called the right
+    tools but defined ``def run()`` and never called it, so its run finished
+    ``task.done {steps: 0}`` — a clean no-op. The rule is in the instructions so the generated file
+    actually executes.
+    """
+    text = proposer_module._instructions(_catalogue_specs())  # type: ignore[arg-type]
+
+    assert "from top to bottom" in text
+    assert "nothing calls your functions" in text
+    assert "__main__" in text
+
+
+def test_a_renamed_parameter_reaches_the_instruction() -> None:
+    """A declaration is the only source of the line: renaming its parameter renames the prompt."""
+    present: list[str] = []
+
+    @control_tool(
+        name="probe.act",
+        description="Click one probe.",
+        capabilities=["uia.act"],
+    )
+    def probe(target: str) -> Observation:
+        present.append(target)
+        return Observation(status="ok", summary="probed")
+
+    spec = spec_of(probe)
+    assert spec is not None
+
+    text = proposer_module._instructions((spec,))
+
+    assert "- probe.act(target) [uia.act] — Click one probe." in text
+
+
+async def test_the_model_receives_the_catalogue_as_its_instructions() -> None:
+    """The catalogue is not a helper nobody calls: it is what the utility model is given."""
+    provider = CountingProvider()
+
+    assert await SkillProposer(provider, FakeSandbox()).propose(_transcript(), "saved the note")
+
+    sent = provider.instructions[0]
+    for spec in default_registry().specs():
+        assert f"- {spec.name}(" in sent
+    assert "TOOLS — the only names" in sent
+
+
+# ------------------------------------------------------------------- the dry run's vocabulary
+
+
+async def test_a_script_that_calls_a_capability_fails_its_dry_run() -> None:
+    """The measured defect: ``call("proc.run")`` must fail here, not quarantine the skill later.
+
+    ``proc.run`` is a capability; the tool is ``app.launch``. The dry run now refuses the name and
+    says both things, instead of answering the stub and letting the accepted skill die on its first
+    run with "not in the tools it declared".
+    """
+    script = "import allice_skill\n\nallice_skill.call('proc.run', command='notepad.exe')\n"
+    proposer = SkillProposer(
+        CountingProvider(_draft(capabilities=["proc.run"], script=script)),
+        Sandbox(),
+    )
+
+    proposal = await proposer.propose(_transcript(), "opened Notepad")
+
+    assert proposal is not None
+    assert proposal.dry_run.status == "violation"
+    assert proposal.dry_run.ok is False
+    detail = proposal.dry_run.detail
+    assert "'proc.run'" in detail
+    assert "that is a capability, not a tool" in detail
+    assert "declared capabilities (proc.run)" in detail
+    assert "app.launch" in detail
+    # Nothing was dispatched and nothing was gated: a dry run is not an action.
+    assert not (paths.data_dir() / "audit.jsonl").exists()
+
+
+async def test_a_script_that_calls_an_unknown_tool_fails_its_dry_run() -> None:
+    script = "import allice_skill\n\nallice_skill.call('proc.launch', name='notepad')\n"
+    proposer = SkillProposer(
+        CountingProvider(_draft(capabilities=["proc.run"], script=script)),
+        Sandbox(),
+    )
+
+    proposal = await proposer.propose(_transcript(), "opened Notepad")
+
+    assert proposal is not None
+    assert proposal.dry_run.status == "violation"
+    assert "'proc.launch'" in proposal.dry_run.detail
+    assert "no tool has that name" in proposal.dry_run.detail
+    assert "app.launch" in proposal.dry_run.detail
+
+
+async def test_a_script_calling_a_tool_whose_capability_is_undeclared_fails_the_dry_run() -> None:
+    """The same quarantine, one step earlier: ``uia.click`` needs ``uia.act``."""
+    script = (
+        "import allice_skill\n"
+        "\n"
+        "allice_skill.call('uia.click', window='Notepad', control='Save')\n"
+    )
+    proposer = SkillProposer(
+        CountingProvider(_draft(capabilities=["uia.read"], script=script)),
+        Sandbox(),
+    )
+
+    proposal = await proposer.propose(_transcript(), "saved the note")
+
+    assert proposal is not None
+    assert proposal.dry_run.status == "violation"
+    detail = proposal.dry_run.detail
+    assert "'uia.click'" in detail
+    assert "it needs uia.act" in detail
+    assert "declares uia.read" in detail
+    assert "Add uia.act to 'capabilities'" in detail
+
+
+async def test_a_script_that_calls_real_tools_with_real_parameters_runs_clean() -> None:
+    """The positive half: the names and parameters in the catalogue are what the dry run accepts."""
+    script = (
+        "import allice_skill\n"
+        "\n"
+        "allice_skill.call('app.launch', name='notepad')\n"
+        "allice_skill.call('fs.write', path='notes/today.txt', text='hola')\n"
+        "reply = allice_skill.call('fs.read', path='notes/today.txt')\n"
+        "assert reply == {'dry_run': True}, reply\n"
+    )
+    proposer = SkillProposer(
+        CountingProvider(
+            _draft(
+                capabilities=["proc.run", "fs.write", "fs.read"],
+                allowed_paths=[str(paths.data_dir())],
+                script=script,
+            )
+        ),
+        Sandbox(),
+    )
+
+    proposal = await proposer.propose(_transcript(), "wrote a note")
+
+    assert proposal is not None
+    assert proposal.dry_run.status == "ok", proposal.dry_run
+    assert proposal.dry_run.ok is True
+    assert set(proposal.capabilities) == {"proc.run", "fs.write", "fs.read"}
+
+
+# --------------------------------------------------------------------------- a visible failure
+
+
+def test_the_generation_budget_fits_the_measured_gateway_latency() -> None:
+    """D1: a 154.5 s answer (6.2, real gateway) must not be cut off; 240 s is the measured bound."""
+    assert proposer_module.GENERATION_TIMEOUT_S >= 240.0
+
+
+async def test_a_timed_out_generation_is_warned_and_recorded(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Node 4.1 (defect fix): a failure is visible — a WARNING and a line in the data home.
+
+    The measured silence was a 20 s timeout against a 154.5 s gateway: ``propose()`` returned
+    ``None``, nothing was announced, and the person saw no card and no reason. Both surfaces are
+    asserted here; the warning is what a developer running the sidecar in a terminal sees, the file
+    is what a person or a developer can read afterwards.
+    """
+    proposer = SkillProposer(SlowProvider(), FakeSandbox(), generation_timeout_s=0.05)
+
+    with caplog.at_level(logging.WARNING, logger="allice_core.skills.proposer"):
+        assert await proposer.propose(_transcript(), "saved the note") is None
+
+    assert not paths.proposals_dir().exists()
+    assert "the utility model did not answer within 0.05 s" in caplog.text
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert caplog.records[0].name == "allice_core.skills.proposer"
+    assert str(proposer.failures_path) in caplog.records[0].getMessage()
+
+    assert proposer.failures_path == paths.data_dir() / proposer_module.FAILURE_FILE_NAME
+    lines = proposer.failures_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    stored = json.loads(lines[0])
+    assert stored["stage"] == "timeout"
+    assert "0.05 s" in stored["reason"]
+    assert stored["steps"] == PROPOSAL_MIN_STEPS
+    assert stored["generationTimeoutS"] == 0.05
+    assert stored["durationMs"] > 0
+    assert stored["at"].endswith("Z")
+
+
+async def test_an_unusable_answer_is_recorded_with_its_stage() -> None:
+    """A prose answer is a generation failure too, so it lands in the same file with its stage."""
+    proposer = SkillProposer(CountingProvider("I would save the file."), FakeSandbox())
+
+    assert await proposer.propose(_transcript(), "saved the note") is None
+
+    stored = json.loads(proposer.failures_path.read_text(encoding="utf-8").splitlines()[0])
+    assert stored["stage"] == "parse"
+    assert "JSON object" in stored["reason"]
+
+
+async def test_each_failed_generation_appends_one_line(tmp_path: Path) -> None:
+    proposer = SkillProposer(
+        SlowProvider(),
+        FakeSandbox(),
+        generation_timeout_s=0.01,
+        failures_path=tmp_path / "home" / "proposal-failures.jsonl",
+    )
+
+    assert await proposer.propose(_transcript(), "one") is None
+    assert await proposer.propose(_transcript(), "two") is None
+
+    lines = proposer.failures_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert [json.loads(line)["stage"] for line in lines] == ["timeout", "timeout"]
+
+
+async def test_an_unwritable_failure_file_never_breaks_the_task(tmp_path: Path) -> None:
+    """The record is a surface, not a contract: a read-only data home costs the line only."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a folder", encoding="utf-8")
+    proposer = SkillProposer(
+        SlowProvider(),
+        FakeSandbox(),
+        generation_timeout_s=0.01,
+        failures_path=blocker / "proposal-failures.jsonl",
+    )
+
+    assert await proposer.propose(_transcript(), "saved the note") is None
+
