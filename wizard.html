@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Allice Setup</title>
+    <!-- The page's own stylesheet, which imports `settings.css` for the palette and controls.
+         A link rather than a module import so the page module stays free of CSS side effects
+         (the Settings window imports it for "Run setup again"). -->
+    <link rel="stylesheet" href="/src/pages/settings/wizard.css" />
+  </head>
+  <body>
+    <!-- The fifth Vite entry: `windows.rs` loads it for the on-demand `wizard` window, and
+         `vite.config.ts` lists it so `pnpm build` emits `dist/wizard.html`. Root-level for the
+         same reason as the overlay and confirm entries: `WebviewUrl::App` resolves against the
+         document root. -->
+    <div id="wizard-root"></div>
+    <script type="module" src="/src/pages/settings/wizard.ts"></script>
+  </body>
+</html>

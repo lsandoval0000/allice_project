@@ -76,6 +76,20 @@ pub enum ConfirmAction {
     Create,
 }
 
+/// Label of the first-run setup window. Never declared in `tauri.conf.json`; created by
+/// [`open_wizard_window`] when the profile has no settings document, or by the tray/Settings
+/// "Run setup again" path.
+pub const WIZARD_LABEL: &str = "wizard";
+/// Entry document of the setup window: a fifth Vite entry (`wizard.html`) at the repo root, for
+/// the same reason as [`OVERLAY_ENTRY`] and [`CONFIRM_ENTRY`].
+const WIZARD_ENTRY: &str = "wizard.html";
+/// Title of the setup window: what the taskbar shows while it paints.
+const WIZARD_TITLE: &str = "Allice Setup";
+/// Size the setup window is created at: room for the step list plus one card of text.
+const WIZARD_SIZE: (f64, f64) = (880.0, 680.0);
+/// Smallest the setup window may become before the two-column layout stops making sense.
+const WIZARD_MIN_SIZE: (f64, f64) = (680.0, 560.0);
+
 /// Pure half of the single-window rule: `exists` is "a window with [`CONFIRM_LABEL`] exists".
 ///
 /// Kept as a function (not inlined at the call site) because it is the whole of 2.2(b)'s
@@ -184,6 +198,10 @@ static OVERLAY_PENDING: AtomicBool = AtomicBool::new(false);
 /// on the [`CONFIRM_LABEL`] label. A second request in the same tick must not create a second
 /// window. Public because node 2.2(a) names it as part of this module's surface.
 pub static CONFIRM_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Set while a setup-window creation is in flight — the same race as [`SETTINGS_PENDING`], on the
+/// [`WIZARD_LABEL`] label.
+pub static WIZARD_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Generation of the newest "Drag avatar" request.
 ///
@@ -421,6 +439,120 @@ fn focus_existing_confirm(app: &AppHandle) -> tauri::Result<bool> {
             Ok(true)
         }
         ConfirmAction::Create => Ok(false),
+    }
+}
+
+/// Opens the setup window, or focuses the existing one instead of creating a second.
+///
+/// The same two-step shape as [`open_settings_window`], for the same reasons: the existing window
+/// wins before the in-flight flag, and creation is handed to a worker thread because building a
+/// WebView2 window inside a Win32 message dispatch deadlocks.
+///
+/// Used by "Run setup again" (Settings, and later the tray): the chat keeps its place, because
+/// the person is already using the app.
+pub fn open_wizard_window(app: &AppHandle) -> tauri::Result<()> {
+    open_wizard(app, false)
+}
+
+/// Opens the setup window on a profile with no settings document, and hides the chat until it
+/// finishes (SP-8 5.1: setup runs *before* the chat is usable).
+///
+/// The chat is hidden by the worker that built the window, never by this call: a creation that
+/// failed must not leave a first-run profile with nothing on screen.
+pub fn open_first_run_wizard(app: &AppHandle) -> tauri::Result<()> {
+    open_wizard(app, true)
+}
+
+/// Shared half of the two entry points; `gate_chat` is the only difference between them.
+fn open_wizard(app: &AppHandle, gate_chat: bool) -> tauri::Result<()> {
+    if focus_existing_wizard(app)? {
+        return Ok(());
+    }
+    if WIZARD_PENDING.swap(true, Ordering::SeqCst) {
+        // A creation is already in flight; it will bring the window up.
+        return Ok(());
+    }
+
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-wizard-window".to_owned())
+        .spawn(move || {
+            WIZARD_PENDING.store(false, Ordering::SeqCst);
+            if let Err(error) = create_or_focus_wizard(&handle, gate_chat) {
+                eprintln!("allice: could not open the setup window: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        WIZARD_PENDING.store(false, Ordering::SeqCst);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// IPC surface for the frontend: `invoke('show_wizard')` — Settings' "Run setup again".
+#[tauri::command]
+pub async fn show_wizard(app: AppHandle) -> Result<(), String> {
+    open_wizard_window(&app).map_err(|error| error.to_string())
+}
+
+/// The setup window's last act: close it and reveal the chat window.
+///
+/// Rust-side on purpose. The page has no window capability beyond `core:default`, and closing the
+/// window the call is running in from JS would race its own reply.
+#[tauri::command]
+pub async fn finish_wizard(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(WIZARD_LABEL) {
+        window.close().map_err(|error| error.to_string())?;
+    }
+    show_chat(&app).map_err(|error| error.to_string())
+}
+
+/// Worker-thread half of [`open_wizard_window`]: re-checks for a window that appeared meanwhile,
+/// then creates it and hides the chat when this is the first-run gate.
+fn create_or_focus_wizard(app: &AppHandle, gate_chat: bool) -> tauri::Result<()> {
+    if focus_existing_wizard(app)? {
+        return Ok(());
+    }
+
+    let (width, height) = WIZARD_SIZE;
+    let (min_width, min_height) = WIZARD_MIN_SIZE;
+    WebviewWindowBuilder::new(app, WIZARD_LABEL, WebviewUrl::App(WIZARD_ENTRY.into()))
+        .title(WIZARD_TITLE)
+        .inner_size(width, height)
+        .min_inner_size(min_width, min_height)
+        .center()
+        .focused(true)
+        .decorations(true)
+        .build()?;
+
+    // Only now, once the window really exists, does setup get to be the only thing on screen.
+    if gate_chat {
+        hide_chat(app);
+    }
+    Ok(())
+}
+
+/// Reports whether the setup window already existed, focusing it when it did.
+fn focus_existing_wizard(app: &AppHandle) -> tauri::Result<bool> {
+    match app.get_webview_window(WIZARD_LABEL) {
+        Some(window) => {
+            bring_to_front(&window)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Hides the chat window while setup is on screen.
+///
+/// `hide`, never `close`: the page keeps its state, the tray's "Open chat" still reveals it, and a
+/// person who abandons setup is one tray click away from the app they already have.
+fn hide_chat(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(CHAT_LABEL) else {
+        return;
+    };
+    if let Err(error) = window.hide() {
+        eprintln!("allice: could not hide the chat window during setup: {error}");
     }
 }
 
@@ -1141,5 +1273,146 @@ mod tests {
             !baseline.contains(CONFIRM_LABEL),
             "the baseline capability set must not gain the confirm window"
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The first-run setup window (SP-8 5.1)
+    // ---------------------------------------------------------------------------------------
+
+    /// The capability file, the shell, the page and its entry document all address this window by
+    /// label, so a rename here would break them silently.
+    #[test]
+    fn wizard_labels_are_the_documented_ones() {
+        assert_eq!(WIZARD_LABEL, "wizard");
+        assert_eq!(WIZARD_ENTRY, "wizard.html");
+        assert_ne!(WIZARD_ENTRY, "index.html");
+        assert_ne!(WIZARD_ENTRY, SETTINGS_ENTRY);
+        assert_ne!(WIZARD_ENTRY, OVERLAY_ENTRY);
+        assert_ne!(WIZARD_ENTRY, CONFIRM_ENTRY);
+        assert_eq!(WIZARD_TITLE, "Allice Setup");
+        // Big enough for the step list plus one card, and never so small the two columns collide.
+        assert_eq!(WIZARD_SIZE, (880.0, 680.0));
+        assert_eq!(WIZARD_MIN_SIZE, (680.0, 560.0));
+        assert!(WIZARD_MIN_SIZE.0 <= WIZARD_SIZE.0 && WIZARD_MIN_SIZE.1 <= WIZARD_SIZE.1);
+    }
+
+    /// Same rule as every other on-demand window: a window declared in `tauri.conf.json` is
+    /// created at boot, which would open setup on a profile that already has a document.
+    #[test]
+    fn wizard_window_is_not_declared_for_startup() {
+        let config = include_str!("../tauri.conf.json");
+        assert!(
+            !config.contains(WIZARD_LABEL),
+            "declaring the setup window in tauri.conf.json would create it at startup"
+        );
+    }
+
+    /// The single-window rule, mirrored from `open_confirm_window`: the existing window wins
+    /// before the in-flight flag, and the worker re-checks before creating.
+    #[test]
+    fn a_second_wizard_request_focuses_the_existing_window() {
+        let source = include_str!("windows.rs");
+        let entry = body_of(source, "fn open_wizard(app: &AppHandle, gate_chat: bool)");
+        let focus = entry
+            .find("if focus_existing_wizard(app)?")
+            .expect("open_wizard must ask for the existing window before it creates anything");
+        let create = entry
+            .find("WIZARD_PENDING.swap(true")
+            .expect("open_wizard must take the single-flight flag");
+        assert!(
+            focus < create,
+            "the existing window has to win over the in-flight flag, as in open_confirm_window"
+        );
+
+        let worker = body_of(source, "fn create_or_focus_wizard");
+        assert!(worker.contains("if focus_existing_wizard(app)?"));
+
+        // Both public entry points go through the one shared half.
+        let settings_path = body_of(source, "pub fn open_wizard_window(app: &AppHandle)");
+        assert!(settings_path.contains("open_wizard(app, false)"));
+        let first_run = body_of(source, "pub fn open_first_run_wizard(app: &AppHandle)");
+        assert!(first_run.contains("open_wizard(app, true)"));
+    }
+
+    /// 5.1: setup is the only thing on screen on a first run — the chat is hidden, and hidden
+    /// only *after* the setup window really exists (a failed creation must not blank the app).
+    #[test]
+    fn the_first_run_gate_hides_the_chat_only_after_the_window_exists() {
+        let source = include_str!("windows.rs");
+        let worker = body_of(source, "fn create_or_focus_wizard");
+        let built = worker
+            .find(".build()?;")
+            .expect("the setup window is built before anything is hidden");
+        let hidden = worker
+            .find("hide_chat(app)")
+            .expect("the first-run gate must hide the chat window");
+        assert!(
+            built < hidden,
+            "the chat may only be hidden once the setup window exists"
+        );
+        assert!(
+            worker.contains("if gate_chat {"),
+            "the gate must be conditional: Run setup again keeps the chat where it is"
+        );
+
+        let hide = body_of(source, "fn hide_chat(app: &AppHandle)");
+        assert!(
+            hide.contains("window.hide()"),
+            "hiding, never closing: the page keeps its state and the tray can reveal it"
+        );
+    }
+
+    /// A worker that cannot be spawned must clear the flag and report the error, exactly like the
+    /// other three windows: a stuck flag would make every later request a silent no-op.
+    #[test]
+    fn wizard_window_failures_are_reported() {
+        let source = include_str!("windows.rs");
+        let entry = body_of(source, "fn open_wizard(app: &AppHandle, gate_chat: bool)");
+        assert!(
+            entry.contains("eprintln!(\"allice: could not open the setup window: {error}\")"),
+            "a failed creation has to be logged"
+        );
+        assert_eq!(
+            entry
+                .matches("WIZARD_PENDING.store(false, Ordering::SeqCst)")
+                .count(),
+            2,
+            "both the worker's first line and the spawn-failure arm must clear the flag"
+        );
+    }
+
+    /// `finish_wizard` is the documented end of the flow: close setup, then reveal the chat.
+    #[test]
+    fn finishing_setup_closes_the_window_and_reveals_the_chat() {
+        let source = include_str!("windows.rs");
+        let finish = body_of(source, "pub async fn finish_wizard");
+        let close = finish
+            .find("window.close()")
+            .expect("finish_wizard must close the setup window");
+        let reveal = finish
+            .find("show_chat(&app)")
+            .expect("finish_wizard must reveal the chat window");
+        assert!(close < reveal, "close setup first, then show the chat");
+    }
+
+    /// An unregistered command fails only at runtime — and a wizard that cannot close itself
+    /// would leave a first-run profile stuck behind its own window.
+    #[test]
+    fn the_setup_commands_are_registered_for_ipc() {
+        let source = include_str!("main.rs");
+        assert!(source.contains("windows::show_wizard"));
+        assert!(source.contains("windows::finish_wizard"));
+    }
+
+    /// The wizard needs the store plugin (it writes the document at finish), so it joins the
+    /// baseline capability set — and the confirm window must stay out of it.
+    #[test]
+    fn wizard_capability_is_the_baseline_set() {
+        let baseline = include_str!("../capabilities/default.json");
+        assert!(baseline.contains("\"chat\", \"settings\", \"wizard\""));
+        assert!(baseline.contains("store:allow-save"));
+
+        let confirm = include_str!("../capabilities/confirm.json");
+        assert!(!confirm.contains(WIZARD_LABEL));
     }
 }

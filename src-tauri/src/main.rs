@@ -1,6 +1,7 @@
 // Hides the console window in release builds; `tauri dev` keeps it for logs.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod diagnostics;
 mod settings;
 mod sidecar;
 mod tray;
@@ -62,12 +63,16 @@ fn main() {
             windows::show_settings,
             windows::show_overlay,
             windows::show_confirm,
+            windows::show_wizard,
+            windows::finish_wizard,
             settings::settings_snapshot,
             settings::settings_quarantine,
             settings::avatar_config,
             key_status,
             sidecar::get_sidecar_port,
             sidecar::sidecar_status,
+            diagnostics::autostart_get,
+            diagnostics::autostart_set,
             triggers::apply_voice_hotkey
         ])
         .setup(|app| {
@@ -90,6 +95,23 @@ fn main() {
             // The Python core is a managed child of this process: started here, supervised
             // for the whole run, and stopped in the `RunEvent::Exit` hook below.
             app.manage(sidecar::Sidecar::start(app.handle().clone()));
+            // SP-8 5.1, first run: no document means nothing has configured this profile yet.
+            // `settings_snapshot` only ever reads, and this runs before any page loads, so
+            // `exists == false` is the one moment a fresh profile is visible — the chat window's
+            // bootstrap (`src/main.ts`) creates the document moments later. Deliberately after
+            // the sidecar: setup's first step talks to `/audio/devices`, and the engine can boot
+            // while the person reads the welcome page.
+            match settings::settings_snapshot(app.handle().clone()) {
+                Ok(snapshot) if !snapshot.exists => {
+                    if let Err(error) = windows::open_first_run_wizard(app.handle()) {
+                        eprintln!("allice: could not open the setup window: {error}");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("allice: could not read the settings document: {error}");
+                }
+            }
             Ok(())
         })
         .on_window_event(on_window_event)
@@ -114,6 +136,16 @@ fn on_window_event(window: &Window, event: &WindowEvent) {
     let WindowEvent::CloseRequested { api, .. } = event else {
         return;
     };
+    if window.label() == windows::WIZARD_LABEL {
+        // Abandoning setup: the document exists by this point (the chat page's bootstrap wrote
+        // it on the first launch), so setup does not run again by itself — settings' "Run setup
+        // again" is the way back. What must not happen is an app with nothing on screen, so the
+        // chat window — the one the tray's "Open chat" reveals anyway — is shown here too.
+        if let Err(error) = windows::show_chat(window.app_handle()) {
+            eprintln!("allice: could not reveal the chat window after setup closed: {error}");
+        }
+        return;
+    }
     if window.label() != windows::CHAT_LABEL {
         return;
     }
@@ -159,5 +191,51 @@ mod tests {
         let source = include_str!("main.rs");
         assert!(source.contains("key_status,"));
         assert!(source.contains("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY"));
+    }
+
+    /// SP-8 5.1: the wizard opens when — and only when — there is no settings document, and the
+    /// signal is `settings_snapshot`, which never creates one.
+    #[test]
+    fn the_setup_window_opens_only_when_the_document_is_absent() {
+        let source = include_str!("main.rs");
+        let check = source
+            .find("settings::settings_snapshot(app.handle().clone())")
+            .expect("`setup` must ask whether a settings document exists");
+        let open = source
+            .find("windows::open_first_run_wizard(app.handle())")
+            .expect("`setup` must open the wizard on a first run");
+        assert!(
+            check < open,
+            "the existence check decides whether setup opens"
+        );
+        assert!(
+            source.contains("Ok(snapshot) if !snapshot.exists"),
+            "only an absent document opens the wizard; a present one must never"
+        );
+        // The snapshot is the read-only signal: no `loadSettings`/`persist` call belongs here.
+        let arm = &source[check..open];
+        assert!(!arm.contains("persist"));
+        assert!(!arm.contains("create"));
+
+        // Opening setup must not be able to stop the shell from starting: a failure is logged.
+        assert!(source.contains("allice: could not open the setup window: {error}"));
+    }
+
+    /// Abandoning setup (the window's X) must reveal the chat: a first-run profile whose setup was
+    /// never finished must not be an app with nothing on screen. The bootstrap document already
+    /// exists by then, so "Run setup again" in Settings is the way back.
+    #[test]
+    fn an_abandoned_setup_reveals_the_chat_window() {
+        let source = include_str!("main.rs");
+        let branch = source
+            .find("if window.label() == windows::WIZARD_LABEL {")
+            .expect("on_window_event must recognise the setup window");
+        let rest = &source[branch..];
+        assert!(
+            rest.contains("windows::show_chat(window.app_handle())"),
+            "closing setup must hand the screen back to the chat window"
+        );
+        // The chat's own hide-to-tray branch is below it and unchanged.
+        assert!(rest.contains("api.prevent_close()"));
     }
 }

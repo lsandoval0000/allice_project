@@ -1,7 +1,7 @@
 //! The settings document on disk: location, snapshot and recovery.
 //!
 //! The approved data home is `%APPDATA%\Allice` (plan decision), not Tauri's default
-//! `%APPDATA%\<bundle identifier>`. Two independent mechanisms keep it there:
+//! `%APPDATA%\<bundle identifier>`. Three independent mechanisms keep it there:
 //!
 //! 1. `tauri.conf.json` sets `app > appDirectoriesOverride` to `$DATA/Allice`, so every
 //!    `app_*_dir()` call — including the store plugin's `BaseDirectory::AppData` — resolves
@@ -9,6 +9,11 @@
 //! 2. The frontend receives the absolute file path from [`settings_snapshot`] and passes it to
 //!    `tauri-plugin-store`, so the write can never fall back to the identifier directory even
 //!    if the config override is ever removed.
+//! 3. `ALLICE_DATA_DIR` ([`DATA_DIR_ENV`]) relocates the whole home for tests and tooling,
+//!    exactly as the Python side's `data_dir()` does. It is read in one place ([`data_home`]),
+//!    so the document, its `.corrupt` copies, the avatar projection and the legacy
+//!    `memory.enabled` migration all follow it; and it is deliberately **not** set for the
+//!    spawned sidecar — both processes must resolve the same document.
 //!
 //! The read side lives here because the store plugin cannot report a broken document: its
 //! builder discards deserialization errors (`let _ = store_inner.load();` in
@@ -25,6 +30,13 @@ use tauri::{AppHandle, Manager};
 /// Directory below the roaming app-data root that holds every Allice file.
 pub const DATA_DIR_NAME: &str = "Allice";
 
+/// Test/tooling override for the whole data home (SP-8 5.5).
+///
+/// Mirrors `DATA_DIR_ENV` in `core/allice_core/paths.py`; the two names are pinned together by
+/// a test, and neither process sets the variable for the other. Never set it for the spawned
+/// sidecar: the shell and the core would then read two different `settings.json` documents.
+pub const DATA_DIR_ENV: &str = "ALLICE_DATA_DIR";
+
 /// File name of the typed settings document.
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
@@ -33,7 +45,49 @@ pub fn data_dir_in(roaming_root: &Path) -> PathBuf {
     roaming_root.join(DATA_DIR_NAME)
 }
 
+/// The data home for one `(override, roaming root)` pair — the whole rule, in one place.
+///
+/// * no override, or one that is empty or whitespace-only ⇒ `<roaming root>\Allice`, byte for
+///   byte what this module has always computed. A blank value is a shell accident (`$env:X =
+///   ""` still defines a variable), never a directory, and it stays unset here so both halves
+///   of the app agree on what "no override" means.
+/// * anything else ⇒ the value itself, verbatim: **no** `Allice` below it, which is what makes
+///   `ALLICE_DATA_DIR=<temp>` an isolated home rather than `<temp>\Allice`, and **no** `~`
+///   expansion — Windows has no `~`, and Python's extra `expanduser()` is a no-op unless a
+///   caller actually wrote one.
+///
+/// A relative value is returned as given, because this function takes no process state: the one
+/// place a path leaves Rust ([`settings_file`]) resolves it against the current directory, so
+/// the frontend never receives a path the store plugin would append to its own base directory.
+pub fn data_home_in(override_dir: Option<&Path>, roaming_root: &Path) -> PathBuf {
+    match override_dir {
+        Some(dir) if !is_blank_path(dir) => dir.to_path_buf(),
+        _ => data_dir_in(roaming_root),
+    }
+}
+
+/// Whether a path is empty or whitespace only, i.e. "the variable is set to nothing".
+fn is_blank_path(path: &Path) -> bool {
+    // Lossy on purpose: a path this shell cannot even read is not a usable data home either, and
+    // a relative value that survives the check is handed back untouched.
+    path.as_os_str().to_string_lossy().trim().is_empty()
+}
+
+/// [`DATA_DIR_ENV`] as a path, or `None` when the variable is unset.
+///
+/// Not trimmed here: [`data_home_in`] owns the blank rule, so there is exactly one answer to
+/// "does this value name a data home?", whatever a caller passes in.
+fn override_dir() -> Option<PathBuf> {
+    std::env::var_os(DATA_DIR_ENV).map(PathBuf::from)
+}
+
 /// `%APPDATA%\Allice\settings.json` for a given roaming root.
+///
+/// This is the pinned shape of the *default* home, and every test in this module names a document
+/// through it. The shell itself resolves through [`settings_file`], which also honours
+/// [`DATA_DIR_ENV`] — so in a binary crate this is a test-facing helper, and saying so is clearer
+/// than deleting the name the tests are built on.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn settings_file_in(roaming_root: &Path) -> PathBuf {
     data_dir_in(roaming_root).join(SETTINGS_FILE_NAME)
 }
@@ -66,12 +120,36 @@ fn roaming_root(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("could not resolve the roaming app-data directory: {error}"))
 }
 
+/// The directory every Allice file lives in: [`DATA_DIR_ENV`] when it names one, else
+/// `%APPDATA%\Allice`.
+///
+/// The one impure half of the rule — an `AppHandle` for the roaming root and the process
+/// environment for the override. [`data_home_in`] decides; this only supplies the two inputs,
+/// which is why every command below reads the same document.
+fn data_home(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(data_home_in(override_dir().as_deref(), &roaming_root(app)?))
+}
+
+/// `path` made absolute against the current directory, untouched when it already is.
+///
+/// Only a relative [`DATA_DIR_ENV`] can reach this: `%APPDATA%\Allice` is always absolute, so
+/// the default path is returned byte-identically and a debug build behaves exactly as it did.
+/// It matters because the frontend hands this string to `tauri-plugin-store`, which resolves it
+/// with `app_data_dir().push(path)` — an absolute path replaces that base, a relative one would
+/// be *appended* to it and land in the identifier directory instead of the data home.
+fn absolute(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        return path;
+    }
+    std::env::current_dir().map_or(path.clone(), |cwd| cwd.join(path))
+}
+
 /// Absolute path of the settings document.
 ///
 /// `pub(crate)` because the hotkey module reads `voice.hotkey` from it before (and without) the
 /// WebView: the shell owns the global binding, so it cannot wait for a round-trip through JS.
 pub(crate) fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(settings_file_in(&roaming_root(app)?))
+    Ok(absolute(data_home(app)?.join(SETTINGS_FILE_NAME)))
 }
 
 /// Raw state of the settings file, handed to the frontend before it opens the store.
@@ -949,5 +1027,246 @@ mod tests {
             line.trim_start().starts_with("if let Err(error) ="),
             "`setup` must log a failed migration instead of propagating it: {line}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The data-home override (SP-8 5.5)
+    // -----------------------------------------------------------------------------------------
+
+    /// The Python half of the same rule: the shared name and the shared shape.
+    const PYTHON_PATHS: &str = include_str!("../../core/allice_core/paths.py");
+
+    /// A unique, empty scratch directory that is *not* created by [`data_dir_in`].
+    ///
+    /// The override *is* the data home, so its tests need a bare root rather than the
+    /// `<root>\Allice` shape [`scratch_home`] prepares.
+    fn scratch_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "allice-settings-home-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create the scratch root");
+        root
+    }
+
+    /// The source of `fn name` up to its closing brace, so an assertion about one function cannot
+    /// match another — or this test module's own string literals.
+    fn body_of<'a>(source: &'a str, signature: &str) -> &'a str {
+        let begin = source
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature} must exist"));
+        let end = source[begin..]
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("{signature} must end"));
+        &source[begin..begin + end]
+    }
+
+    /// Clause (a): the override *is* the data home — no `Allice` appended, and the document
+    /// lands directly below it.
+    #[test]
+    fn an_override_is_the_data_home_verbatim() {
+        let roaming = roaming();
+        let isolated = PathBuf::from(r"C:\Users\Luis\AppData\Local\Temp\allice-isolated");
+
+        let home = data_home_in(Some(&isolated), &roaming);
+        assert_eq!(home, isolated);
+        assert_eq!(
+            home.join(SETTINGS_FILE_NAME),
+            isolated.join(SETTINGS_FILE_NAME)
+        );
+        // Not `<temp>\Allice\settings.json`: the override names the home itself, exactly like
+        // `paths.data_dir()` returns `Path(override)` rather than one level below it.
+        assert_ne!(
+            home.file_name().and_then(|name| name.to_str()),
+            Some(DATA_DIR_NAME)
+        );
+    }
+
+    /// Clause (b): unset stays byte for byte today's path, which is what keeps the existing
+    /// tests — and the dev build — unchanged.
+    #[test]
+    fn without_an_override_the_home_is_the_approved_directory() {
+        let roaming = roaming();
+        assert_eq!(
+            data_home_in(None, &roaming),
+            PathBuf::from(r"C:\Users\Luis\AppData\Roaming\Allice")
+        );
+        assert_eq!(
+            data_home_in(None, &roaming).join(SETTINGS_FILE_NAME),
+            settings_file_in(&roaming)
+        );
+    }
+
+    /// Clause (d): an empty or whitespace-only value is "not set", never a directory.
+    #[test]
+    fn a_blank_override_is_not_a_data_home() {
+        let roaming = roaming();
+        let expected = data_dir_in(&roaming);
+        for blank in ["", " ", "   ", "\t", " \r\n "] {
+            assert_eq!(
+                data_home_in(Some(Path::new(blank)), &roaming),
+                expected,
+                "{blank:?} must fall back to the approved home"
+            );
+        }
+        // The reader hands the value over untouched — the rule lives in `data_home_in` only, so
+        // a process environment this test does not own cannot change the answer.
+        let reader = body_of(include_str!("settings.rs"), "fn override_dir()");
+        assert!(reader.contains("std::env::var_os(DATA_DIR_ENV)"));
+        assert!(reader.contains("PathBuf::from"));
+        assert!(
+            !reader.contains("trim()"),
+            "trimming belongs to data_home_in"
+        );
+    }
+
+    /// Clause (e): a relative value is relative to the process's current directory, and the one
+    /// path that leaves Rust is made absolute so the store plugin cannot re-base it.
+    #[test]
+    fn a_relative_override_resolves_against_the_current_directory() {
+        let roaming = roaming();
+        let relative = Path::new("allice-dev-data");
+        assert_eq!(
+            data_home_in(Some(relative), &roaming),
+            PathBuf::from("allice-dev-data"),
+            "the pure half takes no process state"
+        );
+
+        let cwd = std::env::current_dir().expect("the current directory");
+        assert_eq!(
+            absolute(relative.to_path_buf()),
+            cwd.join("allice-dev-data")
+        );
+        // Absolute inputs are returned untouched, so `%APPDATA%\Allice` cannot be rewritten.
+        let approved = settings_file_in(&roaming);
+        assert_eq!(absolute(approved.clone()), approved);
+    }
+
+    /// Clause (a), the isolation half: a save through the store's own path string lands under the
+    /// override and leaves the real document identical, byte for byte.
+    #[test]
+    fn a_save_under_the_override_leaves_the_real_document_identical() {
+        // `<root>\Allice` already exists, exactly like the reference profile's data home.
+        let roaming_root = scratch_home("isolation-roaming");
+        let real = settings_file_in(&roaming_root);
+        let document = shipped_document(serde_json::json!({ "enabled": true }));
+        let before = write_document(&real, &document);
+
+        // Exactly what `settings_snapshot` would report with `ALLICE_DATA_DIR` set.
+        let isolated = scratch_root("isolated");
+        let home = data_home_in(Some(&isolated), &roaming_root);
+        let target = home.join(SETTINGS_FILE_NAME);
+        assert_eq!(target, isolated.join(SETTINGS_FILE_NAME));
+        write_document(&target, &document);
+
+        assert!(target.is_file());
+        assert_eq!(
+            std::fs::read(&real).expect("read the real document"),
+            before,
+            "the real %APPDATA%\\Allice\\settings.json must not move"
+        );
+        // Nothing was created beside the real document either: no temp, no `.corrupt`.
+        assert_eq!(
+            document_names(&data_dir_in(&roaming_root)),
+            [SETTINGS_FILE_NAME.to_owned()]
+        );
+        cleanup(&roaming_root);
+        cleanup(&isolated);
+    }
+
+    /// Clause (f): the rule is shared, not re-invented — the Python half is the mirror, and a
+    /// change on either side has to show up here.
+    ///
+    /// Deliberate difference, recorded where the rule lives: Rust treats a whitespace-only value
+    /// as unset (clause (d)), Python's `if override:` does not; and Rust never expands `~`, while
+    /// Python's `expanduser()` is a no-op on Windows unless a caller actually wrote one.
+    #[test]
+    fn the_python_half_implements_the_same_rule() {
+        assert_eq!(DATA_DIR_ENV, "ALLICE_DATA_DIR");
+        assert!(
+            PYTHON_PATHS.contains("DATA_DIR_ENV: Final = \"ALLICE_DATA_DIR\""),
+            "paths.py must keep the same variable name"
+        );
+        assert!(
+            PYTHON_PATHS.contains("override = os.environ.get(DATA_DIR_ENV)"),
+            "paths.py must read the same variable"
+        );
+        assert!(
+            PYTHON_PATHS.contains("if override:"),
+            "paths.py's blank rule: an empty value falls back"
+        );
+        assert!(
+            PYTHON_PATHS.contains("return Path(override).expanduser()"),
+            "paths.py uses the value verbatim (no `Allice` below it)"
+        );
+        assert!(
+            PYTHON_PATHS.contains("return app_base() / \"Allice\""),
+            "paths.py's fallback is `<app base>\\Allice`, which is ours"
+        );
+    }
+
+    /// Clause (c): every command that touches the document resolves it through `settings_file`,
+    /// so the migration, the avatar projection and the quarantine all follow the override.
+    #[test]
+    fn every_document_consumer_resolves_through_the_same_function() {
+        let source = include_str!("settings.rs");
+        for signature in [
+            "pub fn settings_snapshot(app: AppHandle)",
+            "pub fn settings_quarantine(app: AppHandle)",
+            "pub fn avatar_config(app: AppHandle)",
+            "pub fn migrate_legacy_memory_default(app: &AppHandle)",
+        ] {
+            let body = body_of(source, signature);
+            assert!(
+                body.contains("settings_file("),
+                "{signature} must locate the document through `settings_file`"
+            );
+        }
+
+        // And `settings_file` is the composition the override lives in.
+        let file = body_of(source, "pub(crate) fn settings_file(app: &AppHandle)");
+        assert!(file.contains("data_home(app)"));
+        assert!(file.contains("absolute("));
+        let home = body_of(source, "fn data_home(app: &AppHandle)");
+        assert!(home.contains("data_home_in(override_dir().as_deref()"));
+        assert!(home.contains("roaming_root(app)?"));
+    }
+
+    /// The override must never reach the sidecar: two processes with different values would
+    /// read two documents, and the shell would "lose" every setting the core wrote.
+    ///
+    /// The spawn is the only place Rust builds a child environment, and `sidecar.rs` mentions the
+    /// variable in a comment to say it is *not* set — so the assertion is about the `env(` calls,
+    /// not about the name appearing in prose.
+    #[test]
+    fn the_sidecar_is_never_handed_the_override() {
+        let sidecar = include_str!("sidecar.rs");
+        assert!(
+            !sidecar.contains("env(DATA_DIR_ENV"),
+            "sidecar.rs must not set the override through the shared constant"
+        );
+        assert!(
+            !sidecar.contains("env(\"ALLICE_DATA_DIR\""),
+            "sidecar.rs must not set ALLICE_DATA_DIR on the spawned child"
+        );
+        assert!(
+            sidecar.contains(".env("),
+            "the spawn does set other variables; the assertions above are about this call shape"
+        );
+    }
+
+    /// 5.5's "how": the module docstring names the third mechanism, so a future reader does not
+    /// believe the two-mechanism story and delete either half.
+    #[test]
+    fn the_module_doc_names_the_third_mechanism() {
+        let source = include_str!("settings.rs");
+        let header = source
+            .split("use std::path")
+            .next()
+            .expect("the module header precedes the imports");
+        assert!(header.contains("Three independent mechanisms"));
+        assert!(!header.contains("Two independent mechanisms"));
+        assert!(header.contains("ALLICE_DATA_DIR"));
     }
 }

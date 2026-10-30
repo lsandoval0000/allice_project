@@ -1,0 +1,158 @@
+/* Setup window — the settings palette, one column, one decision per screen. */
+
+@import "./settings.css";
+
+#wizard-root,
+.wizard {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  height: 100%;
+  padding: 22px 26px;
+  /* The window does not scroll: the layout below owns the scrollers, so the footer with the
+     primary action can never be pushed out of the window (SP-8 8.5). */
+  overflow: hidden;
+}
+
+.wizard__head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.wizard__brand {
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.wizard__subtitle {
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+/* Two columns: a fixed 190 px rail and the step body. The body track is `minmax(0, 1fr)` so a long
+   path or code line shrinks the column instead of widening the window, and both panes scroll
+   inside themselves — the row is `minmax(0, 1fr)` because `.wizard__layout` is the flex child that
+   gives. SP-8 8.5: at 800x560 the footer used to be pushed 67 px below the window. */
+.wizard__layout {
+  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  grid-template-columns: 190px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 22px;
+}
+
+/* --- step list ----------------------------------------------------------- */
+
+.wizard__steps {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* Bounded like every other capped list: the step names scroll in the rail, not the window. */
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.wizard__step {
+  padding: 6px 10px;
+  border-radius: 8px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.wizard__step--current {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+/* --- step body ----------------------------------------------------------- */
+
+.wizard__body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  /* The step body is the scroll region: a long step scrolls here while the rail and the footer
+     stay put. */
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.wizard__body .panel__title {
+  font-size: 19px;
+}
+
+.wizard__code {
+  margin: 0;
+  padding: 10px 12px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font:
+    12.5px / 1.6 "Cascadia Mono",
+    Consolas,
+    monospace;
+  white-space: pre;
+}
+
+.wizard__shot {
+  display: flex;
+  justify-content: center;
+  margin: 0;
+}
+
+.wizard__shot-image {
+  /* Both axes bounded: the screenshot may never widen the column or push the footer down. */
+  max-width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.wizard__summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+/* --- footer -------------------------------------------------------------- */
+
+.wizard__footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  /* Never shrinks: a flex item that shrinks clips its own buttons instead of scrolling, which is
+     how the three actions ended up below the window at 800x560 (SP-8 8.5). */
+  flex: none;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+/* The status line is the flexible column: it absorbs the space between the two button groups
+   rather than pushing the primary action off the edge. */
+.wizard__status {
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+}
+
+.fatal {
+  padding: 32px;
+}

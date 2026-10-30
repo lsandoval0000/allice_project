@@ -35,9 +35,12 @@ tauri-plugin-store = "2"
 # with Allice. 0.61 is the version Tauri 2 already links, so this adds no new crate to the tree.
 # WindowsAndMessaging is the overlay's window-style pass (strip the caption frame that
 # `decorations(false)` leaves behind on this tao version) — user32 calls only, no new crate.
+# Win32_System_Registry is the Diagnostics tab's sign-in entry (`diagnostics.rs`: the Run key read,
+# write and delete, plus the read-back that confirms a write) — advapi32 calls only, no new crate.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

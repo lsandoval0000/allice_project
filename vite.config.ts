@@ -23,15 +23,16 @@ export default defineConfig({
     target: "chrome110",
     sourcemap: true,
     // One document per window: `chat` keeps `index.html`, `settings` loads `settings.html`,
-    // `overlay` loads `overlay.html` and `confirm` loads `confirm.html`. All four must be emitted
-    // for the production build, and each entry file lives at the repo root so `dist/<name>.html`
-    // keeps its name.
+    // `overlay` loads `overlay.html`, `confirm` loads `confirm.html` and `wizard` loads
+    // `wizard.html`. All five must be emitted for the production build, and each entry file
+    // lives at the repo root so `dist/<name>.html` keeps its name.
     rolldownOptions: {
       input: {
         main: resolve(import.meta.dirname, "index.html"),
         settings: resolve(import.meta.dirname, "settings.html"),
         overlay: resolve(import.meta.dirname, "overlay.html"),
         confirm: resolve(import.meta.dirname, "confirm.html"),
+        wizard: resolve(import.meta.dirname, "wizard.html"),
       },
     },
   },

@@ -35,6 +35,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, S
 
 use crate::settings;
 use crate::sidecar::Sidecar;
+use crate::tray;
 
 /// The binding used when the settings document has none, or has one Allice cannot parse.
 pub const DEFAULT_HOTKEY: &str = "Ctrl+Shift+Space";
@@ -46,6 +47,13 @@ const MAX_BINDING_LENGTH: usize = 64;
 const LISTEN_PATH: &str = "/voice/listen";
 const CANCEL_PATH: &str = "/voice/cancel";
 const STATUS_PATH: &str = "/voice/status";
+
+/// Where the camera indicator reads its state from (node 5.1). One `GET`, no SSE event: GR-027.
+const VISION_STATUS_PATH: &str = "/vision/status";
+
+/// Where the confirmation queue is read from (node 5.4). One `GET` on the same timer as the voice
+/// state, and only "is it empty" is used: the confirm window owns the rows themselves.
+const PENDING_PATH: &str = "/control/pending";
 
 /// Loopback, always: the sidecar has no other interface.
 const HOST: &str = "127.0.0.1";
@@ -180,13 +188,16 @@ pub fn read_state(app: &AppHandle) -> Option<String> {
 
 /// Keeps the tray's *Listening* check mark in step with the loop, once per second.
 ///
-/// The check mark means "a turn is in progress", so it follows everything but `idle`. The update
-/// is routed through the main thread because menu handles are only safe to touch there.
+/// The check mark means "a turn is in progress", so it follows everything but `idle`. The same poll
+/// also reads `GET /control/pending` and puts the shell's state on the tray icon: one timer for
+/// both, because two would let the tick and the icon disagree about the same second. The update is
+/// routed through the main thread because menu and tray handles are only safe to touch there.
 pub fn watch_tray(app: &AppHandle, item: CheckMenuItem<Wry>) {
     let handle = app.clone();
     spawn_named("allice-tray-state", move || loop {
-        if let Some(state) = read_state(&handle) {
-            let checked = is_active(&state);
+        let state = read_state(&handle);
+        if let Some(state) = state.as_deref() {
+            let checked = is_active(state);
             let item = item.clone();
             if let Err(error) = handle.run_on_main_thread(move || {
                 if let Err(error) = item.set_checked(checked) {
@@ -196,7 +207,130 @@ pub fn watch_tray(app: &AppHandle, item: CheckMenuItem<Wry>) {
                 eprintln!("allice: could not reach the main thread for the tray: {error}");
             }
         }
+        // A queue that cannot be read is "nothing is waiting": the voice state still says what the
+        // shell is doing, and an unreachable sidecar makes that idle anyway.
+        let pending = read_pending(&handle).unwrap_or(false);
+        tray::apply_shell_icon(&handle, shell_icon(state.as_deref(), pending));
         thread::sleep(TRAY_POLL_INTERVAL);
+    });
+}
+
+/// `GET /control/pending` → whether a confirmation is waiting (`None` while sidecar is unreachable).
+///
+/// A refusal answers `available: false` with an empty queue, which is the truth for the icon: with
+/// computer control switched off there is nothing to confirm. Only an unreachable sidecar or a
+/// non-200 is "no answer".
+pub fn read_pending(app: &AppHandle) -> Option<bool> {
+    let port = app.try_state::<Sidecar>()?.port()?;
+    let (status, body) = send_request(port, "GET", PENDING_PATH).ok()?;
+    if status != 200 {
+        return None;
+    }
+    json_array_non_empty(&body, "requests")
+}
+
+/// The mapping from the two polled inputs to the shell's tray state.
+///
+/// A waiting confirmation outranks the voice state: it is the only state that asks the person for
+/// something, and the turn behind it is parked until they answer. Everything else - `idle`, a state
+/// this shell does not map (the runtime's own vocabulary is the four below, but a newer sidecar
+/// must not be able to invent an icon), or no answer at all - is idle, because an indicator must
+/// never show an error state.
+fn shell_icon(state: Option<&str>, pending: bool) -> tray::ShellIcon {
+    if pending {
+        return tray::ShellIcon::Pending;
+    }
+    match state {
+        Some("listening") => tray::ShellIcon::Listening,
+        Some("thinking") => tray::ShellIcon::Thinking,
+        Some("speaking") => tray::ShellIcon::Speaking,
+        _ => tray::ShellIcon::Idle,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The camera indicator
+// ---------------------------------------------------------------------------------------------
+
+/// How many polls in a row must fail before the camera icon goes back to the default.
+///
+/// One is not enough — a single dropped request on a busy sidecar is not a state change — and three
+/// would leave a stale "camera on" icon on screen for three seconds after the sidecar died.
+const CAMERA_ICON_FAILURE_LIMIT: u32 = 2;
+
+/// What the camera poll should do with one observation.
+///
+/// `Some(active)` means "apply this icon now"; `None` means "change nothing". A failed poll is not
+/// a state observation, so it never paints anything while the icon is showing the default — that is
+/// also what keeps the first ticks after boot silent, because `tray::init` runs before the sidecar
+/// is managed and every one of them fails.
+#[derive(Debug, Default)]
+struct CameraIconState {
+    /// What the tray currently shows: `true` for the camera variant.
+    showing: bool,
+    /// Consecutive failed polls.
+    failures: u32,
+}
+
+impl CameraIconState {
+    /// Fold one poll into the state and answer the icon to apply, if any.
+    ///
+    /// A successful poll resets the failure count and swaps only on a *change*. After
+    /// `CAMERA_ICON_FAILURE_LIMIT` consecutive failures the icon returns to the default: the sidecar
+    /// that could hold the camera is the one that is unreachable, so "camera on" would be a lie.
+    fn observe(&mut self, polled: Option<bool>) -> Option<bool> {
+        match polled {
+            Some(active) => {
+                self.failures = 0;
+                if active == self.showing {
+                    None
+                } else {
+                    self.showing = active;
+                    Some(active)
+                }
+            }
+            None => {
+                self.failures = self.failures.saturating_add(1);
+                if self.showing && self.failures >= CAMERA_ICON_FAILURE_LIMIT {
+                    self.showing = false;
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// `GET /vision/status` → whether the camera is in use (`None` while the sidecar is unreachable).
+///
+/// `None` covers both "there is no sidecar state yet" (the tray is built before the supervisor
+/// starts the child) and "the request failed": neither is an observation of the device.
+pub fn read_camera_active(app: &AppHandle) -> Option<bool> {
+    let port = app.try_state::<Sidecar>()?.port()?;
+    let (status, body) = send_request(port, "GET", VISION_STATUS_PATH).ok()?;
+    if status != 200 {
+        return None;
+    }
+    json_bool_field(&body, "cameraActive")
+}
+
+/// Keeps the tray icon in step with the camera, once per [`TRAY_POLL_INTERVAL`].
+///
+/// This *is* the camera indicator (GR-027): a capture, a clip or a watch is visible only through
+/// the tray icon, which is why there is no SSE event and no chat chip to keep in step. The swap is
+/// best effort — `tray::apply_camera_icon` logs and skips when the tray or `set_icon` is
+/// unavailable — and it never gates a capture, because this module cannot reach the capture path.
+pub fn watch_camera(app: &AppHandle) {
+    let handle = app.clone();
+    spawn_named("allice-tray-camera", move || {
+        let mut state = CameraIconState::default();
+        loop {
+            if let Some(active) = state.observe(read_camera_active(&handle)) {
+                tray::apply_camera_icon(&handle, active);
+            }
+            thread::sleep(TRAY_POLL_INTERVAL);
+        }
     });
 }
 
@@ -327,6 +461,58 @@ fn json_string_field(body: &str, field: &str) -> Option<String> {
                 return rest.split('"').next().map(str::to_owned);
             }
             return None;
+        }
+        cursor = after;
+    }
+    None
+}
+
+/// Reads one boolean field out of a status body, with the same tolerance as
+/// [`json_string_field`].
+///
+/// Only a *key* counts (a quoted token followed by a colon), and only `true`/`false` up to the next
+/// delimiter — so a `"detail": "cameraActive is …"` value, a numeric `1`, or a `null` all read as
+/// "no answer" rather than as a guess.
+fn json_bool_field(body: &str, field: &str) -> Option<bool> {
+    let needle = format!("\"{field}\"");
+    let mut cursor = 0;
+    while let Some(offset) = body[cursor..].find(&needle) {
+        let after = cursor + offset + needle.len();
+        let tail = body[after..].trim_start();
+        if let Some(value) = tail.strip_prefix(':').map(str::trim_start) {
+            let word = value
+                .split(|character: char| {
+                    matches!(character, ',' | '}' | ']') || character.is_whitespace()
+                })
+                .next()
+                .unwrap_or_default();
+            return match word {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+        cursor = after;
+    }
+    None
+}
+
+/// Reads whether one array field of a status body is non-empty, with the same tolerance as
+/// [`json_bool_field`].
+///
+/// Only a *key* counts (a quoted token followed by a colon) and only `[...]` answers: the pending
+/// queue is either empty or not, and the rows themselves belong to the confirm window. A `null`, a
+/// missing field, a string that merely mentions the key, or a key that is not an array are all "no
+/// answer" rather than a guess.
+fn json_array_non_empty(body: &str, field: &str) -> Option<bool> {
+    let needle = format!("\"{field}\"");
+    let mut cursor = 0;
+    while let Some(offset) = body[cursor..].find(&needle) {
+        let after = cursor + offset + needle.len();
+        let tail = body[after..].trim_start();
+        if let Some(value) = tail.strip_prefix(':').map(str::trim_start) {
+            let rest = value.strip_prefix('[')?;
+            return Some(!rest.trim_start().starts_with(']'));
         }
         cursor = after;
     }
@@ -660,6 +846,192 @@ mod tests {
         for state in ["listening", "thinking", "speaking"] {
             assert!(is_active(state), "{state} must show as listening");
         }
+    }
+
+    /// `GET /voice/status`'s `state` is a four-value enum on the Python side; every value has an
+    /// icon, and anything else (a newer sidecar, a truncated body, no answer) is idle - never an
+    /// error state, because the tray has no way to draw one.
+    #[test]
+    fn the_shell_icon_follows_the_voice_state() {
+        assert_eq!(shell_icon(Some("idle"), false), tray::ShellIcon::Idle);
+        assert_eq!(
+            shell_icon(Some("listening"), false),
+            tray::ShellIcon::Listening
+        );
+        assert_eq!(
+            shell_icon(Some("thinking"), false),
+            tray::ShellIcon::Thinking
+        );
+        assert_eq!(
+            shell_icon(Some("speaking"), false),
+            tray::ShellIcon::Speaking
+        );
+        assert_eq!(shell_icon(Some("loading"), false), tray::ShellIcon::Idle);
+        assert_eq!(shell_icon(Some(""), false), tray::ShellIcon::Idle);
+        assert_eq!(shell_icon(None, false), tray::ShellIcon::Idle);
+    }
+
+    /// A confirmation waiting for an answer is the one state that asks the person for something,
+    /// so it wins over whatever the voice loop is doing while the turn is parked.
+    #[test]
+    fn a_waiting_confirmation_outranks_the_voice_state() {
+        for state in [
+            None,
+            Some("idle"),
+            Some("listening"),
+            Some("thinking"),
+            Some("speaking"),
+        ] {
+            assert_eq!(
+                shell_icon(state, true),
+                tray::ShellIcon::Pending,
+                "{state:?} must not hide a waiting confirmation"
+            );
+        }
+    }
+
+    /// The body `GET /control/pending` really sends: a refused control service answers an empty
+    /// queue, and only a non-empty `requests` array means something is waiting.
+    #[test]
+    fn the_pending_queue_survives_the_status_body() {
+        let waiting = r#"{"available":true,"detail":null,"requests":[{"id":"7f3a","tool":"browser","summary":"open the page","capabilities":["browser.open"],"expiresAt":1769000000.0}]}"#;
+        assert_eq!(json_array_non_empty(waiting, "requests"), Some(true));
+        assert_eq!(
+            json_array_non_empty(
+                r#"{"available":true,"detail":null,"requests":[]}"#,
+                "requests"
+            ),
+            Some(false)
+        );
+        // Refused: computer control is off, so nothing is waiting.
+        assert_eq!(
+            json_array_non_empty(
+                r#"{"available":false,"detail":"computer control is off","requests":[]}"#,
+                "requests"
+            ),
+            Some(false)
+        );
+        // A differently configured serializer may add whitespace inside the array.
+        assert_eq!(
+            json_array_non_empty(r#"{"requests" :  [ ] }"#, "requests"),
+            Some(false)
+        );
+        assert_eq!(
+            json_array_non_empty(r#"{"requests" :  [ { } ] }"#, "requests"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn the_pending_scan_is_not_fooled_by_values_or_odd_shapes() {
+        // A value that merely mentions the field must not be mistaken for the key.
+        assert_eq!(
+            json_array_non_empty(
+                r#"{"detail":"requests is a key","requests":[{}]}"#,
+                "requests"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            json_array_non_empty(r#"{"requests":null}"#, "requests"),
+            None
+        );
+        assert_eq!(json_array_non_empty(r#"{"requests":0}"#, "requests"), None);
+        assert_eq!(json_array_non_empty("{}", "requests"), None);
+        // A longer key is not this key.
+        assert_eq!(
+            json_array_non_empty(r#"{"requestsLeft":[]}"#, "requests"),
+            None
+        );
+    }
+
+    /// The icon poll must be the poll that already exists: one `/voice/status` read per second
+    /// serves the tick and the icon, and the pending queue rides the same timer.
+    #[test]
+    fn the_state_icon_rides_the_existing_tray_poll() {
+        let source = include_str!("triggers.rs");
+        assert!(source.contains(concat!("let pending = read_", "pending(&handle)")));
+        assert!(source.contains(concat!("tray::apply_shell_icon(&handle, ", "shell_icon(")));
+        // One timer: adding a second worker next to this one would be a second poll.
+        assert_eq!(
+            source
+                .matches(concat!("spawn_named(\"allice-tray-", "state\""))
+                .count(),
+            1
+        );
+    }
+
+    /// The body the sidecar really sends for `GET /vision/status` (dict order as FastAPI emits it).
+    #[test]
+    fn the_camera_active_flag_survives_the_status_body() {
+        let body = r#"{"available":true,"detail":null,"cameraActive":true,"frames":7}"#;
+        assert_eq!(json_bool_field(body, "cameraActive"), Some(true));
+        let body = r#"{"available":false,"detail":"the webcam is switched off in Settings","cameraActive":false,"frames":0}"#;
+        assert_eq!(json_bool_field(body, "cameraActive"), Some(false));
+    }
+
+    #[test]
+    fn the_camera_scan_is_not_fooled_by_values_or_odd_shapes() {
+        // A value that merely mentions the field must not be mistaken for the key.
+        let body = r#"{"detail":"cameraActive is a key","cameraActive" :  true }"#;
+        assert_eq!(json_bool_field(body, "cameraActive"), Some(true));
+        assert_eq!(
+            json_bool_field(r#"{"cameraActive":null}"#, "cameraActive"),
+            None
+        );
+        assert_eq!(
+            json_bool_field(r#"{"cameraActive":1}"#, "cameraActive"),
+            None
+        );
+        assert_eq!(
+            json_bool_field(r#"{"cameraActive":"true"}"#, "cameraActive"),
+            None
+        );
+        assert_eq!(json_bool_field("{}", "cameraActive"), None);
+        // A longer key is not this key.
+        assert_eq!(
+            json_bool_field(r#"{"cameraActiveAt":true}"#, "cameraActive"),
+            None
+        );
+    }
+
+    /// The state machine behind the icon, which is the whole of the indicator's policy.
+    #[test]
+    fn a_failed_poll_is_not_a_state_observation() {
+        let mut state = CameraIconState::default();
+
+        // Boot: the tray is built before the sidecar is managed, so the first ticks fail. Nothing
+        // is applied and nothing is logged — the default icon is already correct.
+        assert_eq!(state.observe(None), None);
+        assert_eq!(state.observe(None), None);
+        assert_eq!(state.observe(None), None);
+
+        // Held: one swap on the transition, then silence while the state holds.
+        assert_eq!(state.observe(Some(true)), Some(true));
+        assert_eq!(state.observe(Some(true)), None);
+
+        // One failed poll changes nothing; a success in between resets the count entirely.
+        assert_eq!(state.observe(None), None);
+        assert_eq!(state.observe(Some(true)), None);
+        assert_eq!(state.observe(None), None);
+
+        // The second consecutive failure restores the default, and only once.
+        assert_eq!(state.observe(None), Some(false));
+        assert_eq!(state.observe(None), None);
+        assert_eq!(state.observe(Some(false)), None);
+
+        // A camera that comes back while the icon is already the default needs no swap.
+        assert_eq!(state.observe(Some(true)), Some(true));
+        assert_eq!(state.observe(Some(false)), Some(false));
+    }
+
+    /// The indicator reports state and never gates it: the poll is its own worker, and a tray that
+    /// cannot be found is `tray.rs`'s skip-and-log.
+    #[test]
+    fn the_camera_poll_is_its_own_worker() {
+        let source = include_str!("triggers.rs");
+        assert!(source.contains(concat!("spawn_named(\"allice-tray-", "camera\"")));
+        assert!(source.contains(concat!("tray::apply_camera_", "icon(&handle, active)")));
     }
 
     /// The command has to stay registered: an unregistered handler would leave the Voice tab

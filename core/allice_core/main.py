@@ -24,6 +24,7 @@ from typing import Final
 import uvicorn
 
 from allice_core.app import create_app
+from allice_core.diagnostics import Diagnostics, install_error_ring
 
 __all__ = ["HOST", "PORT_MARKER", "main", "open_listener"]
 
@@ -77,15 +78,30 @@ def main() -> int:
         format="%(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    # SP-8 node 5.2: the bounded in-memory error history the Diagnostics tab reads. Installed here
+    # — and only here — because this is the one place that owns the process's logging tree; the app
+    # factory is built hundreds of times by the tests and must never attach a handler to it. There
+    # is no file log: this ring is the only history a person can hand over, and it is bounded.
+    ring = install_error_ring()
     sock = open_listener()
     port = sock.getsockname()[1]
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(),
+            # The port is known before the first request can arrive, and the diagnostics payload
+            # reports it: the factory cannot derive it, so it is handed over here.
+            create_app(diagnostics=Diagnostics(port=port, ring=ring)),
             host=HOST,
             port=port,
             log_level="info",
             access_log=False,
+            # `log_config=None` keeps ONE logging tree: uvicorn's default configuration runs
+            # `dictConfig` inside `Server.serve()`, which clears the handlers of every logger it
+            # names — an exception traceback logged on `uvicorn.error` would then bypass the root
+            # logger the ring is attached to (measured: a handler on `uvicorn` is removed by
+            # `serve()`, the root logger's is not). Without it uvicorn's records propagate to root
+            # like everything else, so the ring is the whole history rather than half of it, and
+            # stderr keeps the single format `basicConfig` set. `log_level` still applies.
+            log_config=None,
         )
     )
     _install_extra_signal_handlers(server)

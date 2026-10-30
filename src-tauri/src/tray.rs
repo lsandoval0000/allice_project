@@ -17,10 +17,30 @@
 //! The two *avatar* items belong to the overlay window: "Show avatar" flips its visibility (it
 //! exists on demand, so the first use creates it), and "Drag avatar" lends the mouse to the
 //! click-through window for a few seconds so it can be moved.
+//!
+//! The tray **icon** reports what the shell is doing, in one place, because it is the only surface
+//! that is visible while the chat window is hidden. There are five states and one rule of
+//! precedence:
+//!
+//! * the shell's own state — idle (the app icon), listening, thinking, speaking, and
+//!   confirmation-pending — from `assets/icons/tray-<state>-32x32.png`, polled once a second in
+//!   `triggers::watch_tray`;
+//! * the camera variant, `assets/icons/tray-camera-32x32.png`, while the camera is held (a still, a
+//!   clip or a watch). That swap is the whole camera indicator (GR-027) — no SSE event, no chat
+//!   chip — and it is driven by polling the sidecar once a second in `triggers::watch_camera`;
+//! * the camera **wins** while it is held, and releasing it restores the shell state the app is in
+//!   at that moment rather than the default: putting the camera down during a reply must leave the
+//!   speaking glyph, not the "A".
+//!
+//! All of it is strictly *reporting*: a tray that cannot be found, an icon that cannot be resolved
+//! and a `set_icon` that refuses are each logged and skipped, and neither the voice loop nor a
+//! capture is gated on the icon.
 
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, Wry};
@@ -29,6 +49,143 @@ use crate::{triggers, windows};
 
 /// Id of the single tray icon this app owns.
 pub const TRAY_ID: &str = "main";
+
+/// The camera-marked tray variant: 32x32, 8-bit RGBA (colour type 6), decoded at compile time.
+///
+/// `include_image!` reads the PNG during the build and embeds the raw pixels — which is why it
+/// panics unless the file is exactly RGBA, and why the `image-png` feature is not needed here.
+/// Its path is resolved against `CARGO_MANIFEST_DIR` (`src-tauri/`), exactly like `bundle.icon` in
+/// `tauri.conf.json` — hence one `..`, not the two a file-relative `include_bytes!` needs.
+pub const CAMERA_ICON: Image<'static> =
+    tauri::include_image!("../assets/icons/tray-camera-32x32.png");
+
+/// The four shell-state variants, embedded exactly like [`CAMERA_ICON`]: 32x32, 8-bit RGBA (colour
+/// type 6), decoded at compile time. A wrong-format file fails the build, and
+/// `the_listening_icon_is_a_32_pixel_rgba_png` and its three siblings fail `cargo test` first with
+/// the file's name in the message.
+pub const LISTENING_ICON: Image<'static> =
+    tauri::include_image!("../assets/icons/tray-listening-32x32.png");
+pub const THINKING_ICON: Image<'static> =
+    tauri::include_image!("../assets/icons/tray-thinking-32x32.png");
+pub const SPEAKING_ICON: Image<'static> =
+    tauri::include_image!("../assets/icons/tray-speaking-32x32.png");
+pub const PENDING_ICON: Image<'static> =
+    tauri::include_image!("../assets/icons/tray-pending-32x32.png");
+
+/// The shell's own tray states, in the order a turn goes through them.
+///
+/// [`ShellIcon::Idle`] has no PNG: it is the window icon the tray is built with (`bundle.icon` in
+/// `tauri.conf.json`), so "the default" is the app's own icon rather than a copy of it that could
+/// disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShellIcon {
+    #[default]
+    Idle,
+    Listening,
+    Thinking,
+    Speaking,
+    /// A confirmation is waiting for an answer (`GET /control/pending` is not empty).
+    Pending,
+}
+
+impl ShellIcon {
+    /// The pixels for this state, or `None` for [`ShellIcon::Idle`] (see the enum).
+    fn image(self) -> Option<Image<'static>> {
+        match self {
+            ShellIcon::Idle => None,
+            ShellIcon::Listening => Some(LISTENING_ICON),
+            ShellIcon::Thinking => Some(THINKING_ICON),
+            ShellIcon::Speaking => Some(SPEAKING_ICON),
+            ShellIcon::Pending => Some(PENDING_ICON),
+        }
+    }
+}
+
+/// What the tray is showing: the camera variant, or one of the shell's own states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayIcon {
+    Shell(ShellIcon),
+    /// The camera-marked variant, which outranks every shell state (GR-027).
+    Camera,
+}
+
+/// The tray's icon decision: the two polled inputs plus what was last painted.
+///
+/// Pure and separate from the `AppHandle` on purpose. The camera's *restore* is the rule worth
+/// pinning (a released camera brings back the state the shell is in now, not the default), and
+/// that rule is testable here without a running app or a real camera.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconState {
+    /// The shell's own state, i.e. what a camera release has to restore.
+    shell: ShellIcon,
+    /// Whether the camera is held.
+    camera: bool,
+    /// What the last successful `set_icon` painted. `None` means "unknown, paint again".
+    painted: Option<TrayIcon>,
+}
+
+impl IconState {
+    /// What the tray shows the moment [`init`] builds it: the default icon, no camera.
+    const BUILT: IconState = IconState {
+        shell: ShellIcon::Idle,
+        camera: false,
+        painted: Some(TrayIcon::Shell(ShellIcon::Idle)),
+    };
+
+    /// The icon that belongs on screen right now.
+    fn wanted(self) -> TrayIcon {
+        if self.camera {
+            TrayIcon::Camera
+        } else {
+            TrayIcon::Shell(self.shell)
+        }
+    }
+
+    /// Records the shell's state and answers the icon to paint, when that changes the screen.
+    ///
+    /// While the camera is held the answer is `None` and the state is still recorded: that record
+    /// is exactly what the release restores.
+    fn set_shell(&mut self, shell: ShellIcon) -> Option<TrayIcon> {
+        self.shell = shell;
+        self.next()
+    }
+
+    /// Records the camera and answers the icon to paint: the camera variant when it is taken, and
+    /// the *current* shell state when it is released.
+    fn set_camera(&mut self, active: bool) -> Option<TrayIcon> {
+        self.camera = active;
+        self.next()
+    }
+
+    fn next(self) -> Option<TrayIcon> {
+        let wanted = self.wanted();
+        (self.painted != Some(wanted)).then_some(wanted)
+    }
+
+    /// Records a paint the platform accepted, so the next poll does not repeat it.
+    fn mark_painted(&mut self, icon: TrayIcon) {
+        self.painted = Some(icon);
+    }
+
+    /// Forgets what is on screen after a paint that never happened, so the next poll retries
+    /// instead of believing an icon it never set.
+    fn forget_paint(&mut self) {
+        self.painted = None;
+    }
+}
+
+impl Default for IconState {
+    fn default() -> Self {
+        Self::BUILT
+    }
+}
+
+/// The single tray icon's state.
+///
+/// A module-level `Mutex` rather than an `AppHandle`-managed state: this module owns the only tray,
+/// and both poll workers reach it through `run_on_main_thread`, so the lock is held for a handful
+/// of instructions and never across a wait.
+static ICONS: Mutex<IconState> = Mutex::new(IconState::BUILT);
 
 /// Menu item ids. Doubles as the routing table for [`action_for_menu_id`].
 pub const MENU_OPEN_CHAT: &str = "open_chat";
@@ -139,10 +296,96 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     windows::watch_caret();
 
     builder.build(app)?;
-    // The check marks mirror the real state; the polls own them from here on.
+    // The check marks mirror the real state, and the same poll puts the shell's own state on the
+    // icon; both are owned by the polls from here on.
     triggers::watch_tray(app, listen);
+    // The camera icon is the whole camera indicator (GR-027): one poll of `/vision/status` a
+    // second, and a swap when the device is taken or released.
+    triggers::watch_camera(app);
     watch_chat_visibility(app, toggle_chat.clone());
     Ok(())
+}
+
+/// Puts the shell's own state on the tray icon, unless the camera is holding it.
+///
+/// Routed through the main thread because a tray handle is only safe to touch there (`set_icon`
+/// also marshals itself, so this is the same bargain `triggers::watch_tray` makes). The call is
+/// fire-and-forget: this reports state and must never be able to delay the voice loop.
+pub fn apply_shell_icon(app: &AppHandle, icon: ShellIcon) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || paint(&handle, Change::Shell(icon))) {
+        eprintln!("allice: could not reach the main thread for the state icon: {error}");
+    }
+}
+
+/// Shows the camera-marked tray icon while the camera is held and, when it is released, the state
+/// the shell is in at that moment (not the default: putting the camera down during a reply has to
+/// leave the speaking glyph).
+///
+/// Fire-and-forget for the same reason as [`apply_shell_icon`].
+pub fn apply_camera_icon(app: &AppHandle, active: bool) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || paint(&handle, Change::Camera(active))) {
+        eprintln!("allice: could not reach the main thread for the camera icon: {error}");
+    }
+}
+
+/// Which of the tray icon's two inputs changed.
+enum Change {
+    Shell(ShellIcon),
+    Camera(bool),
+}
+
+/// The main-thread half of both swaps: record the input, then skip-and-log whatever makes painting
+/// impossible.
+///
+/// Nothing here may panic or abort. The icon is an indicator, not a feature: a tray that is not
+/// registered, an icon that cannot be resolved and a `set_icon` the platform refuses all leave the
+/// app running with whatever icon it already had.
+fn paint(app: &AppHandle, change: Change) {
+    let mut state = ICONS.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = match change {
+        Change::Shell(shell) => state.set_shell(shell),
+        Change::Camera(active) => state.set_camera(active),
+    };
+    let Some(wanted) = wanted else { return };
+
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        // Forget the paint, so the next poll tries again instead of believing an icon it never set.
+        state.forget_paint();
+        eprintln!("allice: the tray icon was not applied: the tray `{TRAY_ID}` is not registered");
+        return;
+    };
+
+    // The pixels, or nothing when that icon cannot be resolved; `icon_image` owns that rule.
+    let Some(image) = icon_image(wanted, app.default_window_icon().cloned()) else {
+        // The one icon that can be absent at runtime, because it lives in the executable's
+        // resources rather than in this crate. Passing `None` to the setter would *remove* the
+        // tray icon, so the honest move is to leave it as it is and say so.
+        eprintln!(
+            "allice: the tray icon for {wanted:?} is unavailable; the tray icon was left as it is"
+        );
+        state.forget_paint();
+        return;
+    };
+
+    match tray.set_icon(Some(image)) {
+        Ok(()) => state.mark_painted(wanted),
+        Err(error) => eprintln!("allice: could not set the tray icon to {wanted:?}: {error}"),
+    }
+}
+
+/// The pixels for what the tray should show, or `None` when that icon cannot be resolved.
+///
+/// Pure, so the one case that can really be missing is a test rather than a claim: `Idle` is
+/// borrowed from the icon `tauri.conf.json` bundles, while every other state is embedded in this
+/// crate at compile time and therefore cannot be absent at runtime.
+fn icon_image<'a>(wanted: TrayIcon, default: Option<Image<'a>>) -> Option<Image<'a>> {
+    match wanted {
+        TrayIcon::Camera => Some(CAMERA_ICON),
+        TrayIcon::Shell(ShellIcon::Idle) => default,
+        TrayIcon::Shell(icon) => icon.image(),
+    }
 }
 
 fn dispatch(app: &AppHandle, action: TrayAction) {
@@ -287,5 +530,191 @@ mod tests {
         // listener, so unknown ids must be inert.
         assert_eq!(action_for_menu_id("copy"), TrayAction::Ignore);
         assert_eq!(action_for_menu_id(""), TrayAction::Ignore);
+    }
+
+    /// The camera variant is embedded at compile time, so its *bytes* are the contract: a PNG that
+    /// is not 32x32 8-bit RGBA makes `include_image!` panic at build time, and one that is the
+    /// wrong size is downscaled by Windows into mush.
+    #[test]
+    fn the_camera_icon_is_a_32_pixel_rgba_png() {
+        let bytes = include_bytes!("../../assets/icons/tray-camera-32x32.png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        assert_eq!((width, height), (32, 32));
+        assert_eq!(bytes[24], 8, "bit depth must be 8");
+        assert_eq!(bytes[25], 6, "colour type must be 6 (RGBA)");
+    }
+
+    /// The four shell-state variants, asserted the same way as the camera one: the bytes are the
+    /// contract, because `include_image!` panics on anything that is not 32x32 8-bit RGBA and
+    /// Windows downscales anything larger into mush.
+    ///
+    /// Four tests rather than one table so a failure names the file that was regenerated wrong.
+    fn assert_tray_png(bytes: &[u8], name: &str) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "{name} is not a PNG");
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        assert_eq!((width, height), (32, 32), "{name} must be 32x32");
+        assert_eq!(bytes[24], 8, "{name}: bit depth must be 8");
+        assert_eq!(bytes[25], 6, "{name}: colour type must be 6 (RGBA)");
+    }
+
+    #[test]
+    fn the_listening_icon_is_a_32_pixel_rgba_png() {
+        assert_tray_png(
+            include_bytes!("../../assets/icons/tray-listening-32x32.png"),
+            "tray-listening",
+        );
+    }
+
+    #[test]
+    fn the_thinking_icon_is_a_32_pixel_rgba_png() {
+        assert_tray_png(
+            include_bytes!("../../assets/icons/tray-thinking-32x32.png"),
+            "tray-thinking",
+        );
+    }
+
+    #[test]
+    fn the_speaking_icon_is_a_32_pixel_rgba_png() {
+        assert_tray_png(
+            include_bytes!("../../assets/icons/tray-speaking-32x32.png"),
+            "tray-speaking",
+        );
+    }
+
+    #[test]
+    fn the_pending_icon_is_a_32_pixel_rgba_png() {
+        assert_tray_png(
+            include_bytes!("../../assets/icons/tray-pending-32x32.png"),
+            "tray-pending",
+        );
+    }
+
+    /// Idle is the window icon, so the state that must never be forgotten is the one with no asset
+    /// of its own; and every other state must resolve to one.
+    #[test]
+    fn only_idle_borrows_the_window_icon() {
+        assert!(ShellIcon::Idle.image().is_none());
+        for icon in [
+            ShellIcon::Listening,
+            ShellIcon::Thinking,
+            ShellIcon::Speaking,
+            ShellIcon::Pending,
+        ] {
+            assert!(icon.image().is_some(), "{icon:?} must have its own icon");
+        }
+    }
+
+    /// The camera's priority and, more importantly, what it gives back: the state the shell is in
+    /// when the device is released, never the default.
+    #[test]
+    fn the_camera_outranks_the_shell_state_and_restores_the_current_one() {
+        let mut icons = IconState::default();
+        // `init` builds the tray with the default icon, which is what the record starts as.
+        assert_eq!(icons.painted, Some(TrayIcon::Shell(ShellIcon::Idle)));
+
+        // A turn starts: the state is painted once, not once per poll.
+        let painted = icons.set_shell(ShellIcon::Listening);
+        assert_eq!(painted, Some(TrayIcon::Shell(ShellIcon::Listening)));
+        icons.mark_painted(painted.expect("the first state change paints"));
+        assert_eq!(icons.set_shell(ShellIcon::Listening), None);
+
+        // The camera takes the icon.
+        let painted = icons.set_camera(true);
+        assert_eq!(painted, Some(TrayIcon::Camera));
+        icons.mark_painted(painted.expect("a held camera paints"));
+
+        // A state change while it is held is recorded but never painted over the camera.
+        assert_eq!(icons.set_shell(ShellIcon::Speaking), None);
+
+        // Released: the *current* state comes back, not the default.
+        assert_eq!(
+            icons.set_camera(false),
+            Some(TrayIcon::Shell(ShellIcon::Speaking))
+        );
+    }
+
+    /// A confirmation is the one state that asks the person for something, so it is the one the
+    /// camera's release must also restore.
+    #[test]
+    fn a_waiting_confirmation_survives_the_camera() {
+        let mut icons = IconState::default();
+        let painted = icons.set_camera(true);
+        icons.mark_painted(painted.expect("a held camera paints"));
+        assert_eq!(icons.set_shell(ShellIcon::Pending), None);
+        assert_eq!(
+            icons.set_camera(false),
+            Some(TrayIcon::Shell(ShellIcon::Pending))
+        );
+    }
+
+    /// A paint that never reached the platform must be attempted again: `forget_paint` is what
+    /// makes a refused `set_icon` a skip rather than a permanently wrong icon.
+    #[test]
+    fn a_paint_that_never_happened_is_tried_again() {
+        let mut icons = IconState::default();
+        let state = TrayIcon::Shell(ShellIcon::Thinking);
+        assert_eq!(icons.set_shell(ShellIcon::Thinking), Some(state));
+        icons.forget_paint();
+        assert_eq!(icons.set_shell(ShellIcon::Thinking), Some(state));
+    }
+
+    /// The one icon that can be absent at runtime resolves to nothing, and `paint` turns that into
+    /// a logged skip: it is what keeps the setter from ever receiving `None`, which would remove
+    /// the tray icon outright.
+    #[test]
+    fn a_missing_window_icon_resolves_to_nothing() {
+        assert!(icon_image(TrayIcon::Shell(ShellIcon::Idle), None).is_none());
+        assert!(icon_image(TrayIcon::Camera, None).is_some());
+        for icon in [
+            ShellIcon::Listening,
+            ShellIcon::Thinking,
+            ShellIcon::Speaking,
+            ShellIcon::Pending,
+        ] {
+            assert!(
+                icon_image(TrayIcon::Shell(icon), None).is_some(),
+                "{icon:?} must need no window icon"
+            );
+        }
+    }
+
+    /// Every way the swap can fail logs and returns; none of them can take the app down, and none
+    /// of them can hand the platform an empty icon (which would remove the tray icon outright).
+    ///
+    /// The needles are split with `concat!` so the assertion cannot match its own text.
+    #[test]
+    fn the_camera_swap_is_best_effort_and_never_removes_the_icon() {
+        let source = include_str!("tray.rs");
+        assert!(source.contains(concat!("app.tray_by_id(", "TRAY_ID)")));
+        // Active: the camera variant. Released: whatever the shell state is at that moment.
+        assert!(source.contains(concat!("let Some(image) = icon_image(wanted, ", "app.")));
+        assert!(source.contains(concat!("TrayIcon::Camera => Some(", "CAMERA_ICON)")));
+        assert!(source.contains(concat!("TrayIcon::Shell(ShellIcon::Idle) => ", "default,")));
+        // A missing tray or an unresolvable icon logs and returns.
+        assert!(source.contains(concat!("the tray `{TRAY_ID}` is not ", "registered")));
+        assert!(source.contains(concat!(
+            "is unavailable; the tray icon was left as ",
+            "it is"
+        )));
+        // The empty arm logs and returns; it never calls the setter with nothing.
+        assert!(!source.contains(concat!("set_icon(", "None)")));
+    }
+
+    /// The poll must start with the tray, or the icon would never change.
+    #[test]
+    fn the_camera_poll_is_started_with_the_tray() {
+        let source = include_str!("tray.rs");
+        assert!(source.contains(concat!("triggers::watch_", "camera(app)")));
+    }
+
+    /// The shell's own state rides the poll that already exists, so there is one timer and not one
+    /// per state; if that call went away the icon would freeze on whatever it last showed.
+    #[test]
+    fn the_state_icon_rides_the_tray_poll() {
+        let source = include_str!("tray.rs");
+        assert!(source.contains(concat!("triggers::watch_", "tray(app, listen)")));
     }
 }

@@ -60,6 +60,14 @@ interface StubOptions {
   readonly skillsRunner?: boolean;
   /** Overrides the skills `GET /skills` reports. */
   readonly skills?: readonly SkillFixture[];
+  /** Overrides what `GET /diagnostics` reports. */
+  readonly diagnostics?: unknown;
+  /** What the Rust `autostart_get`/`autostart_set` commands find in the registry. */
+  readonly autostart?: AutostartFixture;
+  /** Makes `autostart_set` reject, as a policy or a locked hive does. */
+  readonly refuseAutostart?: boolean;
+  /** Makes `autostart_get` reject (the registry could not be read). */
+  readonly autostartUnreadable?: boolean;
 }
 
 const SETTINGS_PATH = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\settings.json";
@@ -250,6 +258,9 @@ interface SkillFixture {
   failCount: number;
   entry: string | null;
   path: string;
+  /** GR-035 / node 8.2: the dry-run rule's verdict on the proposal that created the skill. */
+  dryRunBlocked?: boolean;
+  blockedReason?: string | null;
 }
 
 const SKILLS_ROOT = "C:\\Users\\Luis\\AppData\\Roaming\\Allice\\skills";
@@ -399,6 +410,108 @@ const SAMPLE_MONITORS = [
   },
 ];
 
+/** The sign-in entry as the Rust command reports it. */
+interface AutostartFixture {
+  enabled: boolean;
+  command: string | null;
+  available: boolean;
+  detail: string | null;
+}
+
+/** One record of the sidecar's error ring, as `GET /diagnostics` reports it. */
+interface DiagnosticsErrorFixture {
+  at: string;
+  level: string;
+  logger: string;
+  message: string;
+}
+
+/**
+ * The payload's error ring: 60 warnings, two errors and one critical, so the tab's 50-record
+ * window and its level filter both have something to prove. The newest records are last, exactly
+ * as the sidecar keeps them.
+ */
+function sampleDiagnosticsErrors(): DiagnosticsErrorFixture[] {
+  const warnings: DiagnosticsErrorFixture[] = Array.from({ length: 60 }, (_, index) => ({
+    at: "2026-10-30T10:00:00Z",
+    level: "WARNING",
+    logger: "allice_core.voice",
+    message: `warning ${index + 1}`,
+  }));
+  return [
+    ...warnings,
+    {
+      at: "2026-10-30T10:01:00Z",
+      level: "ERROR",
+      logger: "allice_core.memory",
+      message: "error A",
+    },
+    {
+      at: "2026-10-30T10:02:00Z",
+      level: "ERROR",
+      logger: "allice_core.control",
+      message: "error B",
+    },
+    {
+      at: "2026-10-30T10:03:00Z",
+      level: "CRITICAL",
+      logger: "allice_core.main",
+      message: "critical C",
+    },
+  ];
+}
+
+/** What the sidecar answers for `GET /diagnostics`, in the shape the route builds. */
+function sampleDiagnostics(): unknown {
+  return {
+    sidecar: { version: "0.1.0", pid: 4242, port: 41234 },
+    voice: { state: "ready", detail: null, facts: { mode: "ready", sttDevice: "cuda" } },
+    memory: { state: "ready", detail: null, facts: { facts: "3", episodes: "1" } },
+    control: {
+      state: "off",
+      detail: "computer control is switched off",
+      facts: { uia: "available" },
+    },
+    vision: {
+      state: "off",
+      detail: "the webcam is switched off in Settings",
+      facts: { cameraActive: "false" },
+    },
+    models: {
+      chat: "mimo-v2.6-flash",
+      vision: "mimo-v2.6-flash",
+      utility: "mimo-v2.6-flash",
+    },
+    gpu: {
+      available: true,
+      name: "NVIDIA GeForce RTX 3060",
+      totalMb: 12288,
+      usedMb: 654,
+      detail: "nvidia-smi answered in 31 ms",
+    },
+    endpoint: {
+      state: "unknown",
+      detail: "the model endpoint has not been checked in this session",
+      status: null,
+      url: "https://opencode.ai/inference/go/v1/models",
+      checkedAt: null,
+      models: null,
+    },
+    errors: sampleDiagnosticsErrors(),
+  };
+}
+
+/** The mutable registry the stub answers from, so a write is visible to the next read. */
+const autostartState: AutostartFixture = {
+  enabled: false,
+  command: null,
+  available: true,
+  detail: null,
+};
+
+/** Every `POST /diagnostics/endpoint` the tab made, so "no polling" is assertable. */
+const endpointCalls: string[] = [];
+
 function installTauriStub(options: StubOptions): Invocation[] {
   const calls: Invocation[] = [];
   const internals = {
@@ -422,6 +535,20 @@ function installTauriStub(options: StubOptions): Invocation[] {
             throw "Ctrl+Shift+Space is already registered by another application";
           }
           return options.appliedHotkey ?? "Ctrl+Shift+Space";
+        case "autostart_get":
+          if (options.autostartUnreadable === true) {
+            throw new Error("the sign-in key could not be opened for reading: Access is denied.");
+          }
+          return { ...autostartState };
+        case "autostart_set": {
+          if (options.refuseAutostart === true) {
+            throw new Error("Windows refused the sign-in entry: Access is denied.");
+          }
+          const enabled = args.enabled === true;
+          autostartState.enabled = enabled;
+          autostartState.command = enabled ? '"C:\\Program Files\\Allice\\Allice.exe"' : null;
+          return { ...autostartState };
+        }
         case "plugin:store|load":
           return 1;
         case "plugin:store|get":
@@ -468,6 +595,9 @@ interface SkillCall {
 
 const skillsCalls: SkillCall[] = [];
 
+/** What the sidecar answers for this mount's `GET /diagnostics`. */
+let diagnosticsPayload: unknown = sampleDiagnostics();
+
 function installFetchStub(options: StubOptions): void {
   fetchResponses.devices = options.audioDevices ?? SAMPLE_DEVICES;
   fetchResponses.status = options.voiceStatus ?? SAMPLE_VOICE_STATUS;
@@ -487,6 +617,18 @@ function installFetchStub(options: StubOptions): void {
     capabilities: [...skill.capabilities],
   }));
   skillsCalls.length = 0;
+  diagnosticsPayload = options.diagnostics ?? sampleDiagnostics();
+  endpointCalls.length = 0;
+  const autostart = options.autostart ?? {
+    enabled: false,
+    command: null,
+    available: true,
+    detail: null,
+  };
+  autostartState.enabled = autostart.enabled;
+  autostartState.command = autostart.command;
+  autostartState.available = autostart.available;
+  autostartState.detail = autostart.detail;
 }
 
 function optionsOf(root: ParentNode, role: string): HTMLOptionElement[] {
@@ -560,6 +702,24 @@ beforeAll(() => {
         json: async () => reply?.body ?? null,
       };
     }
+    if (url.includes("/diagnostics")) {
+      if (url.endsWith("/diagnostics/endpoint")) {
+        endpointCalls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: "ok",
+            detail: "GET https://opencode.ai/inference/go/v1/models answered HTTP 200 in 142 ms",
+            status: 200,
+            url: "https://opencode.ai/inference/go/v1/models",
+            checkedAt: "2026-10-30T10:05:00Z",
+            models: 38,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => diagnosticsPayload };
+    }
     const body = url.endsWith("/audio/devices")
       ? fetchResponses.devices
       : url.endsWith("/voice/status")
@@ -589,7 +749,7 @@ afterEach(() => {
 });
 
 describe("settings shell", () => {
-  it("renders the tab rail with the six planned sections", async () => {
+  it("renders the tab rail with the seven planned sections", async () => {
     const { root } = await mount();
     const tabs = Array.from(root.querySelectorAll<HTMLElement>('[role="tab"]'));
     expect(tabs.map((tab) => tab.textContent)).toEqual([
@@ -599,10 +759,11 @@ describe("settings shell", () => {
       "Memory",
       "Skills",
       "Permissions",
+      "Diagnostics",
     ]);
     expect(tabs[0]?.getAttribute("aria-selected")).toBe("true");
     expect(tabs[1]?.getAttribute("aria-selected")).toBe("false");
-    expect(TABS).toHaveLength(6);
+    expect(TABS).toHaveLength(7);
   });
 
   it("opens on the Models tab and names the settings file", async () => {
@@ -889,6 +1050,27 @@ describe("skills tab", () => {
     expect(burned?.textContent).toContain("refuses to run");
   });
 
+  it("shows the dry-run reason a quarantined skill was given", async () => {
+    // GR-035 / node 8.2 (d): the scan quarantines a trusted skill whose proposal failed its dry
+    // run; the tab must draw the reason beside the badge, not a bare "Quarantined".
+    const { root } = await openSkills({
+      settings: defaultSettings(),
+      skills: [
+        {
+          ...SAMPLE_SKILL,
+          trust: "quarantined",
+          dryRunBlocked: true,
+          blockedReason:
+            "the dry run failed: AttributeError: 'NoneType' object has no attribute 'call'",
+        },
+      ],
+    });
+
+    const blocked = row(root, "note-writer")?.querySelector<HTMLElement>(".skill__blocked");
+    expect(blocked?.textContent).toContain("Blocked by its dry run");
+    expect(blocked?.textContent).toContain("AttributeError");
+  });
+
   it("offers a trusted skill quarantine only — there is no Demote button", async () => {
     const { root } = await openSkills({
       settings: defaultSettings(),
@@ -1060,17 +1242,24 @@ describe("permissions tab", () => {
     expect(panel).toContain("one vision-model request");
     expect(panel).toContain("Off by default");
     expect(panel).toContain("Irreversible actions");
-    // The two honest limits: the webcam switch does nothing yet, and the destructive switch does
-    // not cover irreversible actions.
-    expect(panel).toContain("Nothing in this version opens it");
+    // The two honest limits: the webcam switch only covers the camera and never opens it on its
+    // own, and the destructive switch does not cover irreversible actions.
+    expect(panel).toContain("only for that request and released as soon as it is done");
     expect(panel).toContain("ignore this switch");
   });
 
-  it("says the other switches are inert while computer control is off", async () => {
+  it("says computer control gates actions and that the camera has its own switch", async () => {
     const { root } = await openPermissions();
     const state = root.querySelector("#permissions-state");
     expect(state?.textContent).toContain("Computer control is off");
-    expect(state?.textContent).toContain("stay inert");
+    expect(state?.textContent).toContain(
+      "Nothing is clicked, typed, captured from the screen or run on this machine",
+    );
+    // GR-030: the camera is not behind this switch, so the old "the switches below stay inert"
+    // sentence is a lie about a live row — this assertion is what keeps it from coming back.
+    expect(state?.textContent).not.toContain("inert");
+    expect(state?.textContent).toContain("The camera is the exception");
+    expect(state?.textContent).toContain("every camera request is refused");
 
     const master = root.querySelector<HTMLInputElement>("#permission-computer-control");
     if (master !== null) {
@@ -1088,6 +1277,19 @@ describe("permissions tab", () => {
     expect(root.querySelector("#permissions-state")?.textContent).toContain(
       "irreversible ones always ask",
     );
+  });
+
+  it("says the camera still works with computer control off when its own switch is on", async () => {
+    const settings = defaultSettings();
+    settings.permissions.webcam = true;
+    const { root } = await openPermissions({ settings });
+
+    const state = root.querySelector("#permissions-state")?.textContent ?? "";
+    expect(state).toContain("Computer control is off");
+    expect(state).toContain("its own switch is on");
+    expect(state).toContain("still works when you ask for one");
+    expect(state).not.toContain("inert");
+    expect(state).not.toContain("cannot click");
   });
 
   it("writes one whole document when a switch is toggled", async () => {
@@ -1979,5 +2181,205 @@ describe("avatar tab", () => {
     expect(root.querySelector("#avatar-scale-value")?.textContent).toBe("1.00×");
     // Nothing reached the overlay: the document it would re-read never changed.
     expect(overlaySignal(calls)).toBeUndefined();
+  });
+});
+
+describe("diagnostics tab", () => {
+  async function openDiagnostics(options: StubOptions = { settings: defaultSettings() }): Promise<{
+    root: HTMLElement;
+    calls: Invocation[];
+  }> {
+    const { root, calls } = await mount(options);
+    root.querySelectorAll<HTMLElement>('[role="tab"]')[6]?.click();
+    await waitFor(
+      () =>
+        (root.querySelector("#diagnostics-sidecar")?.textContent ?? "").includes("allice-core") ===
+        true,
+      "the diagnostics answer",
+    );
+    return { root, calls };
+  }
+
+  function levels(root: ParentNode): string[] {
+    return Array.from(
+      root.querySelectorAll<HTMLElement>("#diagnostics-error-list [data-level]"),
+    ).map((row) => row.dataset.level ?? "");
+  }
+
+  it("renders the sidecar, the four features, the model slots and the GPU", async () => {
+    const { root } = await openDiagnostics();
+
+    expect(root.querySelector("#diagnostics-sidecar")?.textContent).toBe(
+      "allice-core 0.1.0 · pid 4242 · port 41234",
+    );
+    expect(root.querySelector("#diagnostics-models")?.textContent).toContain(
+      "chat: mimo-v2.6-flash",
+    );
+    expect(root.querySelectorAll("[data-subsystem]")).toHaveLength(4);
+    expect(root.querySelector("#diagnostics-voice")?.textContent).toContain("Ready");
+    expect(root.querySelector("#diagnostics-control")?.textContent).toContain(
+      "computer control is switched off",
+    );
+    expect(root.querySelector("#diagnostics-gpu")?.textContent).toBe(
+      "NVIDIA GeForce RTX 3060 · 654 / 12288 MB used",
+    );
+    // The endpoint is reported as unchecked, and the page opened without asking.
+    expect(root.querySelector("#diagnostics-endpoint")?.textContent).toContain("Not checked");
+    expect(endpointCalls).toHaveLength(0);
+  });
+
+  it("shows the newest 50 records, newest first, with a level filter", async () => {
+    const { root } = await openDiagnostics();
+
+    expect(levels(root)).toHaveLength(50);
+    expect(root.querySelector("#diagnostics-error-count")?.textContent).toBe("50 of 63 shown");
+    // Newest first: the critical record is the last one the sidecar kept.
+    expect(root.querySelector("#diagnostics-error-list")?.textContent).toContain("critical C");
+    expect(root.querySelector("#diagnostics-error-list")?.textContent).not.toContain("warning 1 ");
+
+    const filter = root.querySelector<HTMLSelectElement>("#diagnostics-error-filter");
+    if (filter !== null) {
+      filter.value = "ERROR";
+      filter.dispatchEvent(new Event("change"));
+    }
+
+    expect(levels(root)).toEqual(["CRITICAL", "ERROR", "ERROR"]);
+    expect(root.querySelector("#diagnostics-error-count")?.textContent).toBe("3 of 63 shown");
+  });
+
+  it("copies the whole JSON document to the clipboard", async () => {
+    const written: string[] = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          written.push(text);
+        },
+      },
+    });
+    const { root } = await openDiagnostics();
+
+    root.querySelector<HTMLButtonElement>("#diagnostics-copy")?.click();
+
+    await waitFor(() => written.length === 1, "the clipboard write");
+    const copied = JSON.parse(written[0] ?? "{}") as {
+      sidecar?: { pid?: number };
+      errors?: unknown[];
+      gpu?: { name?: string };
+    };
+    expect(copied.sidecar?.pid).toBe(4242);
+    expect(copied.gpu?.name).toBe("NVIDIA GeForce RTX 3060");
+    expect(copied.errors).toHaveLength(63);
+    await waitFor(
+      () => document.querySelector(".toast--success") !== null,
+      "the copied confirmation",
+    );
+    expect(document.querySelector(".toast--success")?.textContent).toContain(
+      "Diagnostics copied to the clipboard.",
+    );
+  });
+
+  it("asks the model endpoint only when Check endpoint is pressed", async () => {
+    const { root } = await openDiagnostics();
+    expect(endpointCalls).toHaveLength(0);
+
+    root.querySelector<HTMLButtonElement>("#diagnostics-endpoint-check")?.click();
+
+    await waitFor(() => endpointCalls.length === 1, "the one endpoint check");
+    await waitFor(
+      () =>
+        (root.querySelector("#diagnostics-endpoint")?.textContent ?? "").includes("HTTP 200") ===
+        true,
+      "the endpoint answer",
+    );
+    expect(root.querySelector("#diagnostics-endpoint")?.textContent).toContain("38 models");
+    // One click, one request: the button cannot be held down into a poll.
+    expect(endpointCalls).toHaveLength(1);
+  });
+
+  it("reflects the registry on open and writes the switch through the shell", async () => {
+    const { root, calls } = await openDiagnostics({
+      settings: defaultSettings(),
+      autostart: {
+        enabled: true,
+        command: '"C:\\Program Files\\Allice\\Allice.exe"',
+        available: true,
+        detail: null,
+      },
+    });
+
+    const toggle = root.querySelector<HTMLInputElement>("#autostart-enabled");
+    expect(toggle?.checked).toBe(true);
+    expect(toggle?.disabled).toBe(false);
+    expect(root.querySelector("#autostart-command")?.textContent).toContain(
+      '"C:\\Program Files\\Allice\\Allice.exe"',
+    );
+    expect(calls.filter((call) => call.cmd === "autostart_get")).toHaveLength(1);
+
+    if (toggle !== null) {
+      toggle.checked = false;
+      toggle.dispatchEvent(new Event("change"));
+    }
+
+    await waitFor(() => calls.some((call) => call.cmd === "autostart_set"), "the autostart write");
+    const write = calls.find((call) => call.cmd === "autostart_set");
+    expect(write?.args).toEqual({ enabled: false });
+    await waitFor(
+      () =>
+        root
+          .querySelector("#autostart-state")
+          ?.textContent?.includes("does not start with Windows") === true,
+      "the removed state",
+    );
+    expect(toggle?.checked).toBe(false);
+  });
+
+  it("is disabled with the reason a development build gives", async () => {
+    const reason =
+      "This is a development build, so its executable is not the one the installer puts in place.";
+    const { root, calls } = await openDiagnostics({
+      settings: defaultSettings(),
+      autostart: { enabled: false, command: null, available: false, detail: reason },
+    });
+
+    const toggle = root.querySelector<HTMLInputElement>("#autostart-enabled");
+    expect(toggle?.disabled).toBe(true);
+    expect(toggle?.getAttribute("title")).toContain(reason);
+    expect(root.querySelector("#autostart-state")?.textContent).toBe(reason);
+    // A disabled switch never writes.
+    expect(calls.some((call) => call.cmd === "autostart_set")).toBe(false);
+  });
+
+  it("reports a refused write and leaves the switch where the registry says it is", async () => {
+    const { root } = await openDiagnostics({
+      settings: defaultSettings(),
+      refuseAutostart: true,
+      autostart: { enabled: false, command: null, available: true, detail: null },
+    });
+
+    const toggle = root.querySelector<HTMLInputElement>("#autostart-enabled");
+    if (toggle !== null) {
+      toggle.checked = true;
+      toggle.dispatchEvent(new Event("change"));
+    }
+
+    await waitFor(() => document.querySelector(".toast--error") !== null, "the refusal toast");
+    expect(document.querySelector(".toast--error")?.textContent).toContain("Access is denied.");
+    // The registry still says off, so the checkbox does too.
+    await waitFor(() => toggle?.checked === false, "the reverted switch");
+    expect(toggle?.disabled).toBe(false);
+  });
+
+  it("draws an unreadable registry as a reason instead of an editable switch", async () => {
+    const { root } = await openDiagnostics({
+      settings: defaultSettings(),
+      autostartUnreadable: true,
+    });
+
+    const toggle = root.querySelector<HTMLInputElement>("#autostart-enabled");
+    expect(toggle?.disabled).toBe(true);
+    expect(root.querySelector("#autostart-state")?.textContent).toContain(
+      "could not be read (the sign-in key could not be opened",
+    );
   });
 });

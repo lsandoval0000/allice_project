@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Baseline capability set for the Allice shell windows.",
-  "windows": ["chat", "settings"],
+  "windows": ["chat", "settings", "wizard"],
   "permissions": [
     "core:default",
     "store:allow-load",
