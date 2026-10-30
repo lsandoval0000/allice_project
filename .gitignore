@@ -23,6 +23,13 @@ __pycache__/
 .coverage
 .coverage.*
 htmlcov/
+# PyInstaller's two outputs (SP-8 4.1): the frozen tree the installer ships and the work directory
+# it is assembled in. Measured 2026-10-29: 3.13 GB of generated files were untracked before this.
+core/dist-sidecar/
+core/build/
+# The CUDA payload `pnpm payload:build` stages for the frozen sidecar (SP-8 5.2): CUDA + cuDNN +
+# faster-whisper wheels, not source. Measured 2026-10-29: 23 files / 2.30 GB untracked before this.
+core/dist-payload/
 
 # --- Editors / OS ---
 .vscode/
@@ -34,3 +41,6 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# --- SP-8 E2E evidence: full live captures (trimmed excerpts are committed in docs/e2e-evidence/) ---
+docs/e2e-evidence/raw/
