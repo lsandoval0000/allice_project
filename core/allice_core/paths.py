@@ -1,15 +1,21 @@
 """The one place the per-user data home is computed.
 
 Every durable file the sidecar touches — the settings document shared with the shell
-(``settings.json``), the downloaded voice models and asset cache, the memory database and the
-skill library — lives under ``%APPDATA%\\Allice`` (``$XDG_CONFIG_HOME/Allice`` elsewhere). Before
-this module each of those computed the root itself; a fourth copy is how two processes end up
-disagreeing about where a user's data is, so :func:`app_base`, :func:`data_dir`, :func:`db_path`
-and :func:`skills_dir` are the only computation in the Python tree.
+(``settings.json``), the downloaded voice models and asset cache, the memory database, the skill
+library and the recorded webcam clips — lives under ``%APPDATA%\\Allice``
+(``$XDG_CONFIG_HOME/Allice`` elsewhere). Before this module each of those computed the root
+itself; a fourth copy is how two processes end up disagreeing about where a user's data is, so
+:func:`app_base`, :func:`data_dir`, :func:`db_path`, :func:`skills_dir`, :func:`proposals_dir` and
+:func:`clips_dir` are the only computation in the Python tree.
 
-:data:`DATA_DIR_ENV` relocates the whole home. It exists for **tests and tooling** only: the Rust
-shell still computes ``%APPDATA%\\Allice`` itself, so setting it for the spawned sidecar would
-make the two processes read different settings documents.
+:data:`DATA_DIR_ENV` relocates the whole home, for **tests and tooling**. It is one rule shared with
+the Rust shell, which reads the same variable in ``settings::data_home_in``, so the two processes
+resolve ``settings.json`` in the same place: a non-empty value is the home itself (no ``Allice``
+appended), anything else is ``<app base>/Allice``. The release spawn sets it for neither process,
+which is what keeps an installed run on the default home. Two divergences are recorded rather than
+hidden: a **whitespace-only** value is "unset" to Rust but a directory named a space to Python's
+``if override:``, and a **relative** value is resolved against each process's current directory —
+two directories when the two are started differently — so absolute is the supported form.
 """
 
 from __future__ import annotations
@@ -20,11 +26,13 @@ from pathlib import Path
 from typing import Final
 
 __all__ = [
+    "CLIPS_DIR_NAME",
     "DATA_DIR_ENV",
     "DB_FILE_NAME",
     "PROPOSALS_DIR_NAME",
     "SKILLS_DIR_NAME",
     "app_base",
+    "clips_dir",
     "data_dir",
     "db_path",
     "proposals_dir",
@@ -42,6 +50,9 @@ SKILLS_DIR_NAME: Final = "skills"
 
 #: Folder under the data home that holds generated-but-unaccepted proposals (SP-7 node 4.1).
 PROPOSALS_DIR_NAME: Final = "proposals"
+
+#: Folder under the data home that holds webcam clips (SP-7 node 5.1).
+CLIPS_DIR_NAME: Final = "clips"
 
 
 def app_base() -> Path:
@@ -94,3 +105,13 @@ def proposals_dir() -> Path:
     proposal must not find an empty folder in ``%APPDATA%`` because they opened a settings tab.
     """
     return data_dir() / PROPOSALS_DIR_NAME
+
+
+def clips_dir() -> Path:
+    """Where recorded webcam clips are written (``<data home>/clips``).
+
+    Computed, never created: a person who has never recorded a clip must not find an empty folder
+    in their data home because the sidecar booted. :class:`allice_core.vision.webcam.WebcamService`
+    creates it at the moment it has a clip to save, which is the only writer in the tree.
+    """
+    return data_dir() / CLIPS_DIR_NAME

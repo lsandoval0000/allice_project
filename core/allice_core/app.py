@@ -12,6 +12,8 @@ The IPC contract (canonical for the whole app): REST for commands, SSE for event
 * ``POST /voice/preview`` → speak a short sample through one voice (picker "Preview")
 * ``POST /voice/listen``  → start a turn now (global hotkey, tray toggle); ``{state}``
 * ``POST /voice/cancel``  → drop the turn in flight and return to ``idle``; ``{state}``
+* ``GET  /voice/prefetch`` → the model-acquisition job: ``idle|running|done|error`` per family
+* ``POST /voice/prefetch`` → start it once (``{"families": [...]}``); no boot download exists
 * ``GET  /memory/status`` → memory availability, counts and scheduler state
 * ``GET  /memory/search`` → facts and episodes matching ``?q=`` (the Memory tab's search box)
 * ``GET  /memory/facts``  → the live facts, newest first
@@ -25,10 +27,19 @@ The IPC contract (canonical for the whole app): REST for commands, SSE for event
 * ``POST /control/tasks/{id}/cancel`` → stop a running task
 * ``GET  /control/pending`` → the confirmations waiting for an answer, oldest first
 * ``POST /control/requests/{id}`` → answer one of them (``{"decision": "approve"|"deny"}``)
+* ``POST /vision/capture`` → one still as base64 JPEG (``width``/``height``/``capturedAt``)
+* ``POST /vision/clip``    → record 5 s of video under the data home; ``{path}``
+* ``POST /vision/watch``   → hold one capture open and read it at ~1.5 fps
+* ``POST /vision/watch/stop`` → release it
+* ``GET  /vision/status``  → whether the camera is in use (the tray icon polls this)
+* ``GET  /diagnostics``    → the sidecar's identity, four subsystem states, the GPU, the last
+  endpoint check and the bounded error ring (``Diagnostics`` tab)
+* ``POST /diagnostics/endpoint`` → one ``GET .../v1/models``; the HTTP status it answered
 
 The memory and control routes are ``POST`` for every mutation on purpose: ``DELETE``/``PATCH`` would
 need the CORS method list widened, and the WebView's preflight would refuse them before they left
-the app. Both features also *degrade as data*: switched off or shutting down is a 200 with
+the app. The camera follows the same rule — one ``GET`` for its state and four ``POST`` actions —
+and all three features *degrade as data*: switched off or shutting down is a 200 with
 ``available: false`` and a ``detail``, because a state the tab has to draw is not an error.
 
 The app is built by a factory and every dependency is injectable, so tests replace the event
@@ -56,12 +67,15 @@ from allice_core.agent import (
     ChatMessage,
     ModelProvider,
     SkillReply,
+    is_vision_request,
     routing_model_provider,
 )
-from allice_core.config import SettingsProvider, load_settings
+from allice_core.config import Settings, SettingsProvider, load_settings
 from allice_core.control.audit import AuditLog
 from allice_core.control.gate import Confirmation, PendingRequest
+from allice_core.control.redact import redact_text
 from allice_core.control.service import ControlService
+from allice_core.diagnostics import Diagnostics, EndpointInfo, GpuInfo
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
     BACKEND_STATUS,
@@ -81,7 +95,12 @@ from allice_core.memory.db import Episode, Fact, MemoryUnavailable
 from allice_core.memory.extractor import MAX_FACT_CHARS
 from allice_core.memory.service import MemoryInvalid
 from allice_core.paths import skills_dir
-from allice_core.skills.library import SkillEntry, SkillLibrary, SkillLibraryUnavailable
+from allice_core.skills.library import (
+    DryRunBlocked,
+    SkillEntry,
+    SkillLibrary,
+    SkillLibraryUnavailable,
+)
 from allice_core.skills.matcher import SkillIndex, SkillMatch
 from allice_core.skills.proposer import (
     Proposal,
@@ -102,6 +121,14 @@ from allice_core.skills.trust import (
     TrustStore,
     UnknownSkill,
 )
+from allice_core.vision.webcam import (
+    DEFAULT_OPENCV_WARMUP,
+    Clip,
+    Frame,
+    OpenCvWarmup,
+    WatchState,
+    WebcamService,
+)
 from allice_core.voice.capture import AudioDevice, DeviceList
 from allice_core.voice.latency import (
     LATENCY_METRICS,
@@ -110,6 +137,11 @@ from allice_core.voice.latency import (
     LatencyStats,
     MetricStats,
     TurnLatency,
+)
+from allice_core.voice.prefetch_job import (
+    DEFAULT_FAMILIES,
+    PrefetchJob,
+    PrefetchStatus,
 )
 from allice_core.voice.runtime import (
     VoiceCatalog,
@@ -135,6 +167,13 @@ __all__ = [
     "ControlStatusResponse",
     "ControlTaskAccepted",
     "ControlTaskRequest",
+    "DiagnosticsEndpoint",
+    "DiagnosticsEndpointResponse",
+    "DiagnosticsError",
+    "DiagnosticsGpu",
+    "DiagnosticsResponse",
+    "DiagnosticsSidecar",
+    "DiagnosticsSubsystem",
     "HealthResponse",
     "LatencyMetricModel",
     "LatencyTurnModel",
@@ -155,6 +194,9 @@ __all__ = [
     "SkillRevealResponse",
     "SkillTrustRequest",
     "SkillsResponse",
+    "VisionCaptureResponse",
+    "VisionClipResponse",
+    "VisionStatusResponse",
     "VoiceCancelResponse",
     "VoiceCatalogResponse",
     "VoiceGroupModel",
@@ -224,6 +266,90 @@ class HealthResponse(BaseModel):
     ok: bool
     version: str
     models: HealthModels
+
+
+class DiagnosticsSidecar(BaseModel):
+    """``sidecar``: which process answered, and on which port.
+
+    ``port`` is ``None`` when the object was built without one — the app factory cannot know the
+    port it will be served on, so ``main()`` is what fills it in. ``None`` is reported rather than
+    guessed: a diagnostics payload with a wrong port is worse than one with no port.
+    """
+
+    version: str
+    pid: int
+    port: int | None
+
+
+class DiagnosticsSubsystem(BaseModel):
+    """One collaborator's state, in the same three-field shape for all four.
+
+    ``state`` is ``ready``, ``off`` (switched off, and that is all), ``starting`` (loading),
+    ``unavailable`` (wanted but not working) or ``unknown``. ``facts`` is the handful of values a
+    person reads when something is wrong — a model id, a device, a backend — flattened to strings
+    because the tab renders them as a table and nothing consumes them programmatically.
+    """
+
+    state: str
+    detail: str | None = None
+    facts: dict[str, str] = Field(default_factory=dict)
+
+
+class DiagnosticsGpu(BaseModel):
+    """``gpu``: ``nvidia-smi``'s answer, or why it could not be asked. Never an error."""
+
+    available: bool
+    name: str | None
+    totalMb: int | None
+    usedMb: int | None
+    detail: str | None
+
+
+class DiagnosticsEndpoint(BaseModel):
+    """``endpoint``: the last model-endpoint check (``unknown`` until one was made)."""
+
+    state: str
+    detail: str | None
+    status: int | None
+    url: str
+    checkedAt: str | None
+    models: int | None
+
+
+class DiagnosticsError(BaseModel):
+    """One captured log record: redacted, bounded, and stamped in UTC."""
+
+    at: str
+    level: str
+    logger: str
+    message: str
+
+
+class DiagnosticsResponse(BaseModel):
+    """``GET /diagnostics``: everything a person or a support thread needs, in one document.
+
+    The shape is the contract the Diagnostics tab renders and "Copy diagnostics" exports, so a
+    field is added rather than repurposed. ``errors`` holds at most
+    :data:`allice_core.diagnostics.MAX_ERROR_RECORDS` records, oldest first.
+    """
+
+    sidecar: DiagnosticsSidecar
+    voice: DiagnosticsSubsystem
+    memory: DiagnosticsSubsystem
+    control: DiagnosticsSubsystem
+    vision: DiagnosticsSubsystem
+    models: HealthModels
+    gpu: DiagnosticsGpu
+    endpoint: DiagnosticsEndpoint
+    errors: list[DiagnosticsError]
+
+
+class DiagnosticsEndpointResponse(DiagnosticsEndpoint):
+    """``POST /diagnostics/endpoint``: the check that was just made.
+
+    Deliberately the same shape as ``GET /diagnostics``'s ``endpoint`` block, so the tab has one
+    renderer for both: the POST's answer and the value the next GET will report are the same thing.
+    """
 
 
 class ChatRequest(BaseModel):
@@ -337,6 +463,36 @@ class VoiceCancelResponse(BaseModel):
     """``POST /voice/cancel``: the state the loop entered (back to ``idle``)."""
 
     state: Literal["idle", "listening", "thinking", "speaking"]
+
+
+class VoicePrefetchRequest(BaseModel):
+    """``POST /voice/prefetch`` body: which model families to fetch.
+
+    Optional, and the default is the speech pair — the 2 456 MB payload is never implied, so no
+    multi-gigabyte transfer starts by accident and the wizard's "Prepare speech" step keeps
+    meaning speech only. ``{"families": ["cuda"]}`` is the Voice tab's GPU control.
+    """
+
+    families: list[Literal["whisper", "kokoro", "cuda"]] | None = Field(default=None, max_length=3)
+
+
+class VoicePrefetchResponse(BaseModel):
+    """``GET``/``POST /voice/prefetch``: the one job's state, per family, with a bounded detail.
+
+    ``families`` always has all three keys, so the tab can draw every row without guessing; a
+    family the job has not touched reports what is on disk (``done`` = installed). ``jobId`` is the
+    same value for every POST while the job runs, which is what "a second POST returns the same
+    job" means. ``restartRequired`` is set when the CUDA payload landed: its DLLs are registered at
+    model load, so only a relaunch can use them.
+    """
+
+    state: Literal["idle", "running", "done", "error"]
+    families: dict[str, Literal["idle", "running", "done", "error"]]
+    detail: str | None
+    restartRequired: bool
+    jobId: str | None
+    startedAt: float | None
+    finishedAt: float | None
 
 
 class LatencyMetricModel(BaseModel):
@@ -515,6 +671,10 @@ class SkillModel(BaseModel):
     ``trust`` is the database row (what a run would actually honour), never the front matter's
     declaration; ``lastRunAt``/``successCount``/``failCount`` stay at their zero values until a run
     is recorded (node 2.2 owns the writer). ``entry`` is ``null`` for an instructions-only skill.
+
+    ``dryRunBlocked``/``blockedReason`` are the dry-run rule's verdict on the proposal that created
+    the skill (GR-035, node 8.2). A reason is data, not an error: the tab draws it beside the trust
+    badge, and a ``trusted`` skill carrying one has just been quarantined by the scan.
     """
 
     name: str
@@ -526,6 +686,8 @@ class SkillModel(BaseModel):
     failCount: int
     entry: str | None
     path: str
+    dryRunBlocked: bool = False
+    blockedReason: str | None = None
 
 
 class SkillsResponse(BaseModel):
@@ -779,6 +941,55 @@ class ControlCancelResponse(BaseModel):
     cancelled: bool
 
 
+class VisionCaptureResponse(BaseModel):
+    """``POST /vision/capture``: one still as base64 JPEG, or why there is none.
+
+    ``image`` is base64-encoded JPEG (quality 85) with no data-URL prefix and no MIME type wrapper;
+    ``capturedAt`` is UTC ISO-8601. Every refusal — the switch off, no device, a frame that never
+    arrived — is a 200 with ``available: false`` and a truthful ``detail``, because a switched-off
+    camera is a state the caller draws, not an error it should retry.
+    """
+
+    available: bool
+    detail: str | None
+    image: str | None
+    width: int
+    height: int
+    capturedAt: str | None
+
+
+class VisionClipResponse(BaseModel):
+    """``POST /vision/clip``: where the recording landed, and how much of it is real.
+
+    ``durationSeconds`` is the length that was asked for (5 s); ``frames`` is what the camera
+    actually delivered, so a device that dropped out mid-clip is visible instead of rounded away.
+    ``path`` is absolute, under ``<data home>/clips``.
+    """
+
+    available: bool
+    detail: str | None
+    path: str | None
+    durationSeconds: float
+    frames: int
+    width: int
+    height: int
+    capturedAt: str | None
+
+
+class VisionStatusResponse(BaseModel):
+    """``GET /vision/status`` and the two watch routes: whether the device is in use right now.
+
+    ``cameraActive`` is true for **any** holder — a still, a clip or a watch — because the tray
+    indicator reports the device rather than the watch. ``frames`` is the running watch's count and
+    survives its stop. The route never opens the camera: the shell polls it once a second.
+    """
+
+    available: bool
+    detail: str | None
+    cameraActive: bool
+    frames: int
+
+
 def _fact_model(fact: Fact) -> MemoryFactModel:
     return MemoryFactModel(
         id=fact.id,
@@ -849,6 +1060,8 @@ def _skill_model(entry: SkillEntry) -> SkillModel:
         failCount=entry.fail_count,
         entry=entry.entry,
         path=entry.path,
+        dryRunBlocked=entry.dry_run_blocked,
+        blockedReason=entry.blocked_reason,
     )
 
 
@@ -880,6 +1093,16 @@ def _control_pending_model(pending: PendingRequest) -> ControlPendingModel:
         summary=pending.summary,
         capabilities=list(pending.capabilities),
         expiresAt=pending.expiresAt,
+    )
+
+
+def _vision_status_model(state: WatchState) -> VisionStatusResponse:
+    """A watch/status answer, projected onto the wire shape the tray poll reads."""
+    return VisionStatusResponse(
+        available=state.available,
+        detail=state.detail,
+        cameraActive=state.active,
+        frames=state.frames,
     )
 
 
@@ -948,6 +1171,19 @@ def _voice_catalog_response(catalog: VoiceCatalog) -> VoiceCatalogResponse:
     )
 
 
+def _prefetch_response(status: PrefetchStatus) -> VoicePrefetchResponse:
+    """The job snapshot as the two ``/voice/prefetch`` routes answer it."""
+    return VoicePrefetchResponse(
+        state=status.state,
+        families={name: family.state for name, family in status.families.items()},
+        detail=status.detail,
+        restartRequired=status.restart_required,
+        jobId=status.job_id,
+        startedAt=status.started_at,
+        finishedAt=status.finished_at,
+    )
+
+
 def _metric_model(stats: MetricStats) -> LatencyMetricModel:
     return LatencyMetricModel(
         p50=stats.p50,
@@ -1004,6 +1240,140 @@ def _status_snapshot() -> tuple[BackendState, str]:
     )
 
 
+def _diagnostics_text(value: str | None) -> str | None:
+    """Every free-text detail in the diagnostics payload goes through the one redactor.
+
+    The ring already redacts on capture, but the subsystem details come from live services — a
+    memory or database error message can carry an absolute path or a ``token=…`` fragment — so the
+    same rule is applied once more at the edge. Redacting twice is harmless: the replacement text
+    contains no credential shape.
+    """
+    return None if value is None else redact_text(value)
+
+
+def _diagnostics_voice(runtime: VoiceRuntime | None) -> DiagnosticsSubsystem:
+    """What the pipeline is doing: its mode, the trigger and the model actually loaded."""
+    if runtime is None:
+        return DiagnosticsSubsystem(
+            state="off",
+            detail="voice is disabled in this process",
+            facts={"mode": "disabled"},
+        )
+    status = runtime.status()
+    state = {"ready": "ready", "loading": "starting", "disabled": "off"}.get(
+        status.mode, "unavailable"
+    )
+    facts = {
+        "mode": status.mode,
+        "triggerMode": status.trigger_mode,
+        "state": status.state,
+        "hotkey": status.hotkey,
+        "sttModel": status.stt_model,
+        "sttDevice": status.stt_device or "unknown",
+        "ttsModel": status.tts_model,
+        "ttsVoice": status.tts_voice,
+        "capture": "running" if status.capture_running else "stopped",
+    }
+    detail = status.detail or status.tts_detail
+    if detail is None and status.mode == "disabled":
+        # The runtime exists but the switch is off: that is a state, not a missing detail, and a
+        # bare "Off" would not tell a person which switch to look at.
+        detail = "voice is switched off in Settings"
+    return DiagnosticsSubsystem(state=state, detail=_diagnostics_text(detail), facts=facts)
+
+
+def _diagnostics_memory(service: MemoryService | None) -> DiagnosticsSubsystem:
+    """Whether memory is on, open, and how much it holds — from the service, not the document."""
+    if service is None:
+        return DiagnosticsSubsystem(
+            state="off",
+            detail="memory is disabled in this process (memory.enabled is off)",
+            facts={"enabled": "false"},
+        )
+    status = service.status()
+    if not status.enabled:
+        state = "off"
+    elif status.available:
+        state = "ready"
+    else:
+        state = "unavailable"
+    facts = {
+        "enabled": "true" if status.enabled else "false",
+        "facts": str(status.facts),
+        "episodes": str(status.episodes),
+        "messages": str(status.messages),
+        "embedded": "true" if status.embedded else "false",
+        "model": status.model,
+        "extractor": "true" if status.extractor else "false",
+    }
+    return DiagnosticsSubsystem(
+        state=state, detail=_diagnostics_text(status.detail), facts=facts
+    )
+
+
+def _diagnostics_control(service: ControlService) -> DiagnosticsSubsystem:
+    """The gate's own view: the master switch, the UIA backend, the planner slot and grounding."""
+    status = service.status()
+    if not status.enabled:
+        state = "off"
+    elif status.available:
+        state = "ready"
+    else:
+        state = "unavailable"
+    facts = {
+        "enabled": "true" if status.enabled else "false",
+        "uia": "available" if status.uia else "unavailable",
+        "plannerSlot": status.planner.slot,
+        "plannerModel": status.planner.model,
+        "grounding": "on" if status.grounding.enabled else "off",
+        "pending": str(status.pending),
+        "stepsInFlight": str(status.steps_in_flight),
+    }
+    return DiagnosticsSubsystem(
+        state=state, detail=_diagnostics_text(status.detail), facts=facts
+    )
+
+
+def _diagnostics_vision(service: WebcamService, settings: Settings) -> DiagnosticsSubsystem:
+    """The camera: the switch, whether a still/clip/watch holds it, and its last refusal."""
+    status = service.status()
+    if not settings.permissions.webcam:
+        state = "off"
+    elif status.available:
+        state = "ready"
+    else:
+        state = "unavailable"
+    facts = {
+        "enabled": "true" if settings.permissions.webcam else "false",
+        "cameraActive": "true" if status.active else "false",
+        "frames": str(status.frames),
+    }
+    return DiagnosticsSubsystem(
+        state=state, detail=_diagnostics_text(status.detail), facts=facts
+    )
+
+
+def _diagnostics_gpu(info: GpuInfo) -> DiagnosticsGpu:
+    return DiagnosticsGpu(
+        available=info.available,
+        name=info.name,
+        totalMb=info.total_mb,
+        usedMb=info.used_mb,
+        detail=_diagnostics_text(info.detail),
+    )
+
+
+def _diagnostics_endpoint(info: EndpointInfo) -> DiagnosticsEndpointResponse:
+    return DiagnosticsEndpointResponse(
+        state=info.state,
+        detail=_diagnostics_text(info.detail),
+        status=info.status,
+        url=info.url,
+        checkedAt=info.checked_at,
+        models=info.models,
+    )
+
+
 def _build_proposer(
     settings_provider: SettingsProvider, bus: EventBus
 ) -> SkillProposer | None:
@@ -1042,6 +1412,9 @@ def create_app(
     skills: SkillLibrary | None = None,
     skill_runner: SkillRunner | None = None,
     proposals: ProposalReviewer | None = None,
+    webcam: WebcamService | None = None,
+    opencv_warmup: OpenCvWarmup | None = None,
+    diagnostics: Diagnostics | None = None,
     enable_voice: bool = True,
 ) -> FastAPI:
     """Build the sidecar ASGI application.
@@ -1097,6 +1470,38 @@ def create_app(
     start anyway (the task loop, the memory, the skills tab all work; only self-improvement is off).
     A construction failure is the same answer — a logged reason and no proposer — because a factory
     that raises here would take the whole sidecar down for a feature nobody asked for yet.
+
+    ``webcam`` (node 5.1) is the camera. It is built **unconditionally** and opens nothing until a
+    route asks: ``permissions.webcam`` is read per capture and per frame, so the switch is the only
+    gate and a sidecar with it off still answers ``GET /vision/status`` (``available: false``) for
+    the tray poll. Importing OpenCV is lazy, so building the app on a machine without ``cv2`` costs
+    nothing and the routes then report the missing library instead of failing boot.
+
+    ``opencv_warmup`` (the second half of 5.1's fix pass) is the background ``import cv2``. The
+    first still after a fresh sidecar used to pay that import — 178-180 ms on the reference
+    machine — inside its own second, which put it over the plan's clause; one daemon thread started
+    here, after construction and before the first request, takes the cost off the first capture. It
+    is fire-and-forget: this factory does not wait for it, so chat, voice and memory are never
+    delayed.
+    It imports **only** — no ``VideoCapture``, no device, no read of ``permissions.webcam`` — so the
+    camera light stays off and the switch remains the only authority. A failing import is one log
+    line and the camera answers ``available: false`` per call exactly as before. Injectable so a
+    test can hand in a loader that blocks or raises and observe that boot is unaffected.
+
+    Sight (node 5.2) rides the same ``webcam`` service: ``POST /chat`` hands a message that *is* one
+    of the four sight phrases to ``ChatAgent.run_vision_turn``, which captures one frame and streams
+    a description on the ordinary ``reply.*`` events. The model is the **vision** slot through
+    ``routing_model_provider`` (``ModelResolver().resolve("vision", …)`` → ``build_model``), the
+    JPEG never touches disk, and with the switch off the turn answers the service's refusal without
+    asking any model at all.
+
+    ``diagnostics`` (SP-8 node 5.2) is the process-owned half of ``GET /diagnostics``: the error
+    ring, the ``nvidia-smi`` probe, the last endpoint check and the identity (version, pid, port).
+    When it is not injected a default one is built here, reading the shared ring the sidecar's
+    ``main()`` installed — the ring is **never** installed by this factory, because the test suite
+    builds hundreds of apps and a factory that touched the global logging tree would collect the
+    suite's own warnings. The GPU probe runs per ``GET`` (a live measurement), the endpoint probe
+    only on ``POST /diagnostics/endpoint``: no page load, no boot hook, no polling.
     """
     event_bus = bus if bus is not None else EventBus()
     provider = (
@@ -1153,6 +1558,26 @@ def create_app(
     # when memory is cold and turns itself on after the boot warm-up with no re-wiring. With no
     # memory service there is no embedder to borrow and the route is simply absent.
     skill_index = SkillIndex(memory_service.embedder) if memory_service is not None else None
+
+    # Node 5.1: the camera. Built even with the switch off (as ``control`` is): the routes then
+    # answer ``available: false`` with the reason, and ``GET /vision/status`` still answers 200 so
+    # the tray poll can tell "off" (a state) from "unreachable" (a failed poll). Deliberately not
+    # cached from ``boot_settings``: the switch is read by the service per capture and per frame.
+    webcam_service = webcam if webcam is not None else WebcamService(settings_provider)
+
+    # SP-8 node 5.2: the process-owned diagnostics. Built (never installed) here: the default reads
+    # the shared ring, and `main()` is what attaches it to the logging tree. Injected through the
+    # factory so a test hands in fakes for both probes and runs the real routes with no process and
+    # no socket.
+    diagnostics_service = diagnostics if diagnostics is not None else Diagnostics()
+
+    # Node 5.1 / D1: the first still after a fresh sidecar spent 178-180 ms of its second on
+    # ``import cv2``. One daemon thread imports it here, before a request can arrive: off the boot
+    # path (``start`` returns at once), off the event loop, and import-only — no ``VideoCapture``,
+    # no device, no read of ``permissions.webcam``, so the camera light stays off and the switch
+    # stays the only answer. Shared per process, so a second app starts nothing and logs nothing.
+    opencv_import = opencv_warmup if opencv_warmup is not None else DEFAULT_OPENCV_WARMUP
+    opencv_import.start()
 
     def _match_skill(
         library: SkillLibrary, index: SkillIndex, message: str
@@ -1247,6 +1672,10 @@ def create_app(
             if skill_index is not None and skill_library is not None and skill_runner is not None
             else None
         ),
+        # Node 5.2: the vision turn's camera. The service is always built (5.1), and with the
+        # switch off it answers its own refusal per capture, so the turn degrades honestly instead
+        # of the whole sight path disappearing from the agent.
+        vision=webcam_service,
     )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice
@@ -1279,7 +1708,10 @@ def create_app(
         try:
             yield
         finally:
-            # Control first: a task parked on a confirmation is resolved as ``cancelled`` (and
+            # The camera goes first: releasing it is the one shutdown action a person can see on
+            # the device itself, and it must not wait behind a control task or a voice turn.
+            webcam_service.close()
+            # Control next: a task parked on a confirmation is resolved as ``cancelled`` (and
             # announced) while the process — and its SSE subscribers — still exist, and a running
             # task is cancelled before its subscribers disappear. Quitting must never leave a
             # person's confirm window open on a request nobody can answer.
@@ -1337,6 +1769,14 @@ def create_app(
     # assert the proposer 4.1 built is (or is not) wired into the control service.
     app.state.proposals = proposal_reviewer
     app.state.skill_proposer = skill_proposer
+    # Exposed so the vision routes, the lifespan's shutdown and the tests share one camera service.
+    app.state.webcam = webcam_service
+    # Exposed so a test can inspect the background import: its thread, or that a second app reused
+    # the one this process already started.
+    app.state.opencv_warmup = opencv_import
+    # Exposed so the diagnostics routes and the tests share one object (and so a test can read the
+    # ring a request captured without reaching into the module).
+    app.state.diagnostics = diagnostics_service
 
     @app.get("/health", tags=["system"])
     async def health() -> HealthResponse:
@@ -1376,12 +1816,26 @@ def create_app(
 
     @app.post("/chat", tags=["chat"])
     async def chat(request: ChatRequest) -> ChatAccepted:
-        """Accept a turn and return its id; the reply is streamed on ``/events``."""
+        """Accept a turn and return its id; the reply is streamed on ``/events``.
+
+        A message that **is** one of the fixed sight phrases (``"what do you see"``, ``"¿qué ves"``,
+        ``"look at me"``, ``"mírame"``, on a lowercased and accent-folded whole-message form) is
+        answered by :meth:`~allice_core.agent.ChatAgent.run_vision_turn`: one frame, one vision-slot
+        request, the same ``reply.*`` events. Every other message is the chat turn it always was,
+        including one that merely contains a phrase. The phrase list is checked here, at the one
+        HTTP edge where a chat message enters, so it can never shadow a skill match or a voice turn.
+        """
         turn_id = uuid.uuid4().hex
-        task = asyncio.create_task(
-            agent.run_turn(turn_id, request.message, request.history),
-            name=f"chat-turn-{turn_id}",
-        )
+        if agent.vision is not None and is_vision_request(request.message):
+            task = asyncio.create_task(
+                agent.run_vision_turn(turn_id, request.message, request.history),
+                name=f"vision-turn-{turn_id}",
+            )
+        else:
+            task = asyncio.create_task(
+                agent.run_turn(turn_id, request.message, request.history),
+                name=f"chat-turn-{turn_id}",
+            )
         turns.add(task)
         task.add_done_callback(_turn_finished)
         return ChatAccepted(turnId=turn_id)
@@ -1497,6 +1951,26 @@ def create_app(
         except VoiceUnavailable as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return VoiceCancelResponse(state=state)
+
+    # SP-8 node 4.2: the model-acquisition job. Deliberately **outside** the ``voice_runtime is
+    # None`` guard — it writes files, it does not need the audio engine, and a fresh install whose
+    # first turn is still on the CPU must be able to fetch its weights and its GPU payload.
+    # Nothing calls ``start`` except the POST below: no boot hook, no settings listener, no
+    # failure path. The two routes add no SSE name and no CORS method.
+    prefetch_job = PrefetchJob()
+
+    @app.get("/voice/prefetch", tags=["voice"])
+    async def voice_prefetch_status() -> VoicePrefetchResponse:
+        """The job's state, each family's state, and what is on disk when nothing has run."""
+        return _prefetch_response(prefetch_job.status())
+
+    @app.post("/voice/prefetch", tags=["voice"])
+    async def voice_prefetch_start(
+        request: VoicePrefetchRequest | None = None,
+    ) -> VoicePrefetchResponse:
+        """Start one acquisition job; while it runs, a second POST returns the same job."""
+        families = DEFAULT_FAMILIES if request is None or not request.families else request.families
+        return _prefetch_response(prefetch_job.start(families))
 
     # ------------------------------------------------------------------ memory
     #
@@ -1704,7 +2178,10 @@ def create_app(
 
         A 409 means the ladder has no such edge — ``draft → trusted``, ``trusted → reviewed``, or
         ``quarantined → draft`` (that one comes back only through ``POST /skills/{name}/rearm``) —
-        and the body names the pair and what the current level does allow.
+        and the body names the pair and what the current level does allow. A 409 is also the answer
+        when the skill's originating proposal recorded a blocking dry run: ``reviewed → trusted``
+        is a legal edge, but the skill must not reach the one level that runs silently after a dry
+        run that failed (GR-035, node 8.2).
         """
         library = skill_library
         if library is None:
@@ -1717,6 +2194,8 @@ def create_app(
             raise HTTPException(
                 status_code=404, detail=f"the skill {name!r} does not exist"
             ) from exc
+        except DryRunBlocked as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except InvalidTrustTransition as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except SkillLibraryUnavailable as exc:
@@ -2007,6 +2486,125 @@ def create_app(
         return ControlDecisionResponse(
             requestId=request_id, decision=confirmed, resolved=True
         )
+
+    # ------------------------------------------------------------------ vision
+    #
+    # The camera: one still, one clip, and a watch that holds the device open while it runs. This
+    # block is the *only* HTTP surface the camera has — there is no SSE event and no chat chip
+    # (GR-027): the shell learns whether the camera is busy by polling ``GET /vision/status`` once
+    # a second and swapping the tray icon, which is why that route must answer 200 with
+    # ``cameraActive: false`` even while the switch is off. "Off" is a state; a failed poll is not.
+    #
+    # Every route that opens the device runs in a worker thread: a DirectShow open plus a 5 s clip
+    # is blocking work, and holding the event loop would starve SSE, chat and voice at once. The
+    # switch inside the service is the only gate — no capability, no confirmation, no audit row —
+    # and every refusal is a 200 with ``available: false`` and the reason, exactly like ``/memory``.
+
+    @app.post("/vision/capture", tags=["vision"])
+    async def vision_capture() -> VisionCaptureResponse:
+        """One still as base64 JPEG; the camera is released before this returns."""
+        frame: Frame = await asyncio.to_thread(webcam_service.capture)
+        return VisionCaptureResponse(
+            available=frame.available,
+            detail=frame.detail,
+            image=frame.encoded(),
+            width=frame.width,
+            height=frame.height,
+            capturedAt=frame.captured_at,
+        )
+
+    @app.post("/vision/clip", tags=["vision"])
+    async def vision_clip() -> VisionClipResponse:
+        """Record the plan's 5 s clip under the data home and answer its absolute path."""
+        clip: Clip = await asyncio.to_thread(webcam_service.clip)
+        return VisionClipResponse(
+            available=clip.available,
+            detail=clip.detail,
+            path=str(clip.path) if clip.path is not None else None,
+            durationSeconds=clip.duration_seconds,
+            frames=clip.frames,
+            width=clip.width,
+            height=clip.height,
+            capturedAt=clip.captured_at,
+        )
+
+    @app.post("/vision/watch", tags=["vision"])
+    async def vision_watch() -> VisionStatusResponse:
+        """Start the watch: one capture held open and read at ~1.5 fps.
+
+        A second call while one runs answers the current state instead of opening a second capture
+        (a webcam is exclusive), so a double click cannot put two readers on the device.
+        """
+        state: WatchState = await asyncio.to_thread(webcam_service.start_watch)
+        return _vision_status_model(state)
+
+    @app.post("/vision/watch/stop", tags=["vision"])
+    async def vision_watch_stop() -> VisionStatusResponse:
+        """Stop the watch and wait for the camera to be released before answering."""
+        state: WatchState = await asyncio.to_thread(webcam_service.stop_watch)
+        return _vision_status_model(state)
+
+    @app.get("/vision/status", tags=["vision"])
+    async def vision_status() -> VisionStatusResponse:
+        """Whether the camera is in use. Never opens it — the tray polls this once a second.
+
+        Deliberately not ``to_thread``: this reads two integers behind a lock and the settings
+        document, so it is microseconds, and the poll must stay cheap for the whole app's life.
+        """
+        return _vision_status_model(webcam_service.status())
+
+    # ------------------------------------------------------------------ diagnostics
+    #
+    # SP-8 node 5.2. Two routes, two shapes, two explicit actions:
+    #
+    # * ``GET /diagnostics`` is the one document the Diagnostics tab draws and "Copy diagnostics"
+    #   exports. It runs the GPU probe on purpose — a live number, not a cached one — in a worker
+    #   thread, because the probe may spend its whole 2 s timeout; nothing else here blocks.
+    # * ``POST /diagnostics/endpoint`` is separate because it is the only route that touches the
+    #   network. Keeping it out of the GET is what lets the tab reload the first one freely without
+    #   turning a page load into a request to opencode-go.
+
+    @app.get("/diagnostics", tags=["system"])
+    async def diagnostics_report() -> DiagnosticsResponse:
+        """Identity, the four subsystems, the GPU, the last endpoint check and the error ring."""
+        settings = settings_provider()
+        gpu = await asyncio.to_thread(diagnostics_service.gpu)
+        memory_report = await asyncio.to_thread(_diagnostics_memory, memory_service)
+        return DiagnosticsResponse(
+            sidecar=DiagnosticsSidecar(
+                version=diagnostics_service.version,
+                pid=diagnostics_service.pid,
+                port=diagnostics_service.port,
+            ),
+            voice=_diagnostics_voice(voice_runtime),
+            memory=memory_report,
+            control=_diagnostics_control(control_service),
+            vision=_diagnostics_vision(webcam_service, settings),
+            models=HealthModels(
+                chat=settings.models.chat,
+                vision=settings.models.vision,
+                utility=settings.models.utility,
+            ),
+            gpu=_diagnostics_gpu(gpu),
+            endpoint=_diagnostics_endpoint(diagnostics_service.endpoint),
+            errors=[
+                DiagnosticsError(at=record.at, level=record.level, logger=record.logger,
+                                 message=record.message)
+                for record in diagnostics_service.errors()
+            ],
+        )
+
+    @app.post("/diagnostics/endpoint", tags=["system"])
+    async def diagnostics_check_endpoint() -> DiagnosticsEndpointResponse:
+        """Make exactly one ``GET .../v1/models`` and report the HTTP status it answered.
+
+        One request per POST, no retry and no fallback URL. ``status`` is ``None`` only when no
+        answer arrived at all (``state: "unreachable"``); a 401, a 404 or a 500 is an answer and is
+        reported with its code, because "the gateway said 500" and "there is no network" send a
+        person to two different places. The subscription key is never sent by this probe.
+        """
+        info = await asyncio.to_thread(diagnostics_service.check_endpoint)
+        return _diagnostics_endpoint(info)
 
     return app
 
