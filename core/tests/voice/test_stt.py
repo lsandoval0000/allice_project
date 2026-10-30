@@ -100,10 +100,12 @@ class FakeModel:
         text: str = "hola mundo",
         language: str = "es",
         fail_first: int = 0,
+        fail_first_detail: str = "the kernel is not available on this device",
     ) -> None:
         self.text = text
         self.language = language
         self.fail_first = fail_first
+        self.fail_first_detail = fail_first_detail
         self.audios: list[int] = []
         self.kwargs: list[dict[str, object]] = []
         self._calls = 0
@@ -115,9 +117,9 @@ class FakeModel:
         self.audios.append(int(audio.size))
         self.kwargs.append(dict(kwargs))
         if self._calls <= self.fail_first:
-            # The failure this environment actually produced, before the NVIDIA wheels were
-            # registered: constructing the model succeeds, the first encode does not.
-            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+            # Constructing the model can succeed while the first encode fails; the message decides
+            # whether the ladder walks down (`the kernel …`) or stops (a missing CUDA library).
+            raise RuntimeError(self.fail_first_detail)
         return [FakeSegment(f" {self.text} ")], FakeInfo(self.language, 0.99)
 
 
@@ -130,20 +132,28 @@ class FakeFactory:
         fail: frozenset[tuple[str, str]] = frozenset(),
         text: str = "hola mundo",
         fail_first_inference: frozenset[tuple[str, str]] = frozenset(),
+        fail_first_detail: str = "the kernel is not available on this device",
+        missing_library: frozenset[tuple[str, str]] = frozenset(),
     ) -> None:
         self.fail = fail
         self.text = text
         self.fail_first_inference = fail_first_inference
+        self.fail_first_detail = fail_first_detail
+        self.missing_library = missing_library
         self.calls: list[tuple[str, str]] = []
         self.models: list[FakeModel] = []
 
     def __call__(self, path: str, *, device: str, compute_type: str) -> FakeModel:
         self.calls.append((device, compute_type))
+        if (device, compute_type) in self.missing_library:
+            # The measured message from the CPU-shape build: the DLL is not on the machine.
+            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
         if (device, compute_type) in self.fail:
             raise RuntimeError(f"{device}/{compute_type} is not supported here")
         model = FakeModel(
             text=self.text,
             fail_first=1 if (device, compute_type) in self.fail_first_inference else 0,
+            fail_first_detail=self.fail_first_detail,
         )
         self.models.append(model)
         return model
@@ -513,7 +523,7 @@ def test_the_ladder_moves_down_to_float16_and_says_so(
 
 
 def test_a_first_inference_that_fails_also_moves_the_ladder(tmp_path: Path) -> None:
-    """Constructing a model can succeed while the first encode fails (the cublas case)."""
+    """Constructing a model can succeed while the first encode fails for a non-CUDA reason."""
     factory = FakeFactory(
         fail_first_inference=frozenset({("cuda", "int8"), ("cuda", "int8_float16")})
     )
@@ -522,6 +532,53 @@ def test_a_first_inference_that_fails_also_moves_the_ladder(tmp_path: Path) -> N
 
     assert factory.calls == [("cuda", "int8"), ("cuda", "int8_float16"), ("cuda", "float16")]
     assert stt.backend.compute_type == "float16"
+
+
+def test_a_missing_cuda_library_stops_the_gpu_ladder_and_uses_the_cpu(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The measured 4.1 hang: a missing DLL is not a reason to try another GPU rung.
+
+    With no ``nvidia`` tree the first encode raises ``Library cublas64_12.dll is not found or
+    cannot be loaded``; the *next* rung then hung forever inside ``encode`` (418 s of
+    ``mode:"loading"``). So the ladder must stop at the first missing-library failure and go
+    straight to ``cpu/int8``, and the degraded detail must say so.
+    """
+    factory = FakeFactory(
+        fail_first_inference=frozenset({("cuda", "int8")}),
+        fail_first_detail="Library cublas64_12.dll is not found or cannot be loaded",
+    )
+
+    with caplog.at_level(logging.WARNING, logger="allice_core.voice.stt"):
+        stt = load_whisper(_weights(tmp_path / "medium"), factory=factory)
+
+    assert factory.calls == [("cuda", "int8"), ("cpu", "int8")], "no second GPU rung is attempted"
+    assert stt.backend.device == "cpu"
+    assert stt.backend.compute_type == "int8"
+    assert stt.backend.degraded is True
+    assert stt.backend.detail == "whisper medium int8 on cpu (CPU fallback: degraded)"
+    assert any("skipping the remaining GPU rungs" in record.message for record in caplog.records)
+
+
+def test_a_missing_cuda_library_at_construction_stops_the_ladder_too(tmp_path: Path) -> None:
+    """The same rule when the failure comes from the constructor rather than the warmup."""
+    factory = FakeFactory(missing_library=frozenset({("cuda", "int8")}))
+
+    stt = load_whisper(_weights(tmp_path / "medium"), factory=factory)
+
+    assert factory.calls == [("cuda", "int8"), ("cpu", "int8")]
+    assert stt.backend.device == "cpu"
+    assert "CPU fallback: degraded" in stt.backend.detail
+
+
+def test_a_missing_cuda_library_without_a_cpu_rung_fails_loudly(tmp_path: Path) -> None:
+    """The early stop must not swallow the error when the CPU is not allowed either."""
+    factory = FakeFactory(missing_library=frozenset({("cuda", "int8")}))
+
+    with pytest.raises(SttModelError, match="cublas64_12"):
+        load_whisper(_weights(tmp_path / "medium"), factory=factory, allow_cpu_fallback=False)
+
+    assert factory.calls == [("cuda", "int8")]
 
 
 def test_the_cpu_is_the_last_resort_and_is_reported_as_degraded(tmp_path: Path) -> None:
@@ -913,3 +970,42 @@ async def test_a_loaded_model_shows_up_in_the_status_and_the_ready_detail(tmp_pa
     # when the GPU path degrades on a driver update.
     details = [str(event.payload["detail"]) for event in events if event.name == "backend.status"]
     assert any("whisper medium int8 on cuda" in detail for detail in details)
+
+
+async def test_a_degraded_backend_says_so_in_the_status_detail(tmp_path: Path) -> None:
+    """The CPU clause (SP-8 4.1): the degraded device is readable from ``/voice/status``.
+
+    Without this the only place the fallback appeared was the log and the moment of load: the
+    capture's "listening on …" line replaced ``detail`` immediately afterwards, so a person
+    looking at the tab could not tell a CPU run from a GPU one.
+    """
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"voice": {"enabled": True}}), encoding="utf-8")
+    stt = load_whisper(
+        _weights(tmp_path / "medium"),
+        factory=FakeFactory(missing_library=frozenset({("cuda", "int8")})),
+    )
+    runtime = VoiceRuntime(
+        EventBus(),
+        lambda: load_settings(settings_path),
+        assets_provider=lambda: VoiceAssets(
+            vad=Path("silero_vad.onnx"),
+            missing=(),
+            stt=tmp_path / "medium",
+        ),
+        model_loader=lambda found: LoadedModels(
+            assets=found, vad=cast(SileroVad, ZeroVad()), stt=stt
+        ),
+        source_factory=lambda selector: SilentSource(),
+        tick_seconds=0.02,
+    )
+    try:
+        await runtime.reconcile()
+        status = runtime.status()
+    finally:
+        await runtime.stop()
+
+    assert status.mode == "ready"
+    assert (status.stt_device, status.stt_compute_type) == ("cpu", "int8")
+    assert status.detail is not None
+    assert "whisper medium int8 on cpu (CPU fallback: degraded)" in status.detail

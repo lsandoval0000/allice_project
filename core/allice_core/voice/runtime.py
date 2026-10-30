@@ -696,11 +696,19 @@ class VoiceRuntime:
         tts = models.tts if models is not None else None
         tts_backend = tts.backend if tts is not None else None
         player = self._player
+        detail = self._detail or self._capture_error
+        if backend is not None and (backend.degraded or backend.fallback):
+            # Which device the model *actually* loaded on belongs in this field: the CPU clause
+            # (SP-8 4.1) requires `whisper medium int8 on cpu (CPU fallback: degraded)` to be
+            # readable from `/voice/status`, and the capture's "listening on …" line would
+            # otherwise be the only thing a reader sees. A plain GPU load adds nothing here —
+            # `sttDevice`/`sttComputeType` already say it.
+            detail = f"{detail}; {backend.detail}" if detail else backend.detail
         return VoiceStatus(
             enabled=settings.enabled,
             mode=self._mode,
             state=driver.state if driver is not None else "idle",
-            detail=self._detail or self._capture_error,
+            detail=detail,
             push_to_talk=settings.push_to_talk,
             hotkey=settings.hotkey,
             trigger_mode="push-to-talk" if settings.push_to_talk else "open-mic",

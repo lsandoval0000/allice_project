@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import subprocess
 import sys
 import time
@@ -39,6 +40,10 @@ from typing import cast
 
 import pytest
 
+from allice_core.config import Settings
+from allice_core.control.audit import AuditLog
+from allice_core.control.gate import Gate
+from allice_core.control.registry import ToolSpec
 from allice_core.skills.loader import SKILL_FILE_NAME, Skill, scan
 from allice_core.skills.sandbox import (
     DEFAULT_TIMEOUT_S,
@@ -198,6 +203,68 @@ def test_the_child_is_a_file_path_under_an_isolated_stdlib_only_interpreter() ->
     assert Path(command[6]).name == "_sandbox_entry.py"
     assert Path(command[6]).is_file()
     assert command[-1] == str(entry)
+
+
+def test_both_launch_shapes_are_pinned_frozen_exe_and_the_unchanged_dev_argv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Node 4.5 (a)/(b): the frozen argv is ``[allice-sandbox.exe, entry]``; dev stays verbatim.
+
+    The development half is asserted as a whole list, not by index, so the ``-I -S -B -X utf8``
+    launch that GR-029 measured cannot drift by one argument unnoticed. The frozen half also pins
+    that the binary is the sibling ``allice-sandbox.exe`` and **never** the sidecar exe: that is
+    the defect the whole node exists for — a frozen ``sys.executable`` is ``allice-core.exe``.
+    """
+    entry = (FIXTURES / "probe.py").resolve()
+    entry_module = tmp_path / "_sandbox_entry.py"
+    interpreter = str(tmp_path / "python.exe")
+
+    dev = Sandbox(python=interpreter, entry_module=entry_module)
+    assert dev.command(entry) == [
+        interpreter,
+        "-I",
+        "-S",
+        "-B",
+        "-X",
+        "utf8",
+        str(entry_module),
+        str(entry),
+    ]
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "allice-core.exe"))
+
+    frozen = Sandbox()
+    sandbox_exe = str(tmp_path / "allice-sandbox.exe")
+    assert frozen.executable == sandbox_exe
+    assert frozen.executable != sys.executable
+    assert frozen.command(entry) == [sandbox_exe, str(entry)]
+
+
+async def test_a_frozen_build_without_its_sandbox_exe_names_the_missing_entry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Node 4.5 (d): no silent fallback to the sidecar — the run names what is missing.
+
+    Launching ``sys.executable`` instead would start a second server: its stdout answers the
+    protocol with ``ALICE_PORT=<n>``, the handshake never arrives, and the run would end as a
+    timeout that names nothing. The spawn failure must therefore be a *failed* run with the
+    missing entry in its reason.
+    """
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "allice-core.exe"))
+
+    result = await Sandbox().run(
+        _skill("echo.py"),
+        allowed_tools=(),
+        dispatch=Recorder(),
+        workspace=tmp_path / "ws",
+    )
+
+    assert result.status == "failed"
+    assert "this build has no sandbox entry" in result.reason
+    assert str(tmp_path / "allice-sandbox.exe") in result.reason
+    assert result.pid is None
 
 
 def test_the_launched_executable_is_the_interpreter_that_reports_its_own_pid(
@@ -475,6 +542,56 @@ async def test_a_two_second_fixture_is_killed_and_reports_timeout(tmp_path: Path
     assert heartbeat.stat().st_mtime_ns == before
 
 
+async def test_the_sandbox_clock_cancels_an_unanswered_confirmation(tmp_path: Path) -> None:
+    """SP-8 1.4 (2)'s mechanism, reproduced in one process.
+
+    A confirmation that is still waiting when the **sandbox's** own clock expires is not timed out —
+    it is *cancelled*: ``asyncio.timeout`` cancels the dispatch, ``Gate.request`` sees
+    ``CancelledError`` and records ``cancelled``, and the run's reason blames the skill ("did not
+    finish within … s") for a question no person answered. That is the false account the installed
+    build measured with ``DEFAULT_TIMEOUT_S = 60`` against a 90 s window; the run bound now outlives
+    the window, so this cancellation can only come from a skill that really overran.
+    """
+    audit = AuditLog(tmp_path / "audit.jsonl")
+    gate = Gate(
+        lambda: Settings.model_validate({"permissions": {"computerControl": True}}),
+        audit=audit,
+        # Long enough that only the sandbox's own clock can end this request.
+        timeout=30.0,
+    )
+    spec = ToolSpec(
+        name="fs.delete",
+        description="Delete one file.",
+        capabilities=frozenset({"fs.delete"}),
+        irreversible=True,
+        callable=lambda: None,
+    )
+    answered: list[bool] = []
+
+    async def dispatch(tool: str, args: Mapping[str, object]) -> CapReply:
+        answered.append(await gate.request(spec, task_id="task-clock", summary="fs.delete a"))
+        return CapReply(ok=True)
+
+    result = await Sandbox().run(
+        _skill("echo.py", timeout_s=0.5),
+        allowed_tools=("probe.echo",),
+        dispatch=dispatch,
+        workspace=tmp_path / "ws",
+    )
+
+    assert result.status == "timeout"
+    assert "did not finish within 0.5 s" in result.reason
+    assert answered == [], "the gate returned instead of being cancelled with the skill"
+    assert gate.pending == ()
+    rows = [json.loads(line) for line in audit.path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    # The defect, in one line: nobody answered, and the gate's own record says the *run* was
+    # cancelled. The row also says who did not answer, so the account is not the bare summary.
+    assert rows[0]["decision"] == "cancelled"
+    assert rows[0]["outcome"] == "cancelled"
+    assert "cancelled before the confirmation was answered" in rows[0]["detail"]
+
+
 async def test_a_failed_membership_check_still_kills_the_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -646,7 +763,24 @@ async def test_an_instructions_only_skill_never_starts_a_process(tmp_path: Path)
 def test_the_default_timeout_is_a_named_constant() -> None:
     # Node 2.1's ``skill.timeout_s or 60`` now reads a loader field; the fallback is named here so
     # no anonymous literal exists in the sandbox.
-    assert DEFAULT_TIMEOUT_S == 60.0
+    assert DEFAULT_TIMEOUT_S == 120.0
+
+
+def test_the_run_bound_outlives_the_confirmation_window() -> None:
+    """SP-8 1.4 ((2), measured on the installed build): a run may wait for a person, so its clock
+    must be longer than the gate's window — otherwise the sandbox's timeout expires *first*, the
+    gate records the request as ``cancelled`` and the panel blames the skill ("the skill did not
+    finish within 60 s") for a confirmation nobody answered.
+
+    The margin is not decoration: after the person answers, the action itself still has to run
+    inside the same wall clock, so the bound has to clear the window by a usable working slice.
+    """
+    from allice_core.control.gate import CONFIRM_TIMEOUT_SECONDS
+
+    assert CONFIRM_TIMEOUT_SECONDS == 90.0
+    assert DEFAULT_TIMEOUT_S > CONFIRM_TIMEOUT_SECONDS
+    # 30 s of headroom for the action once the window closes; the pair is 120 s / 90 s today.
+    assert DEFAULT_TIMEOUT_S - CONFIRM_TIMEOUT_SECONDS >= 30.0
 
 
 # ---------------------------------------------------------------- the loader's new field

@@ -1,0 +1,438 @@
+"""``POST/GET /voice/prefetch``: one job, never automatic, offline-testable, ``cuda`` included.
+
+The job's downloaders are the module globals of :mod:`allice_core.voice.prefetch_job`, so every
+test here monkeypatches them and runs the real routes, the real Pydantic models and the real job
+object. The only thing that touches disk is the ``cuda`` family, and only through a ``tmp_path``
+source built by the same layout ``scripts/build-payload.ps1`` writes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from allice_core import paths
+from allice_core.app import create_app
+from allice_core.config import Settings
+from allice_core.voice.payload import PAYLOAD_SOURCE_ENV, PAYLOAD_VERSION, cuda_destination
+from allice_core.voice.prefetch_job import (
+    DEFAULT_FAMILIES,
+    FAMILIES,
+    GPU_RESTART_DETAIL,
+    PrefetchJob,
+)
+
+FAKE_FILES: dict[str, bytes] = {
+    "nvidia/cublas/bin/cublas64_12.dll": b"fake cublas",
+    "nvidia/cudnn/bin/cudnn_ops64_9.dll": b"fake cudnn",
+}
+
+
+def _client(*, voice_enabled: bool = False) -> AsyncClient:
+    """An app with no voice runtime: prefetch must not need one (the switch is irrelevant)."""
+    app = create_app(settings_provider=Settings, enable_voice=voice_enabled)
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://sidecar.test")
+
+
+def _recorder(ran: list[str], name: str, target: Path) -> Any:
+    """A downloader stand-in that records that it ran and returns ``target``."""
+
+    def record(*args: object, **kwargs: object) -> Path:
+        ran.append(name)
+        return target
+
+    return record
+
+
+def _write_source(root: Path) -> Path:
+    version_dir = root / PAYLOAD_VERSION
+    entries = []
+    total_bytes = 0
+    for relative, payload in FAKE_FILES.items():
+        target = version_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+        entries.append(
+            {"path": relative, "size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        )
+    manifest = {
+        "version": PAYLOAD_VERSION,
+        "totalBytes": total_bytes,
+        "files": entries,
+    }
+    (version_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+async def _settle(client: AsyncClient, *, timeout: float = 5.0) -> dict[str, Any]:
+    """Poll ``GET /voice/prefetch`` until the job leaves ``running`` (a real worker is a thread)."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        response = await client.get("/voice/prefetch")
+        body: dict[str, Any] = response.json()
+        if body["state"] != "running" or asyncio.get_running_loop().time() > deadline:
+            return body
+        await asyncio.sleep(0.01)
+
+
+# --------------------------------------------------------------------------- the contract
+
+
+async def test_a_fresh_install_reports_idle_and_never_downloads_by_itself(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clause (f): nothing downloads at boot, at first launch or on a read."""
+    calls: list[str] = []
+    # A source with no manifest, so the state does not depend on what this machine has staged.
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(tmp_path / "absent"))
+
+    def spy(*args: object, **kwargs: object) -> Path:
+        calls.append("called")
+        raise AssertionError("prefetch must never start by itself")
+
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", spy)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch_kokoro", spy)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.install_cuda", spy)
+
+    async with _client() as client:
+        await client.get("/health")
+        await client.get("/voice/status")
+        response = await client.get("/voice/prefetch")
+        await client.get("/voice/prefetch")
+
+    body = response.json()
+    assert response.status_code == 200
+    assert body["state"] == "idle"
+    assert set(body) == {
+        "state",
+        "families",
+        "detail",
+        "restartRequired",
+        "jobId",
+        "startedAt",
+        "finishedAt",
+    }
+    assert body["families"] == {"whisper": "idle", "kokoro": "idle", "cuda": "idle"}
+    assert body["detail"] is not None, "the tab is told where a payload would come from"
+    assert str(tmp_path / "absent") in body["detail"]
+    assert body["restartRequired"] is False
+    assert body["jobId"] is None
+    assert calls == []
+
+
+async def test_prepare_speech_runs_whisper_and_kokoro_and_never_the_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clause (f): ``families`` defaults to the speech pair, so no 2.4 GB transfer starts."""
+    ran: list[str] = []
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch",
+        _recorder(ran, "whisper", tmp_path / "whisper"),
+    )
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch_kokoro",
+        _recorder(ran, "kokoro", tmp_path / "kokoro"),
+    )
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.install_cuda",
+        _recorder(ran, "cuda", tmp_path / "cuda"),
+    )
+
+    async with _client() as client:
+        started = await client.post("/voice/prefetch", json={})
+        body = await _settle(client)
+
+    assert started.status_code == 200
+    assert started.json()["state"] == "running"
+    assert started.json()["families"] == {"whisper": "running", "kokoro": "idle", "cuda": "idle"}
+    assert ran == ["whisper", "kokoro"], "the payload is never implied by the default"
+    assert body["state"] == "done"
+    assert body["families"] == {"whisper": "done", "kokoro": "done", "cuda": "idle"}
+    assert body["restartRequired"] is False
+    assert body["startedAt"] is not None
+    assert body["finishedAt"] is not None
+
+
+async def test_a_second_post_while_running_returns_the_same_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The accept line's idempotence: same ``jobId``, one worker, no second download."""
+    gate = threading.Event()
+    calls: list[str] = []
+
+    def slow(*args: object, **kwargs: object) -> Path:
+        calls.append("whisper")
+        assert gate.wait(5.0), "the test never released the worker"
+        return tmp_path / "whisper"
+
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", slow)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch_kokoro", lambda *a, **k: tmp_path)
+
+    async with _client() as client:
+        first = (await client.post("/voice/prefetch")).json()
+        running = (await client.get("/voice/prefetch")).json()
+        second = (await client.post("/voice/prefetch")).json()
+        gate.set()
+        finished = await _settle(client)
+
+    assert first["state"] == running["state"] == second["state"] == "running"
+    assert first["jobId"] is not None
+    assert second["jobId"] == first["jobId"]
+    assert running["jobId"] == first["jobId"]
+    assert calls == ["whisper"], "a second POST must not start a second download"
+    assert finished["state"] == "done"
+
+
+async def test_a_post_after_the_job_finished_starts_a_new_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch", lambda *a, **k: tmp_path / "whisper"
+    )
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch_kokoro", lambda *a, **k: tmp_path / "kokoro"
+    )
+
+    async with _client() as client:
+        first = (await client.post("/voice/prefetch")).json()
+        await _settle(client)
+        second = (await client.post("/voice/prefetch")).json()
+        await _settle(client)
+
+    assert first["jobId"] != second["jobId"], "a repair run is a new job"
+
+
+async def test_one_failing_family_does_not_cancel_the_others(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(*args: object, **kwargs: object) -> Path:
+        raise RuntimeError("the hub refused the request")
+
+    ran: list[str] = []
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", boom)
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch_kokoro",
+        _recorder(ran, "kokoro", tmp_path / "kokoro"),
+    )
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["whisper", "kokoro"]})
+        body = await _settle(client)
+
+    assert body["state"] == "error"
+    assert body["families"] == {"whisper": "error", "kokoro": "done", "cuda": "idle"}
+    assert "whisper" in (body["detail"] or "")
+    assert "the hub refused the request" in (body["detail"] or "")
+    assert ran == ["kokoro"], "a failure before it does not stop the next family"
+
+
+async def test_the_detail_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    def noisy(*args: object, **kwargs: object) -> Path:
+        raise RuntimeError("x" * 5_000)
+
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", noisy)
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["whisper"]})
+        body = await _settle(client)
+
+    assert body["state"] == "error"
+    assert body["detail"] is not None
+    assert len(body["detail"]) <= 200
+
+
+# --------------------------------------------------------------------------- the cuda family
+
+
+async def test_the_gpu_control_installs_the_payload_and_asks_for_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clauses (c), (d) and (e), end to end through the route with a local source."""
+    source = _write_source(tmp_path / "payload")
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(source))
+
+    async with _client() as client:
+        started = (await client.post("/voice/prefetch", json={"families": ["cuda"]})).json()
+        body = await _settle(client)
+        again = (await client.get("/voice/prefetch")).json()
+
+    target = cuda_destination()
+    assert started["state"] == "running"
+    assert started["families"]["cuda"] == "running"
+    assert body["state"] == "done"
+    assert body["families"] == {"whisper": "idle", "kokoro": "idle", "cuda": "done"}
+    assert body["restartRequired"] is True
+    assert GPU_RESTART_DETAIL in (body["detail"] or "")
+    for relative, payload in FAKE_FILES.items():
+        assert (target / relative).read_bytes() == payload
+    assert (target / ".complete").is_file()
+    # 4.4(d): the next read of the same install still says done, without downloading again.
+    assert again["families"]["cuda"] == "done"
+    assert again["restartRequired"] is True
+
+
+async def test_a_corrupted_payload_fails_the_family_and_names_the_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    source = _write_source(tmp_path / "payload")
+    (source / PAYLOAD_VERSION / "nvidia/cublas/bin/cublas64_12.dll").write_bytes(b"fake cublaX")
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(source))
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["cuda"]})
+        body = await _settle(client)
+
+    assert body["state"] == "error"
+    assert body["families"]["cuda"] == "error"
+    assert "cublas64_12.dll" in (body["detail"] or "")
+    assert "sha256" in (body["detail"] or "")
+    assert not (cuda_destination() / ".complete").exists()
+    assert body["restartRequired"] is False
+
+
+async def test_a_missing_source_answers_error_with_the_value_it_looked_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clause (f): a build with no source configured says what it looked for."""
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(tmp_path / "absent"))
+    before = (await _prefetch_read()).json()
+    assert before["families"]["cuda"] == "idle"
+    assert PAYLOAD_SOURCE_ENV in (before["detail"] or "")
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["cuda"]})
+        body = await _settle(client)
+
+    assert body["state"] == "error"
+    assert "manifest.json" in (body["detail"] or "")
+    assert str(tmp_path / "absent") in (body["detail"] or "")
+
+
+async def _prefetch_read() -> Any:
+    async with _client() as client:
+        return await client.get("/voice/prefetch")
+
+
+async def test_a_later_speech_run_does_not_clear_the_restart_note(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The restart is a process fact, not a per-job one: only a relaunch clears it."""
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(_write_source(tmp_path / "payload")))
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", lambda *a, **k: tmp_path)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch_kokoro", lambda *a, **k: tmp_path)
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["cuda"]})
+        installed = await _settle(client)
+        await client.post("/voice/prefetch", json={"families": ["whisper"]})
+        after = await _settle(client)
+
+    assert installed["restartRequired"] is True
+    assert after["state"] == "done"
+    assert after["restartRequired"] is True, "a whisper run must not claim the GPU is live"
+    assert GPU_RESTART_DETAIL in (after["detail"] or "")
+
+
+async def test_the_payload_is_a_sibling_of_the_models_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Clause (c): ``<data home>/payload/cuda/<version>``, next to ``models/``."""
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(_write_source(tmp_path / "payload")))
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["cuda"]})
+        await _settle(client)
+
+    data_home = paths.data_dir()
+    assert cuda_destination().parent.parent == data_home / "payload"
+    assert cuda_destination().parent.parent.parent == data_home
+    assert (data_home / "payload").is_dir()
+    assert cuda_destination().name == PAYLOAD_VERSION
+
+
+# --------------------------------------------------------------------------- request validation
+
+
+@pytest.mark.parametrize(
+    "payload", [{"families": ["gpu"]}, {"families": ["whisper", "cuda", "kokoro", "cuda"]}]
+)
+async def test_an_unknown_or_over_long_family_list_is_refused(payload: dict[str, Any]) -> None:
+    async with _client() as client:
+        response = await client.post("/voice/prefetch", json=payload)
+
+    assert response.status_code == 422
+
+
+async def test_an_empty_family_list_means_the_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ran: list[str] = []
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch", _recorder(ran, "whisper", tmp_path)
+    )
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch_kokoro", _recorder(ran, "kokoro", tmp_path)
+    )
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": []})
+        await _settle(client)
+
+    assert ran == ["whisper", "kokoro"]
+
+
+async def test_prefetch_works_with_voice_enabled_off(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``voice/enabled`` is not required: the job writes files, it does not need the engine."""
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", lambda *a, **k: tmp_path)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch_kokoro", lambda *a, **k: tmp_path)
+
+    settings = Settings(voice={"enabled": False})
+    app = create_app(settings_provider=lambda: settings)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://sidecar.test") as c:
+        status = await c.get("/voice/status")
+        started = await c.post("/voice/prefetch", json={"families": ["whisper"]})
+        body = await _settle(c)
+
+    assert status.json()["enabled"] is False
+    assert started.status_code == 200
+    assert body["families"]["whisper"] == "done"
+
+
+# --------------------------------------------------------------------------- the job object
+
+
+def test_the_family_order_is_fixed_and_the_default_is_the_speech_pair() -> None:
+    assert FAMILIES == ("cuda", "whisper", "kokoro")
+    assert DEFAULT_FAMILIES == ("whisper", "kokoro")
+
+
+def test_the_job_normalises_the_requested_families() -> None:
+    from allice_core.voice.prefetch_job import normalise_families
+
+    assert normalise_families(None) == DEFAULT_FAMILIES
+    assert normalise_families([]) == DEFAULT_FAMILIES
+    assert normalise_families(["kokoro", "cuda"]) == ("cuda", "kokoro")
+    assert normalise_families(["cuda", "cuda"]) == ("cuda",)
+    assert normalise_families(["nonsense"]) == DEFAULT_FAMILIES
+
+
+def test_an_idle_job_reports_the_disk_and_not_a_stale_attempt() -> None:
+    job = PrefetchJob()
+
+    status = job.status()
+
+    assert status.state == "idle"
+    assert set(status.families) == set(FAMILIES)
+    assert all(family.state == "idle" for family in status.families.values())
+    assert status.restart_required is False
+    assert job.running is False

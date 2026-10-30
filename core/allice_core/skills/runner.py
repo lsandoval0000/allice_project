@@ -39,11 +39,13 @@ shapes and ``taskId`` discipline the control task panel already renders, so a sk
 new renderer and no new event name. ``taskId`` is ``skill-<name>-<hex8>``: it is a value the chat
 panel can key on and a person can grep for in ``audit.jsonl``.
 
-**Bounded, honestly.** The child is already wall-clock bounded (``skill.timeout_s`` or the sandbox's
-60 s default), so the run adds the bound the clock cannot give: :data:`MAX_SKILL_CALLS`, because a
-script that loops inside a minute can still click a great deal. Reaching it stops the run with a
-detail that names the ceiling. A second concurrent run of the same skill is refused at the door with
-a plain sentence — a person double-clicking Run Now is normal, not an error.
+**Bounded, honestly.** The child is already wall-clock bounded (``skill.timeout_s``, or the
+sandbox's :data:`~allice_core.skills.sandbox.DEFAULT_TIMEOUT_S`, which outlives the gate's
+confirmation window so a person's thinking time is not charged to the skill), so the run adds the
+bound the clock cannot give: :data:`MAX_SKILL_CALLS`, because a script that loops inside a couple of
+minutes can still click a great deal. Reaching it stops the run with a detail that names the
+ceiling. A second concurrent run of the same skill is refused at the door with a plain sentence — a
+person double-clicking Run Now is normal, not an error.
 
 **Swallowed refusals are surfaced (f).** A script may catch ``SandboxViolation`` (or a denied
 capability reply) and carry on, which leaves a run that ended ``ok`` with nothing on the host side
@@ -107,9 +109,10 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 #: How many capability calls one run may serve. The wall clock alone is not a bound on *actions*:
-#: inside the 60 s default a tight loop can click forty times a second. The value is chosen to be
-#: well above any real skill (the control planner's own task bound is 12 actions, and a skill that
-#: needs more than 40 calls is a design smell, not a task), so a legitimate script never meets it.
+#: inside the sandbox's default clock (120 s, of which up to 90 s may be a confirmation waiting for
+#: a person) a tight loop can click forty times a second. The value is chosen to be well above any
+#: real skill (the control planner's own task bound is 12 actions, and a skill that needs more than
+#: 40 calls is a design smell, not a task), so a legitimate script never meets it.
 MAX_SKILL_CALLS: Final = 40
 
 #: The tool name of the synthetic spec the *run-level* confirmation is asked about. It is never

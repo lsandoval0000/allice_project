@@ -13,13 +13,19 @@ import { VOICE_HOTKEY_DEFAULT, VOICE_TTS_DEFAULT } from "../../../shared/setting
 import {
   type AudioDevice,
   applyVoiceHotkey,
+  CUDA_PAYLOAD_MB,
+  gpuControlLabel,
   loadAudioDevices,
+  loadPrefetchStatus,
   loadVoiceCatalog,
   loadVoiceStatus,
   parseDeviceList,
+  parsePrefetchStatus,
   parseVoiceCatalog,
   parseVoiceStatus,
   previewVoice,
+  spacedNumber,
+  startPrefetch,
   unavailableDevices,
   type VoiceCatalog,
   type VoiceFetchLike,
@@ -28,7 +34,9 @@ import {
 import {
   bindingFromKeyboard,
   deviceOptions,
+  familySummary,
   type KeyStroke,
+  prefetchLine,
   speechLine,
   statusLine,
   triggerLine,
@@ -207,6 +215,9 @@ describe("triggerLine", () => {
 
     expect(line).toContain("just speak");
     expect(line).toContain("Ctrl+Shift+Space");
+    // GR-004: the entry is VAD/PTT/tray only, and the one place a person would expect a wake word
+    // is open-mic mode — so the tab says there is none instead of leaving it implied.
+    expect(line).toContain("there is no wake word");
   });
 
   it("says the trigger is unknown while the engine is silent", () => {
@@ -531,5 +542,179 @@ describe("voice preview", () => {
       },
     });
     expect(broken).toEqual({ ok: false, detail: "the preview failed (ECONNRESET)" });
+  });
+});
+
+describe("model acquisition (SP-8 4.2)", () => {
+  const IDLE = {
+    state: "idle",
+    families: { whisper: "idle", kokoro: "idle", cuda: "idle" },
+    detail: null,
+    restartRequired: false,
+    jobId: null,
+  };
+
+  it("names the payload size the control will download", () => {
+    expect(spacedNumber(2474)).toBe("2 474");
+    expect(spacedNumber(350)).toBe("350");
+    // The figure the manifest lists (2 474 120 478 B = 2 474 MB decimal), not the plan's 2 456 MB
+    // bundle-side number, so the button and the job's own "… of 2 474 MB" progress line agree.
+    expect(CUDA_PAYLOAD_MB).toBe(2474);
+    expect(gpuControlLabel()).toBe("Add GPU acceleration (2 474 MB)");
+  });
+
+  it("validates the job payload and defaults the families to idle", () => {
+    expect(parsePrefetchStatus(null)).toBeNull();
+    expect(parsePrefetchStatus({})).toBeNull();
+    expect(parsePrefetchStatus({ state: "running" })).toEqual({
+      state: "running",
+      families: { whisper: "idle", kokoro: "idle", cuda: "idle" },
+      detail: null,
+      restartRequired: false,
+      jobId: null,
+    });
+
+    const done = parsePrefetchStatus({
+      state: "done",
+      families: { whisper: "done", kokoro: "done", cuda: "done" },
+      detail: "ready: whisper, kokoro",
+      restartRequired: true,
+      jobId: "abc",
+      startedAt: 1,
+      finishedAt: 2,
+    });
+    expect(done?.families.cuda).toBe("done");
+    expect(done?.restartRequired).toBe(true);
+    expect(done?.jobId).toBe("abc");
+
+    // An unknown state is a state the tab cannot draw: it reads as "nothing happened".
+    expect(parsePrefetchStatus({ state: "downloading" })?.state).toBe("idle");
+    expect(
+      parsePrefetchStatus({ state: "running", families: { whisper: "cancelled" } })?.families
+        .whisper,
+    ).toBe("idle");
+  });
+
+  it("describes the job in one sentence per state", () => {
+    expect(prefetchLine(null)).toContain("not answering yet");
+    expect(prefetchLine(parsePrefetchStatus(IDLE))).toContain("not installed yet");
+    expect(
+      prefetchLine(
+        parsePrefetchStatus({
+          ...IDLE,
+          state: "running",
+          families: { whisper: "running", kokoro: "idle", cuda: "idle" },
+          detail: "cuda: 12/118 files (204 MB of 2 456 MB)",
+        }),
+      ),
+    ).toContain("cuda: 12/118 files");
+    expect(
+      prefetchLine(parsePrefetchStatus({ ...IDLE, state: "error", detail: "sha256 mismatch" })),
+    ).toContain("sha256 mismatch");
+    expect(prefetchLine(parsePrefetchStatus({ ...IDLE, state: "done" }))).toContain("ready");
+
+    // A finished GPU download still needs a relaunch: that sentence wins over "ready".
+    const installed = prefetchLine(
+      parsePrefetchStatus({ ...IDLE, state: "done", restartRequired: true }),
+    );
+    expect(installed).toContain("Quit and reopen Allice to use GPU speech");
+    expect(installed).not.toContain("needs no further download");
+
+    // An idle job with a note (no payload source) says where it looked.
+    expect(
+      prefetchLine(
+        parsePrefetchStatus({
+          ...IDLE,
+          detail: "no payload source: ALLICE_PAYLOAD_SOURCE is unset",
+        }),
+      ),
+    ).toContain("ALLICE_PAYLOAD_SOURCE");
+  });
+
+  it("summarises every family in words the card can show", () => {
+    expect(familySummary(null)).toBe("");
+    expect(familySummary(parsePrefetchStatus(IDLE))).toBe(
+      "Speech weights: not installed · Voices: not installed · GPU runtime: not installed",
+    );
+    expect(
+      familySummary(
+        parsePrefetchStatus({
+          ...IDLE,
+          state: "done",
+          families: { whisper: "done", kokoro: "done", cuda: "error" },
+        }),
+      ),
+    ).toBe("Speech weights: ready · Voices: ready · GPU runtime: failed");
+  });
+
+  it("reads the job from the sidecar on the discovered port", async () => {
+    const urls: string[] = [];
+    const fetchImpl: VoiceFetchLike = async (url) => {
+      urls.push(url);
+      return { ok: true, status: 200, json: async () => IDLE };
+    };
+
+    const status = await loadPrefetchStatus({ discoverPort: async () => 4321, fetch: fetchImpl });
+
+    expect(urls).toEqual(["http://127.0.0.1:4321/voice/prefetch"]);
+    expect(status?.state).toBe("idle");
+  });
+
+  it("posts the families it is asked for and returns the job", async () => {
+    const requests: { url: string; body: unknown }[] = [];
+
+    const result = await startPrefetch(["cuda"], {
+      discoverPort: async () => 8080,
+      post: async (url, body) => {
+        requests.push({ url, body });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...IDLE,
+            state: "running",
+            families: { whisper: "idle", kokoro: "idle", cuda: "running" },
+            jobId: "job-1",
+          }),
+        };
+      },
+    });
+
+    expect(requests).toEqual([
+      { url: "http://127.0.0.1:8080/voice/prefetch", body: { families: ["cuda"] } },
+    ]);
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.status.families.cuda).toBe("running");
+      expect(result.status.jobId).toBe("job-1");
+    }
+  });
+
+  it("reports a refused or unreachable start as data instead of throwing", async () => {
+    const refused = await startPrefetch(["whisper"], {
+      discoverPort: async () => 8080,
+      post: async () => ({ ok: false, status: 422, json: async () => ({}) }),
+    });
+    expect(refused).toEqual({ ok: false, detail: "the download was refused (HTTP 422)" });
+
+    const offline = await startPrefetch(["whisper"], { discoverPort: async () => null });
+    expect(offline).toEqual({ ok: false, detail: "the audio engine is not running yet" });
+
+    const broken = await startPrefetch(["whisper"], {
+      discoverPort: async () => 8080,
+      post: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    expect(broken).toEqual({
+      ok: false,
+      detail: "the download could not start (ECONNREFUSED)",
+    });
+
+    const garbled = await startPrefetch(["whisper"], {
+      discoverPort: async () => 8080,
+      post: async () => ({ ok: true, status: 200, json: async () => ({ nope: true }) }),
+    });
+    expect(garbled).toEqual({ ok: false, detail: "the download answer was not understood" });
   });
 });

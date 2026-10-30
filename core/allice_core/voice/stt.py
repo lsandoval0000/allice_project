@@ -13,7 +13,10 @@ Three layers, deliberately separate:
   ``int8 → int8_float16 → float16`` and only then CPU, logging which rung won. Every rung is
   *proven* with a real 0.5 s inference (:meth:`WhisperStt.warmup`) — constructing a model can
   succeed while the first encode fails on a missing ``cublas64_12.dll``, which would otherwise
-  surface as a broken first turn instead of a reported fallback.
+  surface as a broken first turn instead of a reported fallback. A rung that fails *because a CUDA
+  library is missing* ends the GPU ladder rather than walking down it: no compute type supplies a
+  missing DLL, and on the measured build the next rung hung forever instead of failing (see
+  :func:`_is_missing_cuda_library`).
 * :class:`WhisperStt` is the **transcribe policy**: ``vad_filter=True`` (faster-whisper's own
   Silero pass trims silence a second time), ``beam_size=BEAM_SIZE`` (greedy — the decoding width is
   a latency term, and the fixtures are diffed when it changes), no
@@ -176,8 +179,8 @@ def register_cuda_libraries() -> tuple[Path, ...]:
     matters is a ctranslate2 implementation detail.
 
     Returns the directories that were registered, for the log line and for diagnostics. An empty
-    tuple means "not Windows, or the NVIDIA wheels are not installed" — the ladder then reports
-    whatever the driver gives it.
+    tuple means "not Windows, or neither the NVIDIA wheels nor the downloaded payload are
+    installed" — the ladder then reports whatever the driver gives it.
     """
     global _cuda_registered, _cuda_dirs
     with _cuda_lock:
@@ -186,12 +189,23 @@ def register_cuda_libraries() -> tuple[Path, ...]:
         _cuda_registered = True
         if sys.platform != "win32":
             return ()
+        locations: list[str] = []
         try:
             spec = importlib.util.find_spec("nvidia")
         except (ImportError, ValueError):  # a half-installed wheel must not break the ladder
             logger.warning("the nvidia package could not be inspected; using the system libraries")
-            return ()
-        locations = list(spec.submodule_search_locations or ()) if spec is not None else []
+        else:
+            if spec is not None:
+                locations = list(spec.submodule_search_locations or ())
+        # The payload the installer leaves out (SP-8 node 4.2) is a *second* source of the same
+        # tree, at the level ``find_spec("nvidia")`` reports — ``<payload>/nvidia`` — so the
+        # ``package/leaf`` walk below finds ``<payload>/nvidia/cublas/bin`` with no new rule. A
+        # failed ``find_spec`` must not return early any more: the payload is the only CUDA
+        # runtime a packaged build has. The import is lazy, exactly like ``faster_whisper``
+        # below, so importing this module still costs nothing.
+        from allice_core.voice.payload import cuda_roots
+
+        locations += [str(root) for root in cuda_roots()]
         added: list[Path] = []
         for location in locations:
             for package, leaf in _CUDA_DLL_SUBDIRS:
@@ -321,6 +335,83 @@ def _require_weights(directory: Path) -> None:
         )
 
 
+#: Fragments of the error ctranslate2 (or ONNX Runtime) raises when the CUDA runtime this build
+#: links against is not on the machine at all. Matched case-insensitively against the exception.
+_MISSING_CUDA_LIBRARY_MARKERS: Final[tuple[str, ...]] = (
+    "cublas64_",
+    "cudnn64_",
+    "cudart64_",
+    "cufft64_",
+    "curand64_",
+    "nvrtc64_",
+    "onnxruntime_providers_cuda.dll",
+    # Windows' own "the specified module could not be found": a LoadLibrary of a missing DLL.
+    "winerror 126",
+)
+
+
+def _is_missing_cuda_library(exc: BaseException) -> bool:
+    """True when ``exc`` says the CUDA runtime is absent, not that this kernel was rejected.
+
+    The distinction is the ladder's rule (measured 2026-10-29, R-020). With no ``nvidia`` tree,
+    ctranslate2's first encode raises ``Library cublas64_12.dll is not found or cannot be loaded``.
+    That is not a "try the next GPU rung" error — no compute type supplies a missing DLL — and in
+    the measured build the *next* rung (``cuda/int8_float16``) did not fail at all: it hung forever
+    inside ``encode``, which left ``/voice/status`` at ``mode:"loading"`` for 418 s while
+    ``/health`` stayed 200. So a missing-library failure ends the GPU ladder and the CPU rung is
+    tried instead.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _MISSING_CUDA_LIBRARY_MARKERS)
+
+
+def _attempt_rung(
+    directory: Path,
+    *,
+    model_size: str,
+    factory: ModelFactory,
+    device: str,
+    compute_type: str,
+    preferred: tuple[str, str],
+) -> tuple[WhisperStt, float]:
+    """Build one rung and prove it with a real inference; return it with the warmup duration."""
+    model = factory(str(directory), device=device, compute_type=compute_type)
+    backend = SttBackend(
+        model=model_size,
+        device=device,
+        compute_type=compute_type,
+        degraded=device != GPU_DEVICE,
+        fallback=(device, compute_type) != preferred,
+    )
+    stt = WhisperStt(model, backend=backend)
+    started = time.perf_counter()
+    stt.warmup()
+    return stt, (time.perf_counter() - started) * 1_000.0
+
+
+def _log_loaded(stt: WhisperStt, warmup_ms: float, failures: Sequence[str]) -> None:
+    """Log which rung won and — in the same line — what pushed the ladder down to it."""
+    backend = stt.backend
+    logger.info(
+        "whisper %s loaded on %s/%s (warmup %.0f ms)",
+        backend.model,
+        backend.device,
+        backend.compute_type,
+        warmup_ms,
+    )
+    if backend.degraded:
+        logger.warning(
+            "whisper fell back to the CPU (degraded); earlier attempts: %s",
+            "; ".join(failures),
+        )
+    elif backend.fallback:
+        logger.warning(
+            "whisper fell back to %s (earlier attempts: %s)",
+            backend.compute_type,
+            "; ".join(failures),
+        )
+
+
 def load_whisper(
     model_path: Path | str,
     *,
@@ -333,6 +424,13 @@ def load_whisper(
 
     Every rung is proven with a warmup inference before it is accepted, and the winner is logged
     — including the failure that pushed the ladder down, so a silent degradation is impossible.
+
+    **The ladder stops early on a missing CUDA runtime.** A rung that fails because a CUDA library
+    is not installed is not a reason to try a different compute type — no compute type supplies a
+    missing DLL — and on the measured build the second GPU rung hung forever instead of failing.
+    That failure therefore ends the GPU ladder and the CPU rung is tried next (reported as
+    ``degraded``); a rung that fails for any other reason still walks down to the next one.
+
     Raises :class:`SttModelError` when nothing works; the runtime turns that into a soft
     ``backend.status`` error and keeps the app usable.
 
@@ -347,49 +445,51 @@ def load_whisper(
     _require_weights(directory)
     register_cuda_libraries()
 
-    attempts: list[tuple[str, str]] = [(GPU_DEVICE, compute) for compute in compute_types]
-    if allow_cpu_fallback:
-        attempts.append((CPU_DEVICE, CPU_COMPUTE_TYPE))
+    preferred = (GPU_DEVICE, compute_types[0] if compute_types else CPU_COMPUTE_TYPE)
     failures: list[str] = []
-    preferred_device, preferred_compute = attempts[0]
 
-    for device, compute_type in attempts:
+    for compute_type in compute_types:
         try:
-            model = factory(str(directory), device=device, compute_type=compute_type)
-            backend = SttBackend(
-                model=model_size,
-                device=device,
+            stt, warmup_ms = _attempt_rung(
+                directory,
+                model_size=model_size,
+                factory=factory,
+                device=GPU_DEVICE,
                 compute_type=compute_type,
-                degraded=device != GPU_DEVICE,
-                fallback=(device, compute_type) != (preferred_device, preferred_compute),
+                preferred=preferred,
             )
-            stt = WhisperStt(model, backend=backend)
-            started = time.perf_counter()
-            stt.warmup()
         except Exception as exc:
-            failures.append(f"{device}/{compute_type}: {exc}")
-            logger.warning("whisper could not run on %s/%s: %s", device, compute_type, exc)
+            failures.append(f"{GPU_DEVICE}/{compute_type}: {exc}")
+            logger.warning("whisper could not run on %s/%s: %s", GPU_DEVICE, compute_type, exc)
+            if _is_missing_cuda_library(exc):
+                logger.warning(
+                    "whisper: the CUDA runtime is not installed (%s); skipping the remaining GPU "
+                    "rungs and using the CPU",
+                    exc,
+                )
+                break
             continue
-
-        logger.info(
-            "whisper %s loaded on %s/%s (warmup %.0f ms)",
-            model_size,
-            device,
-            compute_type,
-            (time.perf_counter() - started) * 1_000.0,
-        )
-        if backend.degraded:
-            logger.warning(
-                "whisper fell back to the CPU (degraded); earlier attempts: %s",
-                "; ".join(failures),
-            )
-        elif backend.fallback:
-            logger.warning(
-                "whisper fell back to %s (earlier attempts: %s)",
-                compute_type,
-                "; ".join(failures),
-            )
+        _log_loaded(stt, warmup_ms, failures)
         return stt
+
+    if allow_cpu_fallback:
+        try:
+            stt, warmup_ms = _attempt_rung(
+                directory,
+                model_size=model_size,
+                factory=factory,
+                device=CPU_DEVICE,
+                compute_type=CPU_COMPUTE_TYPE,
+                preferred=preferred,
+            )
+        except Exception as exc:
+            failures.append(f"{CPU_DEVICE}/{CPU_COMPUTE_TYPE}: {exc}")
+            logger.warning(
+                "whisper could not run on %s/%s: %s", CPU_DEVICE, CPU_COMPUTE_TYPE, exc
+            )
+        else:
+            _log_loaded(stt, warmup_ms, failures)
+            return stt
 
     raise SttModelError(
         "whisper could not start on any device ("

@@ -31,10 +31,15 @@ import {
   type AudioDevice,
   type AudioDeviceList,
   applyVoiceHotkey,
+  gpuControlLabel,
   loadAudioDevices,
+  loadPrefetchStatus,
   loadVoiceCatalog,
   loadVoiceStatus,
+  type PrefetchFamily,
+  type PrefetchStatus,
   previewVoice,
+  startPrefetch,
   type VoiceCatalog,
   type VoiceStatus,
 } from "../voiceApi";
@@ -246,7 +251,77 @@ export function triggerLine(status: VoiceStatus | null): string {
   if (status.triggerMode === "push-to-talk") {
     return `Push-to-talk: press ${binding}, or click Listening in the tray, to start a turn. Speech on its own does nothing.`;
   }
-  return `Open microphone: just speak and the turn starts by itself. ${binding} and the tray toggle work too.`;
+  return `Open microphone: just speak and the turn starts by itself; there is no wake word to say. ${binding} and the tray toggle work too.`;
+}
+
+/** The words the restart line uses (clause (e)): the DLLs are registered at model load. */
+export const GPU_RESTART_COPY = "Quit and reopen Allice to use GPU speech";
+
+/** What the GPU control downloads, and what "Prepare speech" does — the card's own sentence. */
+export const PREFETCH_HINT =
+  "Allice ships without the speech models and without the CUDA runtime. Both are downloaded once, only when you ask: nothing is fetched at startup.";
+
+/** How often the tab re-reads the job while it runs (the job publishes no SSE event). */
+export const PREFETCH_POLL_MS = 1_500;
+
+/** What "Prepare speech" asks for: the speech pair, never the 2 474 MB CUDA payload. */
+export const PREFETCH_SPEECH_FAMILIES: readonly PrefetchFamily[] = ["whisper", "kokoro"];
+
+/** The GPU control's families. */
+export const PREFETCH_GPU_FAMILIES: readonly PrefetchFamily[] = ["cuda"];
+
+const FAMILY_LABELS: Readonly<Record<PrefetchFamily, string>> = {
+  whisper: "Speech weights",
+  kokoro: "Voices",
+  cuda: "GPU runtime",
+};
+
+const STATE_WORDS: Readonly<Record<PrefetchStatus["state"], string>> = {
+  idle: "not installed",
+  running: "downloading",
+  done: "ready",
+  error: "failed",
+};
+
+/**
+ * One sentence describing the acquisition job, for the Model files card.
+ *
+ * The states are the sidecar's own (`idle|running|done|error`) and the restart line comes before
+ * "done" because a finished GPU download still needs a relaunch — saying "ready" there would be
+ * the one lie the card must not tell.
+ */
+export function prefetchLine(status: PrefetchStatus | null): string {
+  if (status === null) {
+    return "The model download service is not answering yet; it may still be starting.";
+  }
+  if (status.state === "running") {
+    return status.detail === null
+      ? "Preparing the model files…"
+      : `Preparing the model files… ${status.detail}`;
+  }
+  if (status.state === "error") {
+    return `The download did not finish: ${status.detail ?? "unknown error"}. Fix the problem and try again.`;
+  }
+  if (status.restartRequired) {
+    return `GPU acceleration is installed. ${GPU_RESTART_COPY}`;
+  }
+  if (status.state === "done") {
+    return "The model files are ready; voice needs no further download.";
+  }
+  return status.detail === null
+    ? "The speech models are not installed yet. “Prepare speech” downloads them once."
+    : `Nothing has been downloaded yet. ${status.detail}`;
+}
+
+/** Per-family words for the card's second line: what is installed and what is not. */
+export function familySummary(status: PrefetchStatus | null): string {
+  if (status === null) {
+    return "";
+  }
+  const families: readonly PrefetchFamily[] = ["whisper", "kokoro", "cuda"];
+  return families
+    .map((name) => `${FAMILY_LABELS[name]}: ${STATE_WORDS[status.families[name]]}`)
+    .join(" · ");
 }
 
 function voicePatch(
@@ -625,7 +700,86 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     triggerNote,
   ]);
 
-  panel.replaceChildren(header, settingsCard, devicesCard, voiceCard, statusCard);
+  // ---------------------------------------------------------------- model files (SP-8 4.2)
+  //
+  // The installer ships neither the speech weights nor the CUDA runtime, so these two controls are
+  // the only way an installed Allice obtains them. Neither starts by itself: the card reads
+  // `GET /voice/prefetch` (a pure state read) and only a click POSTs. The job publishes no SSE
+  // event, so the tab polls while it runs and stops as soon as the panel goes away.
+
+  const prepareSpeech = h("button", {
+    class: "button",
+    text: "Prepare speech",
+    attrs: { type: "button", id: "voice-prefetch" },
+  });
+  const addGpu = h("button", {
+    class: "button",
+    text: gpuControlLabel(),
+    attrs: { type: "button", id: "voice-prefetch-cuda" },
+  });
+  const prefetchNote = h("p", {
+    class: "hint",
+    text: "Checking the model files…",
+    attrs: { id: "voice-prefetch-note", role: "status" },
+  });
+  const prefetchFamilies = h("p", {
+    class: "hint",
+    text: "",
+    attrs: { id: "voice-prefetch-families" },
+  });
+
+  const paintPrefetch = (status: PrefetchStatus | null): void => {
+    prefetchNote.textContent = prefetchLine(status);
+    prefetchFamilies.textContent = familySummary(status);
+    const running = status?.state === "running";
+    prepareSpeech.disabled = running;
+    addGpu.disabled = running;
+  };
+  const pollPrefetch = (): void => {
+    window.setTimeout(() => {
+      void loadPrefetchStatus().then((status) => {
+        if (!panel.isConnected) {
+          return;
+        }
+        paintPrefetch(status);
+        if (status?.state === "running") {
+          pollPrefetch();
+        }
+      });
+    }, PREFETCH_POLL_MS);
+  };
+  const beginPrefetch = async (families: readonly PrefetchFamily[]): Promise<void> => {
+    prefetchNote.textContent = "Starting the download…";
+    const result = await startPrefetch(families);
+    if (!result.ok) {
+      prefetchNote.textContent = result.detail;
+      return;
+    }
+    paintPrefetch(result.status);
+    if (result.status.state === "running") {
+      pollPrefetch();
+    }
+  };
+  prepareSpeech.addEventListener("click", () => {
+    void beginPrefetch(PREFETCH_SPEECH_FAMILIES);
+  });
+  addGpu.addEventListener("click", () => {
+    void beginPrefetch(PREFETCH_GPU_FAMILIES);
+  });
+
+  const modelsCard = h("section", { class: "card" }, [
+    h("h3", { class: "card__title", text: "Model files" }),
+    h("p", { class: "hint", text: PREFETCH_HINT }),
+    h("div", { class: "row" }, [prepareSpeech, addGpu]),
+    prefetchNote,
+    prefetchFamilies,
+    h("p", {
+      class: "hint",
+      text: "GPU acceleration takes effect after a restart: quit Allice from the tray and reopen it. Speech works on the CPU in the meantime.",
+    }),
+  ]);
+
+  panel.replaceChildren(header, settingsCard, devicesCard, voiceCard, modelsCard, statusCard);
 
   void loadAudioDevices().then(fillDevices);
   void loadVoiceCatalog().then((loaded) => {
@@ -641,6 +795,11 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     triggerNote.textContent = triggerLine(status);
     if (catalog === null) {
       speechNote.textContent = speechLine(status, null);
+    }
+  });
+  void loadPrefetchStatus().then((status) => {
+    if (panel.isConnected) {
+      paintPrefetch(status);
     }
   });
 }

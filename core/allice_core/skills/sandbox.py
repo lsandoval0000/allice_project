@@ -9,6 +9,12 @@ A skill run is a **separate Python process**, never an ``exec`` in the sidecar. 
   (measured — 1 failed tree-kill in 6 repeats, with live orphans). :func:`interpreter_executable`
   prefers ``sys._base_executable``, the run records the launched path *and* the pid the child
   reports for itself, and :func:`attach_tree` verifies the membership instead of assuming it.
+  **Frozen** (a packaged build) there is no interpreter to launch at all — ``sys.executable`` is
+  ``allice-core.exe``, so the child is the sibling ``allice-sandbox.exe`` the freeze emits (node
+  4.5), a stdlib-only onefile build of :mod:`allice_core.skills._sandbox_entry`. The frozen argv is
+  just ``[<allice-sandbox.exe>, <entry>]``: the launcher already *is* the isolated entry, so ``-I
+  -S -B`` have nothing left to strip. When that exe is missing the run fails with a named detail
+  instead of launching the sidecar — see :data:`MISSING_ENTRY_DETAIL`.
 * starts with ``-I -S -B`` so the current directory, ``PYTHONPATH``, user site and the venv's
   ``site-packages`` are all absent — the import path is the standard library (plus the skill's own
   folder, so it can import its helper modules) and nothing else. The entry is launched as a **file
@@ -48,9 +54,16 @@ clock, the same write guard and the same kill, and answers every capability requ
 asked, no tool runs, no audit row is written, and the caller's dispatcher is never called (the
 substitution happens here, not in the caller, so it cannot be bypassed). The script still executes,
 which is the whole point: a generated proposal's syntax error, crash or loop surfaces before a
-person is asked to review it, while nothing it asks for can happen. ``allowed_tools`` is not
-enforced in a dry run because it exists to police a dispatcher and there is none; the real run
-(branch 2) enforces it.
+person is asked to review it, while nothing it asks for can happen.
+
+``allowed_tools`` polices the *dispatcher*, and a dry run has none, so it is not what a dry run
+checks. What it checks instead is the script's **vocabulary**: ``tool_catalog`` hands it the live
+registry's names, each with the capabilities it needs, and :func:`_check_dry_call` refuses a call
+that is not one of them — a capability where a tool belongs (``proc.run`` for ``app.launch``, the
+measured defect: an accepted skill quarantined on its first run over a name our own instructions
+gave it), or a tool whose capability the skill never declared (which the real run would refuse and
+quarantine). Both are ``violation`` verdicts carrying the sentence that names the bad name and the
+capabilities the SKILL.md does declare, and neither dispatches anything.
 
 Why there is no suspend/resume dance: the child announces itself with one ``{"type":"ready"}`` frame
 carrying its own ``os.getpid()``, then blocks on the host's ``{"type":"start"}`` line before
@@ -123,7 +136,15 @@ logger = logging.getLogger(__name__)
 #: How long a skill may run when its ``SKILL.md`` does not declare ``timeout_s``. The node's
 #: ``skill.timeout_s or 60`` had no field to read; the loader now parses one and this is the
 #: documented default for a skill that omits it.
-DEFAULT_TIMEOUT_S: Final = 60.0
+#:
+#: **It must outlive the confirmation window** (SP-8 1.4, measured on the installed build). A skill
+#: run may stop at the gate and wait for a person, and that wait is part of the same wall clock, so
+#: a bound shorter than :data:`~allice_core.control.gate.CONFIRM_TIMEOUT_SECONDS` expires *first*:
+#: the dispatch is cancelled, the gate records the request as ``cancelled``, and the panel tells the
+#: person "the skill did not finish within 60 s" for a question nobody answered. 120 s is the 90 s
+#: window plus 30 s for the action itself once the person has answered (was 60 s, which sat *under*
+#: the 90 s timeout; ``tests/skills/test_sandbox_escapes.py`` pins both numbers and the margin).
+DEFAULT_TIMEOUT_S: Final = 120.0
 
 #: How long the parent waits for a finished child to exit before killing it.
 EXIT_GRACE_S: Final = 2.0
@@ -143,7 +164,22 @@ HANDSHAKE_TIMEOUT_S: Final = 10.0
 #: ``subprocess.CREATE_NO_WINDOW`` exists only on Windows; 0 keeps the call valid elsewhere.
 _NO_WINDOW: Final = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
+#: The frozen build's sandbox launcher (node 4.5). ``allice-core.spec`` builds it as a onefile exe
+#: beside ``allice-core.exe``; the sidecar finds it as a sibling of ``sys.executable``.
+SANDBOX_EXE_NAME: Final = "allice-sandbox.exe"
+
+#: The detail a frozen run reports when that exe is not where the build put it. It is named because
+#: the alternative is worse than a failure: launching ``allice-core.exe`` would start a *second
+#: server*, whose stdout answers this protocol with ``ALICE_PORT=<n>`` and whose silence then ends
+#: the run as a timeout that names nothing at all.
+MISSING_ENTRY_DETAIL: Final = "this build has no sandbox entry"
+
 SandboxStatus: TypeAlias = Literal["ok", "failed", "timeout", "violation"]
+
+
+def _frozen() -> bool:
+    """Whether this process is a PyInstaller build (its bootloader sets ``sys.frozen``)."""
+    return bool(getattr(sys, "frozen", False))
 
 
 def interpreter_executable() -> str:
@@ -159,7 +195,18 @@ def interpreter_executable() -> str:
     one, so preferring it (when the attribute exists and the file is really there) makes the
     launched pid the interpreter's own pid. The child reports its ``os.getpid()`` too, so a launcher
     is caught rather than trusted: :func:`attach_tree` assigns that pid as well.
+
+    **Frozen, the answer is neither.** A packaged build has no base interpreter, and its
+    ``sys.executable`` is ``allice-core.exe`` — launching that would start a second server, not a
+    sandbox child. The freeze therefore emits ``allice-sandbox.exe`` beside it (node 4.5), and that
+    sibling is what this returns. The ``sys.frozen`` check comes **first**, before
+    ``sys._base_executable``: a frozen app's reported base executable is the sidecar exe, so the
+    development rule would otherwise win and hand back exactly the wrong binary. The path is
+    returned without an existence check on purpose — a missing exe must surface as
+    :data:`MISSING_ENTRY_DETAIL` in the run's reason, never as a silent fallback to the sidecar.
     """
+    if _frozen():
+        return str(Path(sys.executable).with_name(SANDBOX_EXE_NAME))
     base: object = getattr(sys, "_base_executable", None)
     if isinstance(base, str) and base and Path(base).is_file():
         return base
@@ -423,7 +470,15 @@ class Sandbox:
         return self._python
 
     def command(self, entry: Path) -> list[str]:
-        """The exact argv used to launch the child (public so tests and logs can pin it)."""
+        """The exact argv used to launch the child (public so tests and logs can pin it).
+
+        Frozen, the onefile ``allice-sandbox.exe`` *is* the entry: it runs ``_sandbox_entry.py`` as
+        ``__main__`` from its own archive, so there is no interpreter flag to pass and no ``.py``
+        path to name. In development the argv is byte-identical to what node 2.1 pinned — one test
+        asserts both shapes so a change to either cannot pass unnoticed.
+        """
+        if _frozen():
+            return [self._python, str(entry)]
         return [
             self._python,
             "-I",
@@ -445,6 +500,7 @@ class Sandbox:
         workspace: Path | None = None,
         allowed_paths: Collection[Path] = (),
         dry_run: bool = False,
+        tool_catalog: Mapping[str, Collection[str]] | None = None,
     ) -> SandboxResult:
         """Run ``skill.entry`` once and return what happened.
 
@@ -468,6 +524,13 @@ class Sandbox:
                 being able to do anything. ``allowed_tools`` is deliberately **not** enforced here:
                 it exists to police a dispatcher, and in a dry run there is none. The real run
                 (node 2.2) enforces it, and the declaration is what a person reviews.
+            tool_catalog: In a dry run, the tool names the script may call, each mapped to the
+                capabilities that tool needs, read off the live registry. A call to a name outside
+                it (a capability such as ``proc.run`` where the tool is ``app.launch``) or to a tool
+                whose capabilities the skill did not declare ends the run as ``violation`` with a
+                sentence naming the bad name and the declared capabilities — before the stub
+                answers, and without dispatching anything. ``None`` (the default) skips the check,
+                and it is ignored in a real run, whose allowlist is ``allowed_tools``.
 
         Raises:
             ValueError: ``timeout_s`` is zero or negative — a programming error, not a skill's.
@@ -532,6 +595,13 @@ class Sandbox:
                     **spawn_kwargs,
                 )
             except OSError as exc:
+                if _frozen():
+                    # Never fall back to `sys.executable`: that is the sidecar, and starting it
+                    # would answer this protocol with `ALICE_PORT=<n>` and time out naming nothing.
+                    return _failed(
+                        f"{MISSING_ENTRY_DETAIL}: {self._python} could not be started ({exc})",
+                        executable=self._python,
+                    )
                 return _failed(
                     f"the sandbox process could not start: {exc}", executable=self._python
                 )
@@ -559,6 +629,8 @@ class Sandbox:
                         _dry_dispatch if dry_run else dispatch,
                         None if dry_run else frozenset(allowed_tools),
                         calls,
+                        catalog=tool_catalog if dry_run else None,
+                        declared=frozenset(str(capability) for capability in skill.capabilities),
                     )
             except TimeoutError:
                 timed_out = True
@@ -608,6 +680,9 @@ class Sandbox:
         dispatch: Dispatcher,
         allowed_tools: frozenset[str] | None,
         calls: list[CapCall],
+        *,
+        catalog: Mapping[str, Collection[str]] | None = None,
+        declared: Collection[str] = (),
     ) -> tuple[SandboxStatus, str, bool, int]:
         """Read the child's frames until ``done``, ``error`` or EOF; answer each ``cap``.
 
@@ -615,8 +690,9 @@ class Sandbox:
         child reported in its terminal frame (its own ``SandboxViolation`` count, which is the only
         trace a script that *caught* a refusal leaves behind).
 
-        ``allowed_tools`` is ``None`` in a dry run: there is no dispatcher to police, so the stub
-        answers every name and the script's own declarations are left to the reviewer.
+        ``allowed_tools`` is ``None`` in a dry run: there is no dispatcher to police. ``catalog`` is
+        the other half of that sentence — the dry run's own vocabulary check, with ``declared`` as
+        the set it compares against — and it is ``None`` in a real run.
         """
         if process.stdin is None:  # pragma: no cover - stdin is a pipe by construction
             raise _ChannelClosed("the sandbox child has no stdio pipes")
@@ -654,6 +730,8 @@ class Sandbox:
                 raise _ProtocolViolation(
                     f"the capability request for {tool!r} carried 'args' that are not an object"
                 )
+            if catalog is not None:
+                _check_dry_call(tool, catalog=catalog, declared=declared)
             if allowed_tools is not None and tool not in allowed_tools:
                 raise _ProtocolViolation(
                     f"the skill asked for {tool!r}, which is not in the tools it declared "
@@ -784,6 +862,55 @@ async def _dispatch(
     if not isinstance(cast(object, reply), CapReply):  # the protocol is typed; fail safe anyway
         return CapReply(ok=False, reason=f"the dispatcher returned {type(reply).__name__}")
     return reply
+
+
+def _check_dry_call(
+    tool: str, *, catalog: Mapping[str, Collection[str]], declared: Collection[str]
+) -> None:
+    """Refuse a dry-run call no declared capability can serve — before the stub answers it.
+
+    This is the check the measured defect asked for. A generated script called ``proc.run`` because
+    the prompt listed *capabilities*: ``proc.run`` is the capability of the ``app.launch`` tool, so
+    the accepted skill asked for a tool it had not declared and quarantined itself on its first run.
+    The dry run had answered every name, because it had nothing to compare against. Now it does:
+
+    * a name no tool carries is refused with the tools the declared capabilities *do* allow — and,
+      when the name is itself one of the declared capabilities, the sentence says so, because that
+      is the exact confusion being corrected;
+    * a tool whose capabilities the SKILL.md does not declare is refused with the missing capability
+      named, which is the same refusal the real run would give — after a person had accepted it.
+
+    Both are :class:`_ProtocolViolation`, so the run stops and the verdict is ``violation`` with the
+    sentence in ``reason`` (the card and ``proposal.json`` carry it). Nothing is dispatched: the
+    check sits where the stub would have been asked.
+    """
+    required = catalog.get(tool)
+    if required is None:
+        allowed = _names([name for name, caps in catalog.items() if set(caps) <= set(declared)])
+        if tool in declared:
+            raise _ProtocolViolation(
+                f"the dry run refused the call to {tool!r}: that is a capability, not a tool. The "
+                f"declared capabilities ({_names(declared)}) are served by these tools: {allowed}. "
+                "allice_skill.call() takes a tool name."
+            )
+        raise _ProtocolViolation(
+            f"the dry run refused the call to {tool!r}: no tool has that name. The declared "
+            f"capabilities ({_names(declared)}) are served by these tools: {allowed}. "
+            "allice_skill.call() takes a tool name, not a capability."
+        )
+    missing = sorted(set(required) - set(declared))
+    if missing:
+        raise _ProtocolViolation(
+            f"the dry run refused the call to {tool!r}: it needs {_names(required)}, but the skill "
+            f"declares {_names(declared)}. Add {_names(missing)} to 'capabilities' in SKILL.md, or "
+            f"stop calling {tool!r}."
+        )
+
+
+def _names(names: Collection[str]) -> str:
+    """``a, b`` (sorted) or ``none`` — for a sentence that has to read as English."""
+    ordered = sorted(str(name) for name in names)
+    return ", ".join(ordered) if ordered else "none"
 
 
 async def _dry_dispatch(tool: str, args: Mapping[str, object]) -> CapReply:

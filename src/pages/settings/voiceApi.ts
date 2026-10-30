@@ -406,3 +406,120 @@ export async function applyVoiceHotkey(
     return { ok: false, detail: messageOf(error) };
   }
 }
+
+// --------------------------------------------------------------------------- model acquisition
+
+/**
+ * The size the GPU control names before it starts (SP-8 4.2, R-020): the `totalBytes` of the
+ * payload manifest `scripts/build-payload.ps1` writes — 2 474 120 478 B, i.e. 2 474 MB decimal.
+ * Mirrors `CUDA_PAYLOAD_MB` in `allice_core/voice/payload.py`; the manifest is authoritative once
+ * a job runs, and its progress line reports the same figure, so the button cannot disagree with it.
+ * (The 2 456 MB the plan quotes is the `nvidia/` tree as measured inside the 3.1 GB bundle; the
+ * staged six-tree payload that is actually downloaded is 2 474 MB.)
+ */
+export const CUDA_PAYLOAD_MB = 2474;
+
+/** One acquisition family, exactly as `POST /voice/prefetch` accepts them. */
+export type PrefetchFamily = "whisper" | "kokoro" | "cuda";
+
+/** One family's state; `idle`/`done` are also reported from disk, not only from this process. */
+export type PrefetchState = "idle" | "running" | "done" | "error";
+
+/** `GET /voice/prefetch`: the one job's state, per family, with a bounded detail. */
+export interface PrefetchStatus {
+  readonly state: PrefetchState;
+  readonly families: Readonly<Record<PrefetchFamily, PrefetchState>>;
+  readonly detail: string | null;
+  /** The CUDA payload landed: its DLLs are registered at model load, so a relaunch is needed. */
+  readonly restartRequired: boolean;
+  /** The same id for every POST while a job runs; `null` before the first one. */
+  readonly jobId: string | null;
+}
+
+/** `2456` -> `2 456`: the plan's own grouping, used in the control's label. */
+export function spacedNumber(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+/** The GPU control's label, with the size it will download. */
+export function gpuControlLabel(): string {
+  return `Add GPU acceleration (${spacedNumber(CUDA_PAYLOAD_MB)} MB)`;
+}
+
+function prefetchStateOf(value: unknown): PrefetchState {
+  return value === "running" || value === "done" || value === "error" ? value : "idle";
+}
+
+/** Validates `GET /voice/prefetch`; `null` when the payload is unusable. */
+export function parsePrefetchStatus(value: unknown): PrefetchStatus | null {
+  if (!isRecord(value) || typeof value.state !== "string") {
+    return null;
+  }
+  const families = isRecord(value.families) ? value.families : {};
+  return {
+    state: prefetchStateOf(value.state),
+    families: {
+      whisper: prefetchStateOf(families.whisper),
+      kokoro: prefetchStateOf(families.kokoro),
+      cuda: prefetchStateOf(families.cuda),
+    },
+    detail: typeof value.detail === "string" ? value.detail : null,
+    restartRequired: value.restartRequired === true,
+    jobId: typeof value.jobId === "string" ? value.jobId : null,
+  };
+}
+
+/** Loads the acquisition job's state; never rejects (`null` when it cannot be read). */
+export async function loadPrefetchStatus(deps: VoiceApiDeps = {}): Promise<PrefetchStatus | null> {
+  const result = await getJson("/voice/prefetch", deps);
+  return result.ok ? parsePrefetchStatus(result.value) : null;
+}
+
+export interface PrefetchStartDeps {
+  readonly discoverPort?: () => Promise<number | null>;
+  readonly post?: (url: string, body: unknown) => Promise<VoiceFetchResponse>;
+}
+
+/** What the sidecar reports after a POST: the job (running, or the one already running). */
+export type PrefetchStartResult =
+  | { readonly ok: true; readonly status: PrefetchStatus }
+  | { readonly ok: false; readonly detail: string };
+
+/**
+ * Asks the sidecar to start one acquisition job for `families`.
+ *
+ * This is the only thing in the app that starts a download: nothing calls it at boot, on a
+ * settings change or after a voice failure. A second POST while a job runs is not an error — the
+ * sidecar answers with the same job (`jobId`), which is what makes the button safe to click twice.
+ */
+export async function startPrefetch(
+  families: readonly PrefetchFamily[],
+  deps: PrefetchStartDeps = {},
+): Promise<PrefetchStartResult> {
+  const discover = deps.discoverPort ?? defaultDiscoverPort;
+  const post =
+    deps.post ??
+    (async (url: string, body: unknown) =>
+      await globalThis.fetch(url, {
+        method: "POST",
+        headers: { accept: "application/json", "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+  const port = await discover();
+  if (port === null) {
+    return { ok: false, detail: "the audio engine is not running yet" };
+  }
+  try {
+    const response = await post(`http://127.0.0.1:${port}/voice/prefetch`, { families });
+    if (!response.ok) {
+      return { ok: false, detail: `the download was refused (HTTP ${response.status})` };
+    }
+    const status = parsePrefetchStatus(await response.json());
+    if (status === null) {
+      return { ok: false, detail: "the download answer was not understood" };
+    }
+    return { ok: true, status };
+  } catch (error) {
+    return { ok: false, detail: `the download could not start (${messageOf(error)})` };
+  }
+}
