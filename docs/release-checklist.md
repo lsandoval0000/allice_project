@@ -261,7 +261,9 @@ warnings and the sandbox launcher-pid notices) — `sp8-6.3-diagnostics.png`.
   and the sentence returned. The control was **enabled** (release build, so the debug-only "disabled
   with a reason" state does not apply), and it was left **off**.
 
-## 9. `git tag` — **BLOCKED: no tag was created**
+## 9. `git tag` — ~~**BLOCKED: no tag was created**~~ **DONE: `v0.1.0`, annotated, on `b70fd93`** — corrected 2026-10-30 21:55: the SP-8 branch was committed and the tag created on its last commit after this run ended, so the block below records the state as executed, not the state of record; the measured tag facts close this step
+
+**As executed (16:48) — the blocked reading, kept verbatim.**
 
 ```text
 HEAD   = 0d37bee  "chore(deps): bump hf-xet in the native batch, and measure the CUDA stack at its ceiling"
@@ -280,7 +282,35 @@ tag step stops and reports:
 - **What would unblock it:** the orchestrator (or whoever owns the commits) commits the SP-8 branch,
   then a tag can be created with:
   `git tag -a v0.1.0 -m "Allice 0.1.0 — artifact sha256 130E0A13…DD4115; gates: pytest 1524 / vitest 588 / cargo 128"`.
-- **No tag exists** (`git tag --list` is empty), so nothing downstream may assume one.
+- ~~**No tag exists** (`git tag --list` is empty), so nothing downstream may assume one.~~ **The tag
+  exists: `v0.1.0`, annotated, on `b70fd93`** — corrected 2026-10-30 21:55: it was created after this
+  run, on the commit that carries the whole SP-8 work; `git tag --list` now prints `v0.1.0`, and the
+  code block and paragraphs above describe the state at 16:48, not the state today.
+
+**Corrected 2026-10-30 21:55 — the tag, its target and its message, measured on this machine.**
+
+```text
+git cat-file -t v0.1.0            → tag          (annotated, not lightweight)
+git rev-parse 'v0.1.0^{commit}'   → b70fd93f00f9ab48778c7c67a94b3e428d5f97bb
+that commit's committer date      → 2026-10-30T17:09:52-05:00
+tag object's tagger date          → 2026-10-30T17:09:58-05:00
+git log --oneline -1 at tag time  → b70fd93 docs: the README, the runbook and the release checklist
+                                    describe the shipped build (SP-8 3.2, 6.1-6.3, 7.5)
+tag message                       → Allice 0.1.0 — artifact sha256
+                                    130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115;
+                                    gates: pytest 1524 / vitest 588 / cargo 128
+```
+
+- **The tag's commit was `HEAD` when the tag was created.** The tag object is six seconds younger than
+  the commit it names (`17:09:58` vs `17:09:52`, both −05:00) and no commit landed in between, so no
+  other commit can be the target.
+- **It contains the whole SP-8 work:** the ten commits the release made on `0d37bee`, in order —
+  `01a3fb2`, `ec94ff3`, `9ad170e`, `8f27793`, `b91feed`, `6f8955b`, `1ab4a56`, `9628da2`, `9d8ec38`,
+  `b70fd93` (`git rev-list --count 0d37bee..b70fd93` = **10**).
+- **Its message carries step 4's artifact and the shipped gates:** sha256 `130E0A13…DD4115` — the
+  file this checklist built and installed (`159 827 390 B`) — with **pytest 1524 / vitest 588 /
+  cargo 128**, the numbers §3 measured. So `v0.1.0` names a commit that contains the code the
+  installer was built from, which is exactly the condition step 9 was waiting for.
 
 ## 10. Cleanup — PASS
 
