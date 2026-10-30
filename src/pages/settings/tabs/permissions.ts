@@ -6,17 +6,22 @@
  * row therefore says what the switch covers, what happens while it is off, and — for the two that
  * are easy to over-read — what it deliberately does **not** change:
  *
- * - **Computer control** is the master switch. While it is off the gate refuses every capability,
- *   so the rows below it are inert; the state line at the top says exactly that instead of leaving
- *   four switches looking live.
+ * - **Computer control** is the master switch for *actions*: while it is off the gate refuses every
+ *   capability a click, a keystroke, a screenshot or a command would need, so the switches that
+ *   feed those actions add nothing until it is on. The state line at the top says exactly that
+ *   instead of leaving four switches looking live. The **Webcam** switch is deliberately not one of
+ *   them — the camera has its own gate — so the state line names it as the exception rather than
+ *   implying a dead switch that still takes photos.
  * - **Vision grounding** costs one vision-model request per step and sends a screenshot to the
  *   configured provider. Off by default, and off means a step that cannot be read fails with a
  *   reason rather than guessing.
  * - **Always confirm destructive actions** covers destructive-but-reversible actions only.
  *   Irreversible ones (delete, process kill, registry write) always ask and cannot be switched off
  *   (R-011), which is why the copy says so instead of implying the switch covers everything.
- * - **Webcam** is reserved: no code opens the camera in this milestone, so the copy says that
- *   rather than pretending the switch does something today.
+ * - **Webcam** is the camera's own switch. With it off every camera request — a still, a clip, a
+ *   watch — is refused; with it on the camera still opens only when you ask for it, and the tray
+ *   icon shows a camera while it is in use. The copy says that instead of the reservation note it
+ *   carried while nothing could open the camera.
  *
  * Writes follow the same contract as the Voice and Avatar tabs: persist first, roll the widget back
  * and show the error when the write fails, so what is on screen is always what is on disk.
@@ -60,7 +65,7 @@ export const PERMISSION_SWITCHES: readonly PermissionSwitch[] = [
     key: "webcam",
     id: switchId("webcam"),
     label: "Webcam",
-    hint: "Reserved for looking through the camera. Nothing in this version opens it, so turning this on changes nothing yet; it is shown here so the permission is granted deliberately when that work arrives.",
+    hint: "Lets Allice look through the camera when you ask her what she sees: one photo, a five-second clip, or a watch while you talk. The camera is opened only for that request and released as soon as it is done, and a still is used for the one answer and never written to disk — only a clip you asked for is saved, in the Allice folder under your user profile. While the camera is in use the tray icon shows a camera. Off by default, and with it off every camera request is refused.",
   },
   {
     key: "grounding",
@@ -79,7 +84,13 @@ export const PERMISSION_SWITCHES: readonly PermissionSwitch[] = [
 /** The sentence at the top of the tab: what is live right now, and why. */
 export function permissionStateLine(permissions: PermissionSettings): string {
   if (!permissions.computerControl) {
-    return "Computer control is off. Allice cannot click, type, capture or run anything on this machine, and the switches below stay inert until it is on.";
+    // The camera is not behind this switch: `permissions.webcam` alone decides, and a still, a clip
+    // and a watch all work with computer control off. Saying every switch below went dead made the
+    // webcam row read as dead while it was live (GR-030), so the exception is named instead.
+    const camera = permissions.webcam
+      ? "The camera is the exception: its own switch is on, so a photo, a clip or a watch still works when you ask for one."
+      : "The camera is the exception, and its own switch is off, so every camera request is refused until you turn it on.";
+    return `Computer control is off. Nothing is clicked, typed, captured from the screen or run on this machine, and the other switches add nothing until it is on. ${camera}`;
   }
   if (permissions.destructiveAlwaysConfirm) {
     return "Computer control is on. Undoable actions run, destructive ones ask first, and irreversible ones always ask.";

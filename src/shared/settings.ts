@@ -224,7 +224,10 @@ export function defaultSettings(): Settings {
     },
     avatar: { enabled: false, modelFile: null, scale: 1, opacity: 1, monitor: null },
     // On by default (GR-011): continuity is the product promise, so storage is opt-out, not
-    // opt-in. A document that already carries an explicit `false` keeps it.
+    // opt-in. An explicit `false` is honoured, with one recorded exception (SP-5 R-005 / GR-012):
+    // a document whose `memory` section is exactly the old shipped `{"enabled": false}` is
+    // migrated to `true` once, in Rust, before the sidecar starts — so it must not read here as a
+    // choice the person made.
     memory: { enabled: true },
     skills: { allowTrustedSilent: false },
     permissions: {

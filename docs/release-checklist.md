@@ -1,0 +1,309 @@
+# Release checklist — `Allice` 0.1.0 (first release)
+
+Owner: tester (SP-8 node 6.3). This file **is** the artefact: it is the checklist that was executed,
+with the evidence for every step pasted into its own slot. Every number below was produced by this
+run on the final tree at `D:\Desarrollo\Repos\allice_project` on 2026-10-30, local time zone SA
+Pacific (UTC−5). Where a step is not green, it says so and the ship line is answered accordingly.
+
+- **Release version:** `0.1.0` — the first release; the product already carries it, so this run
+  **verified** the three manifests agree and did not bump anything (the brief's version decision).
+- **Operator:** SP-8 node 6.3 tester agent (DeepSeek V4.1 Flash), unattended session.
+- **Machine:** Windows 10 Pro 10.0.19045 · Ryzen 5 3400G / RTX 3060 · mic `MME::Microphone (2- GENERAL WEBCAM)`.
+- **Working tree:** `main` at `0d37bee` **plus the uncommitted SP-8 branch** (107 changed entries, 75
+  files, +13 139/−970). **This is the tree the installer was built from** — and the reason step 9 is
+  BLOCKED rather than done.
+
+---
+
+## 1. Version consistency — PASS
+
+```text
+package.json:3            "version": "0.1.0"
+src-tauri/Cargo.toml:3    version = "0.1.0"
+src-tauri/tauri.conf.json:4  "version": "0.1.0"
+```
+
+- All three agree on **`0.1.0`**; no file was edited.
+- The installer's own filename carries it: `Allice_0.1.0_x64-setup.exe` (step 4).
+- `/health` from the installed sidecar reports `"version": "0.1.0"`; the Diagnostics page draws
+  `allice-core 0.1.0 · pid 9168 · port 50196` (step 8).
+
+## 2. Dependency pass closed (branch 7) — PASS, by record
+
+Quoted from `.aiw/research/dependency-map-2026-10.md` and
+`.aiw/research/dependency-alerts-2026-10.md`; not re-derived here.
+
+| what                                 | record                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Counts (map §1)                      | `uv.lock` **119** `[[package]]` blocks (117 names, 108 installed), `Cargo.lock` **508** crates, `package.json` **5 runtime + 7 dev**, `pnpm-lock.yaml` 129 entries, `core/.python-version` **3.13**                                                                                                                                                                                                                                                                   |
+| Do-not-bump list (map §9)            | `@jannchie/pixi-live2d-display` 1.4.0, `pixi.js` 8.22.0, the `tauri` 2.x family, `windows-sys` 0.61.2, `onnxruntime-gpu` 1.26.0 (`<1.27`), the cu12 pair, `pydantic-ai-slim ==2.61.0`, the `exclude-dependencies` guard, Python 3.13 — all unchanged                                                                                                                                                                                                                  |
+| Net armed, still **no CI** (map §14) | `.github/dependabot.yml` (3 `updates:` entries: npm `/`, cargo `/src-tauri`, uv `/core`), `SECURITY.md`, `CODEOWNERS`; `.github/workflows/` **does not exist** (`Test-Path` → False), so every bump's evidence is a pasted transcript, never a PR check                                                                                                                                                                                                               |
+| Batches landed (map §15/§16)         | `a8875fa` cargo leaves, `e663449` cargo runtime, `6aee636` uv dev, `e69169c` uv runtime, `0d37bee` uv native; §15 records batches 1–2 **held** at the 7-day release-age window and the `tauri` 2.x lockstep, §16 records the four `uv` commits and the native hold table                                                                                                                                                                                              |
+| Alerts (alerts §6, sign-off)         | **28 rows**: **1 open** (the GitHub moderate advisory, not identifiable from the tree), **5 unreachable** (`glib` 0.18.5 moderate; `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive` unmaintained — all cross-platform-only, `cargo tree -i` prints nothing for the host target), **5 held** (`@biomejs/biome` 2.6.4, `@types/node` 26.6.6, `tauri-plugin-single-instance` 2.5.5, `rustix`, `wasm-bindgen-futures`, each with its gate), **17 patched** |
+
+**What "closed" means here.** It means GR-010's condition, quoted verbatim in the record:
+
+> so the success condition is "every alert is patched, or documented as unreachable or deliberately
+> held with a reason and a gate", never "zero alerts".
+
+It does **not** mean zero alerts. One row is still open and is **not** resolved by this checklist:
+the repository owner (`@lsandoval0000`, `.github/CODEOWNERS`) must open the GitHub **Security tab →
+Dependabot alerts** and name that advisory's package/ecosystem/version. Measured today:
+`pnpm audit --json` → 0 advisories over 129 deps; OSV over `uv.lock` → 0; OSV over `Cargo.lock` → 6
+records over 5 crates (the five unreachable rows above). `cargo audit` is not installed.
+
+## 3. Full gates on the final tree — PASS
+
+Re-run in this pass, not quoted:
+
+| layer     | command                                                                 | result                                                                              |
+| --------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| root      | `pnpm biome check .`                                                    | **Checked 101 files. No fixes applied.** (exit 0)                                   |
+| root      | `pnpm exec tsc --noEmit`                                                | exit **0**, no output                                                               |
+| root      | `pnpm test`                                                             | **32 files passed / 588 tests passed** (10.81 s)                                    |
+| core      | `uv run ruff check .`                                                   | **All checks passed!**                                                              |
+| core      | `uv run mypy .`                                                         | **Success: no issues found in 150 source files**                                    |
+| core      | `uv run pytest -q`                                                      | **1524 passed, 15 deselected** in 74.17 s                                           |
+| core      | `uv run pytest -q -m notepad`                                           | **6 passed, 1533 deselected** in 33.61 s (probe file on the Desktop, removed after) |
+| core      | `uv run pytest -q -m gpu` (`ALLICE_MODELS_DIR=%APPDATA%\Allice\models`) | **5 passed, 1534 deselected** in 29.49 s                                            |
+| src-tauri | `cargo fmt --check`                                                     | exit **0**, no diff                                                                 |
+| src-tauri | `cargo clippy --all-targets -- -D warnings`                             | `Finished dev profile … in 0.93s`, exit **0**                                       |
+| src-tauri | `cargo test`                                                            | **128 passed; 0 failed**                                                            |
+
+Two preconditions are real and were honoured, not bypassed: `-m notepad` needs a file in the
+Desktop folder (with only `desktop.ini` the 6th test fails on "No items match your search"), and
+`-m gpu` needs `ALLICE_MODELS_DIR` because the suite's autouse fixture points `ALLICE_DATA_DIR` at
+`tmp_path` (`map §16`). Both are documented in the README's gate table.
+
+## 4. `pnpm bundle` — PASS, new artifact
+
+```text
+pnpm bundle  (sidecar:build + tauri build)            exit 0 in 7 m 30 s
+  sidecar bundle ready: core\dist-sidecar\allice-core\allice-core.exe (1,047 files, 0.43 GB)
+  skill sandbox:       core\dist-sidecar\allice-core\allice-sandbox.exe (8.0 MB, onefile)
+  CPU shape (R-020):   no nvidia tree and no onnxruntime CUDA provider
+  tauri:               Finished `release` profile in 1m 21s
+  makensis:            Finished 1 bundle (152.42 MiB)
+```
+
+| field       | value                                                                  |
+| ----------- | ---------------------------------------------------------------------- |
+| path        | `src-tauri\target\release\bundle\nsis\Allice_0.1.0_x64-setup.exe`      |
+| **size**    | **159 827 390 B** (152.42 MiB)                                         |
+| **SHA-256** | **`130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115`** |
+| built       | 2026-10-30 16:48:59                                                    |
+
+This is a **third distinct hash**: the 8.6 artifact was `159 822 791 B` /
+`38E9611D…C94E99D` and the 8.6b artifact `159 833 973 B` / `19A0098A…AA57EF`. It is **not**
+identical to `19A0098A…`, so the source change (the confirm-window lifecycle) did land in the
+artifact; the size delta against 8.6b is −6 583 B and against 8.6 +4 599 B, consistent with the
+`confirm.ts` rewrite and the `sandbox.py`/`gate.py` edits it ships.
+
+## 5. Clean-profile install re-run (4.4's method) — PASS
+
+| step                              | evidence                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| non-elevated install              | `admin=False` for the launching shell; `setup.exe /S` → **exit 0 in 21 s**                                                                                                                                                                                                                                                                                                                                        |
+| install tree                      | `%LOCALAPPDATA%\Allice` → **1050 files / 489 117 747 B**; `allice.exe` 29 869 056 B, `sidecar\allice-core.exe` 28 393 146 B, `sidecar\allice-sandbox.exe` 8 437 285 B                                                                                                                                                                                                                                             |
+| shortcuts/registry                | `Allice.lnk` in the Start menu; `HKCU\…\Uninstall\Allice` present                                                                                                                                                                                                                                                                                                                                                 |
+| launch                            | installed `allice.exe` with `PATH=C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0`, `ALLICE_DATA_DIR=%TEMP%\opencode\sp8_63\home` (empty of `settings.json`), `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`; `/health` `{ok:true, version 0.1.0, models: mimo-v2.6-flash ×3}`                                                           |
+| **first launch opens the wizard** | CDP targets right after launch: `Allice Setup` / `http://tauri.localhost/wizard.html` **and** the hidden chat. Screenshot `docs/e2e-evidence/raw/sp8-6.3-wizard-open.png`                                                                                                                                                                                                                                         |
+| **finishing it reveals the chat** | every step was walked with `Skip this step` (for the four call steps) + `Continue`; `Finish setup` wrote `settings.json` (**896 B**) and the wizard window closed itself — the CDP eval died mid-return with the window, which is the close. Only the chat target remained, `visibilityState:"visible"`, `#chat-composer` present and non-zero, body: "No messages yet. Say hello…" (`sp8-6.3-chat-revealed.png`) |
+| real chat turn                    | 16:50:39 `reply.start model:mimo-v2.6-flash` → streamed `reply.delta` → `reply.done` 16:50:45, footer "¡Hola! Soy Allice, tu compañera de escritorio…", mood `happy`                                                                                                                                                                                                                                              |
+| avatar                            | not part of node 6.3 and left off in this home (`avatar.enabled:false`); 4.4's PASS stands as the record for it                                                                                                                                                                                                                                                                                                   |
+| voice turn                        | in step 6                                                                                                                                                                                                                                                                                                                                                                                                         |
+| memory across restart             | not part of node 6.3; 8.6's scenario-5 PASS stands as the record                                                                                                                                                                                                                                                                                                                                                  |
+
+Honest limits: this is the **same-user** clean-profile run 4.4 recorded (no second Windows account
+was created), and the isolated home is `ALLICE_DATA_DIR`, so the real `%APPDATA%\Allice` was never
+written (step 10 hashes it).
+
+## 6. E2E green — PASS (record + one live confirmation)
+
+The five scenario verdicts stand as `docs/e2e-runbook.md` records them; they were **not** re-run:
+
+| scenario                                         | verdict in the runbook                                                                                                                                                                                                |
+| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 · a spoken turn, start to spoken reply         | **PASS** (§4): PTT, tray and VAD paths; 10/10 `reply.start` named `mimo-v2.6-flash`; counters 12 ok / 2 failed / 0 barged-in / 1 cancelled                                                                            |
+| 2 · one task, three applications                 | **PASS** (§5) on the rebuilt installer: attempt B `task.done {"ok":true,"steps":33}` with **5 charged** actions; attempt A recorded beside it (`step budget exhausted after 12 steps`) and the 8.1 fingerprint absent |
+| 3 · proposal, reviewed, accepted, restarted, run | **PASS** (§6): accept 422 on a blocking dry run, promote 409, the 3.3 artefact quarantined and refusing to run                                                                                                        |
+| 4 · "what do you see?"                           | **PASS (smoke only)** (§7): `/vision/status` on the installed build                                                                                                                                                   |
+| 5 · memory across a restart                      | **PASS** (§8): Spanish rows, same ids after tray Quit + relaunch, recall on `mimo-v2.6-flash`                                                                                                                         |
+
+One live confirmation on **this** artifact that nothing regressed (both through the app's own path):
+
+- **Chat turn** — 16:50:39–16:50:45, served by **`mimo-v2.6-flash`** (event + footer agree).
+- **Voice turn** — acoustic injection, disclosed: `q1.wav` (a pre-recorded question, SAPI voice) was
+  played to `Speakers (USB AUDIO)` while the app captured `MME::Microphone (2- GENERAL WEBCAM)`; no
+  person spoke. Result: `voice.state listening 16:57:14 → thinking 16:57:17 → speaking 16:58:18 →
+  idle 16:58:26`; `transcript.final "What is a pendulum in one sentence?"` (16:58:15.140);
+  `reply.start model:mimo-v2.6-flash` (16:58:15.822); `tts.start voice:af_heart` (16:58:20.702) →
+  `tts.end` (16:58:26.231). Latency record: `status:"ok"`, `stt_ms 58 003`, `llm_first_ms 2 794.9`,
+  `total_ms 64 340.5` — **on CPU STT** (`sttDevice:"cpu"`, `whisper medium int8 on cpu (CPU fallback:
+  degraded)`) because this isolated home carries no CUDA payload; GR-005's 3 600 ms gate is not
+  re-measured here and its 8.6 record (p95 5 016 ms on `cuda/int8`) still stands as NOT MET. Three
+  `failed "no speech recognised"` records in the same session are room-noise VAD bursts (STT-side,
+  unchanged from 8.6's issue 5).
+
+## 7. The last unverified change — confirm-window lifecycle, witnessed live twice — PASS
+
+Fixture (no repo file touched): `%TEMP%\opencode\sp8_63\home\skills\delete-a-note` — `SKILL.md`
+declaring `capabilities: [fs.delete]`, `allowed_paths: [<home>/fixture]`, `entry:
+scripts/delete_note.py`; a second skill `delete-a-note-two` (same capability, `victim2.txt`) so two
+runs can overlap. Trust was walked through the live route: `draft` (scan) → `reviewed` → `trusted`
+(HTTP 200 twice). `permissions.destructiveAlwaysConfirm: true`, so every `fs.delete` asks.
+
+### (i) An unanswered confirmation expires and the window closes itself
+
+Two independent samples, because the first one's DOM read landed before the page's own poll.
+
+|                       | sample 1                                                                                                                                                                                                                  | sample 2 (instrumented)                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| run                   | `skill-delete-a-note-040e5527`                                                                                                                                                                                            | `skill-delete-a-note-cac4c41b`                                                                                               |
+| `requestId`           | `292a5186f38644e9a4890eddf111a622`                                                                                                                                                                                        | `042661ba3b154cfdac37042f03961e5a`                                                                                           |
+| request raised        | 16:51:50.645 (`expiresAt` −90 s = creation)                                                                                                                                                                               | epoch 1793397284.214                                                                                                         |
+| **queue empties**     | **16:53:20.582** (`GET /control/pending` → `requests: []`)                                                                                                                                                                | **16:56:14.372**                                                                                                             |
+| `permission.resolved` | 16:53:20.663 `decision:"timeout"`                                                                                                                                                                                         | 16:56:14.214 (audit row)                                                                                                     |
+| **window disappears** | **16:53:21.218** → **636 ms** after the queue emptied                                                                                                                                                                     | gone by +2 s (target list has no `confirm.html`)                                                                             |
+| **both answers dead** | not sampled before close (DOM at +0.5 s still read enabled — the page's poll had not fired yet)                                                                                                                           | **`approveDisabled:true, denyDisabled:true`** with the latch sentence, recorded **0.24 s after expiry** and before the close |
+| audit row             | `decision:"timeout"`, `outcome:"denied"`, detail `"fs.delete path=victim.txt — no answer arrived within 90 s, so the confirmation expired without an answer"`                                                             | same shape, same sentence                                                                                                    |
+| the run's own error   | `task.error "SkillCallDenied: fs.delete was refused: the user did not approve this action"` after **90.4 s** — the sandbox's **120 s** bound outlived the 90 s gate window, so no `the skill did not finish within 120 s` | same                                                                                                                         |
+| victim                | `home\fixture\victim.txt` still 11 B                                                                                                                                                                                      | still 11 B                                                                                                                   |
+
+Sample 2's observer record (`localStorage`, read back from the chat page — same origin):
+
+```json
+[
+  {
+    "t": 1793397286203,
+    "a": false,
+    "d": false,
+    "status": "",
+    "task": "skill-delete-a-note-cac4c41b"
+  },
+  {
+    "t": 1793397374454,
+    "a": true,
+    "d": true,
+    "status": "This request is no longer waiting for an answer — nothing is left to answer.",
+    "task": "skill-delete-a-note-cac4c41b"
+  }
+]
+```
+
+### (ii) With a window open, the page adopts the newer request and the click answers **that** id
+
+1. `POST /skills/delete-a-note/run` → `skill-delete-a-note-0a4cfcd1`, request
+   `09fc8cb7ec704edf9356af83e5d34261`, window drawn (`fs.delete path=victim.txt`, both answers live).
+2. `POST /skills/delete-a-note-two/run` **while that window is open** → `skill-delete-a-note-two-60a719c8`,
+   request `82130d1c3040479dad854bf01d3a288f`. The queue now holds both.
+3. `POST /control/requests/09fc8cb7…` (answered elsewhere, standing in for an expiry) → `200
+   {"decision":"denied","resolved":true}`; the queue holds only B.
+4. The **same window** (no new `confirm.html` target was created) redrew for B within one poll:
+   `confirm task: skill-delete-a-note-two-60a719c8`, summary `fs.delete path=victim2.txt`, both
+   answers live. Observer: card swapped at `t=1793397265703` from `…-0a4cfcd1` to `…-60a719c8`.
+5. A **real CDP mouse click** on Deny at `(406.5, 250.75)`.
+
+Result: `GET /control/pending` → empty; the window closed; the audit row written by the click is
+
+```json
+{
+  "ts": "2026-10-30T21:54:33.949Z",
+  "taskId": "skill-delete-a-note-two-60a719c8",
+  "step": 1,
+  "tool": "fs.delete",
+  "capabilities": ["fs.delete"],
+  "decision": "denied",
+  "args": { "path": "victim2.txt" },
+  "outcome": "denied",
+  "detail": "fs.delete path=victim2.txt",
+  "durationMs": null
+}
+```
+
+i.e. the click answered **B** (`victim2.txt`), not the stale `09fc8cb7…` A2 (whose own row, written
+by the out-of-band POST, is `…0a4cfcd1 … args victim.txt` at 21:54:24.796). A stale post would have
+404'd and left B waiting; B did not stay. `victim.txt` and `victim2.txt` are both intact.
+
+Note on the first, discarded attempt: a second run of the **same** skill is refused by the runner
+("`delete-a-note` is already running … wait for that run to finish"), so the second request has to
+come from a second skill — that is why `delete-a-note-two` exists. That refusal is not a
+confirm-window defect and is recorded rather than worked around.
+
+## 8. Diagnostics exported — PASS
+
+Settings → Diagnostics (7th tab), a real click on `[data-tab="diagnostics"]`:
+
+- **"Copy diagnostics"** (real click) put **4 197 characters** of JSON on the Windows clipboard
+  (`Get-Clipboard`), which parsed. Trimmed excerpt (`sp8-6.3-diagnostics-clipboard.json`):
+
+```json
+{"sidecar":{"version":"0.1.0","pid":9168,"port":50196},
+ "voice":{"state":"ready","detail":"voice: listening on MME::Microphone (2- GENERAL WEBCAM); whisper medium int8 on cpu (CPU fallback: degraded)",
+          "facts":{"sttDevice":"cpu","sttModel":"medium","ttsModel":"82m","ttsVoice":"af_heart","capture":"running"}},
+ "memory":{"state":"ready","facts":{"enabled":"true","facts":"0","episodes":"1","messages":"4","model":"BAAI/bge-small-en-v1.5","extractor":"true"}},
+ "control":{"state":"ready","facts":{"enabled":"true","uia":"available","plannerModel":"mimo-v2.6-flash","pending":"0"}},
+ "vision":{"state":"off","detail":"the webcam is switched off in Settings"},
+ "models":{"chat":"mimo-v2.6-flash","vision":"mimo-v2.6-flash","utility":"mimo-v2.6-flash"},
+ "gpu":{"available":true,"name":"NVIDIA GeForce RTX 3060","totalMb":12288,"usedMb":858,"detail":"nvidia-smi answered in 77 ms"},
+ "endpoint":{"state":"unknown","url":"https://opencode.ai/inference/go/v1/models","status":null},
+ "errors":[ 9 records ]}
+```
+
+The rendered page agreed: "allice-core 0.1.0 · pid 9168 · port 50196", `sttDevice: cpu`, `facts: 0`,
+GPU 858/12288 MB, "9 of 9 shown" warnings, and the error ring's own entries (the CUDA fallback
+warnings and the sandbox launcher-pid notices) — `sp8-6.3-diagnostics.png`.
+- **The Startup toggle reads the registry truthfully.** Before any click, with no
+  `HKCU\…\Run\Allice` value, the box was **unchecked** and said "Allice does not start with Windows.
+  Turn this on to start her when you sign in." A real click wrote the value —
+  `"C:\Users\Luis\AppData\Local\Allice\allice.exe"` (quoted, read back from the registry) — the box
+  went checked and printed the same path. A second click removed the value, the box went unchecked
+  and the sentence returned. The control was **enabled** (release build, so the debug-only "disabled
+  with a reason" state does not apply), and it was left **off**.
+
+## 9. `git tag` — **BLOCKED: no tag was created**
+
+```text
+HEAD   = 0d37bee  "chore(deps): bump hf-xet in the native batch, and measure the CUDA stack at its ceiling"
+branch = main
+git status --porcelain → 107 entries  (75 files changed, +13 139 / −970)
+git tag --list → (empty)
+```
+
+The artifact in step 4 was built from the **working tree**, and that tree is not `0d37bee`:
+`src/pages/confirm/confirm.ts`, `core/allice_core/skills/sandbox.py` (`DEFAULT_TIMEOUT_S` 60 → 120),
+`core/allice_core/control/gate.py`, `README.md`, `docs/e2e-runbook.md` and the whole 8.1–8.5 branch
+are uncommitted. A `git tag v0.1.0` today would tag a commit that does **not** contain the code the
+installer shipped — the tag would be false. The brief forbids committing source changes here, so the
+tag step stops and reports:
+
+- **What would unblock it:** the orchestrator (or whoever owns the commits) commits the SP-8 branch,
+  then a tag can be created with:
+  `git tag -a v0.1.0 -m "Allice 0.1.0 — artifact sha256 130E0A13…DD4115; gates: pytest 1524 / vitest 588 / cargo 128"`.
+- **No tag exists** (`git tag --list` is empty), so nothing downstream may assume one.
+
+## 10. Cleanup — PASS
+
+| item               | result                                                                                                                                                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| uninstall          | `uninstall.exe /S` non-elevated → **exit 0 in 2 s**; install dir, `Allice.lnk` and the `Uninstall\Allice` key all gone                                                                                                                                       |
+| autostart          | `HKCU\…\Run\Allice` **absent** (toggled on then off in step 8; verified empty)                                                                                                                                                                               |
+| processes          | `Get-Process allice*` → **0**                                                                                                                                                                                                                                |
+| `%APPDATA%\Allice` | **byte-identical**: 49 files / **4 540 029 571 B** before and after, aggregate SHA-256 **`751B5058311523C6ABF1EB810B8A3A47CF36CB7E3E4B7CC855E225301B1CBBBF`**, `Compare-Object` → **0 differing lines**                                                      |
+| fixtures           | `home\skills\delete-a-note`, `home\skills\delete-a-note-two` and `home\fixture\` were inside the isolated home; the `models` **junction was deleted before the directory** (so the real cache was never traversed) and `%TEMP%\opencode\sp8_63\home` is gone |
+| Desktop            | the `-m notepad` probe file was removed (`Desktop` holds `desktop.ini` only)                                                                                                                                                                                 |
+| evidence kept      | `docs/e2e-evidence/raw/sp8-6.3-*` (15 files: events, audit rows, confirm timeline/observer/DOM/screenshot, diagnostics JSON + PNG, autostart states, wizard and chat screenshots, bundle log)                                                                |
+
+## Ship?
+
+**All ten checks pass except the tag**, which is blocked by an uncommitted working tree, not by a
+red gate. As a _release candidate_ this build is green; as a _tagged release_ it is not yet
+shippable, because the tag would name a commit that does not contain it.
+
+- **Artifact:** `Allice_0.1.0_x64-setup.exe`, **159 827 390 B**, sha256
+  **`130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115`**, built 2026-10-30 16:48:59.
+- **Gates it shipped with:** biome 101 files clean · tsc 0 · **vitest 588 / 32 files** · ruff clean ·
+  mypy 150 files · **pytest 1524 passed / 15 deselected** · `-m notepad` **6** · `-m gpu` **5** ·
+  cargo fmt/clippy clean · **cargo test 128**.
+- **Version:** 0.1.0 in `package.json`, `Cargo.toml` and `tauri.conf.json`; installer name carries it.
+- **Tag:** **none** — `v0.1.0` is blocked until the SP-8 tree is committed (step 9).

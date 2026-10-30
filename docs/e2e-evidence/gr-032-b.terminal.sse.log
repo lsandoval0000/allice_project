@@ -1,0 +1,7 @@
+: Trimmed capture for SP-8 node 2.1 - NOT a raw GET /events dump.
+: The raw capture of the GR-032 fifth attempt was not saved. This file carries the one frame
+: GR-032 quotes verbatim - "(b) task.done {"ok":true,"steps":23}" - with the taskId the audit
+: rows of that same run carry (gr-032-b.rows.jsonl). See README.md in this directory.
+event: task.done
+data: {"taskId":"c47a6f7a8c3b4bd0a4c58e83426f479e","ok":true,"steps":23}
+

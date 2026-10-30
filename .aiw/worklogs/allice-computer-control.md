@@ -4024,3 +4024,300 @@ subject was the rule GR-023 reverses; the 20-refusal test covers what replaced i
   inside 10 charges and (g) reaches `app.launch("calculadora")` at 11; both refusals per plan cost
   nothing and appear as `decisions: allow+denied` pairs with no `budget` row; no Explorer tree line
   offers a `(0,0,0,0)` `Desktop` item, and `summary` says "1 zero-area item hidden".
+
+## [2026-10-29 13:50] builder — 5.1: a failed call is free, with its own ceiling (GR-031)
+- Sub-plan: SP-6 (allice-computer-control)
+- Status: DONE
+- Summary: A call whose tool answered `status="error"` no longer spends an action, exactly as
+  `denied` does since GR-023; the anti-loop guarantee that freedom gives up is a new per-task
+  ceiling, `MAX_TASK_ERRORS = 6`, which ends the task with its own `budget` audit row and a
+  `task.error` naming the repeated tool. `MAX_TASK_STEPS` (12) and `MAX_TASK_REFUSALS` (6) are
+  untouched, and only the code half of the fifth attempt was built — no live scenario was run.
+- Files touched: `core/allice_core/control/planner.py` (charge predicate split into
+  `_charged` pre-gate + `_spent` post-call, `_FREE_OUTCOMES = {"denied","error"}`,
+  `MAX_TASK_ERRORS`, `ErrorBudgetExceeded`, `StepCounter.errors`, `_count_error`, `run_task` catch,
+  module/constant/exception docstrings); `core/tests/control/test_planner.py` (5 new tests + a
+  `_mixed_registry` helper). Nothing else: no `uia.py`, no `registry.py`, no gate, no prompt, no
+  constant changed, no plan checkbox, no commit.
+- Decisions: (1) **The free set is `{denied, error}` and nothing else** — `timeout`, `aborted` and
+  `unavailable` stay charged, because a call that timed out may well have acted; that is the
+  narrowest reading of GR-031 and it is asserted (`test_a_mutating_call_that_timed_out_is_still_charged`).
+  (2) **The charge is decided by the outcome, not by the earlier decision** — `budgeted` is still the
+  pre-gate "would this cost an action?" check, but the increment now goes through `_spent(spec, args,
+  observation)`, which composes the capability rule with the observation's status, so a failure
+  cannot spend budget through the gate's `allow`. (3) **The ceiling mirrors the refusal's exactly** —
+  same `budget` row shape (`decision="budget"`, `outcome="budget"`, step = the failing call's own),
+  same detail template, `StepCounter.errors` beside `refusals`, raised *after* that call's own
+  `outcome="error"` row so the trail shows the failure that bought the stop. (4) **Six, not three** —
+  a legitimate plan fails more often than it is refused (try a locator, miss, re-read the tree; the
+  measured runs spend 1-2 on invented `ListItem` names alone), and six still bounds a spin.
+- Issues: (1) **A failure that happened *after* partial action cannot be distinguished from one that
+  did nothing.** `Observation` carries no effect marker, and `registry.py` is out of this change's
+  scope, so `input.type_text` mid-keystroke, `uia.set_text`'s `type_keys` fallback, `fs.write` on a
+  full disk and a UIA `click_input` that raises after the mouse moved are all free here. The
+  narrowest honest rule available is the one shipped: only the outcome the measurement named
+  (`error`) is free, every other outcome keeps its charge, and `MAX_TASK_ERRORS` bounds how many
+  such calls one task can collect — recorded verbatim in `_spent`'s docstring. (2) The
+  `MAX_TASK_STEPS` docstring's old claim that both measured plans fit at 12 was wrong for (g)
+  (GR-024: freeing its one failed click still leaves `app.launch("calculadora")` as the 13th
+  action); the comment now states the measured arithmetic — (b) fits at 10/12, (g) does not — and
+  the constant is deliberately left at 12, because raising it is the tester's measurement per
+  GR-031 (3). (3) No existing test pinned "every non-read-only call is charged", so nothing had to be
+  amended for GR-031; the pre-existing measured-plan replays (`actions == 10` / `== 11`) still hold
+  unchanged because their stubs all succeed.
+- Evidence — the probe the fifth attempt rests on (unit-level, `run_task` with the real gate, audit
+  and observation policy; 3 failing `uia.click` calls + 12 real `input.hotkey` actions, 15 calls):
+  `plan_calls=15`, `counted_steps=15`, `charged_actions=12`, `failures=3`, `refusals=0`,
+  `outcome=TaskOutcome(ok=True)`, `last_event=task.done ok=True`, `budget_rows=0`,
+  `error_outcome_rows=3`. The failing calls are numbered, audited and announced, and absent from the
+  charged count.
+- Gates (this entry): `cd core && uv run ruff check .` → `All checks passed!`, exit 0 ·
+  `uv run mypy .` → `Success: no issues found in 139 source files`, exit 0 · `uv run pytest -q` →
+  **1380 passed, 14 deselected in 71.29s**, exit 0 (baseline 1375 + 5 new) ·
+  `uv run pytest -q -m notepad` → **6 passed, 1388 deselected**, exit 0 ·
+  root `pnpm biome check .` → 90 files, no fixes, exit 0 · `pnpm typecheck` → clean, exit 0 ·
+  `pnpm test` → **492 passed / 30 files**, exit 0 · `cd src-tauri && cargo test` → **82 passed**, exit 0.
+- NEXT: tester owns the single fifth attempt — one run of 5.1(b) and one of 5.1(g), no workarounds.
+  Check in `audit.jsonl` that a failed `uia.click` row is `decision:"allow"` + `outcome:"error"`
+  **with no charge against the ceiling**, and that the charged count is re-measured rather than
+  assumed: (b) should now fit with its rename `enter` inside 12 actions; (g) still needs 13 by
+  GR-024's arithmetic, so if it is one short the only lever left is raising `MAX_TASK_STEPS` to the
+  smallest fit with one action of headroom (cap 20). A `failed 6 times without acting — stopping (the
+  last was <tool>)` row appearing in a legitimate run would mean `MAX_TASK_ERRORS` is too tight.
+
+
+## [2026-10-29 13:53] tester — 5.1 (b)+(g) fifth and final attempt (GR-031/R-014): **scripted before the run**
+
+- Sub-plan: SP-6 (allice-computer-control) — node **5.1 (b) and (g)** only, ONE attempt each, no
+  workaround, no ceiling change, no prompt edit mid-run (R-014). (a), (c)-(f) are not re-run; (a)'s
+  behaviour is only checked for "no code path changed" (see the regression note at the end).
+- Status: ~~IN PROGRESS~~ **PARTIAL — (b) PASS, (g) FAIL** — corrected 2026-10-29 14:12: the two
+  runs are done and measured below; the script block above was written before them and is left
+  intact as written.
+
+### Scripted before the run (exact prompts, prepared state, expected rows)
+
+| # | Scenario | Exact prompt text (Spanish, typed by a person into the composer) |
+|---|----------|------------------------------------------------------------------|
+| b | Explorer create + rename | `abre el explorador, crea una carpeta nueva en el escritorio llamada sp6_51_a y luego renómbrala a sp6_51_b` |
+| g | Three applications, one task | `abre el Bloc de notas, escribe 'hola' y guárdalo como tres_apps.txt en el escritorio; luego abre el explorador, crea una carpeta llamada sp6_51_g en el escritorio; y por último abre la calculadora` |
+
+**Prepared state (verified at 13:53, before launch):** no `sp6_51*` entry on the Desktop or the Public
+Desktop; no `tres_apps.txt`; no Notepad, Calculator or Explorer scenario window open; pointer parked at
+`(771,542)` — away from every screen corner, because pyautogui's failsafe stays ON (R-012). Settings
+document before the run: `804D3656…7D13`, **784 B** (the legacy trio document); backed up to
+`%TEMP%\sp6_51f_settings_backup.json`. `audit.jsonl` offset for this run: **533 lines / 157575 B** —
+only rows after that line are quoted below.
+
+**Expected audit rows (the arithmetic this attempt tests):** a call whose tool answered
+`status:"error"` must appear as `decision:"allow"`, `outcome:"error"`, still numbered as a `task.step`
+and still announced — and must **not** be counted against `MAX_TASK_STEPS`. Reads
+(`uia.read`/`uia.list_windows`/`screen.capture`/allowlisted `shell.run`) stay free; gate refusals and
+tool refusals stay free (`MAX_TASK_REFUSALS = 6`); `timeout`/`aborted`/`unavailable` stay charged. A
+sixth failure must produce one `decision:"budget"` row whose detail reads
+`failed 6 times without acting — stopping (the last was <tool>)`.
+
+**(b) pass condition:** the rename's `enter` lands at or before the 12th charged action and the task
+ends `task.done {ok:true}`; charged-vs-total and every `outcome:"error"` row are measured from this
+run's `audit.jsonl`, not assumed. SendInput fallback (`input.*`) is expected for the naming half; if
+UIA handles both halves the fallback is recorded as NOT needed rather than invented.
+
+**(g) pass condition:** `task.done {ok:true}` with **≥3 distinct application processes/windows**
+touched; the calculator launch must appear as `app.launch("calculadora")` (or `"calculator"`). If it
+stops, the stopping row is quoted verbatim and the app reached is named.
+
+### Environment — what was actually running (all `witnessed`)
+
+| Fact | Evidence |
+|------|----------|
+| App started as a person does | `pnpm tauri dev` from the repo root, `target\debug\allice.exe` (pid 16172), Vite on `:1420`, `cargo` finished in 0.85 s |
+| Sidecar is the working-tree code | `uv run python -m allice_core.main` with `core/` as cwd; `.venv\Lib\site-packages\_editable_impl_allice_core.pth` → `D:\Desarrollo\Repos\allice_project\core`, so `allice_core` resolves to the tree, not a copy |
+| The build carries this attempt's change | `planner.py` mtime **13:48:15**, sidecar pid 14016 started **13:54:11**; importing the same module with the same interpreter/cwd prints `file: …\core\allice_core\control\planner.py`, `MAX_TASK_STEPS=12`, `MAX_TASK_ERRORS=6`, `MAX_TASK_REFUSALS=6`, `_FREE_OUTCOMES=['denied','error']` |
+| Chat slot | `/health` → `{"chat":"mimo-v2.6-flash","vision":"mimo-v2.6-flash","utility":"mimo-v2.6-flash"}` after the app's own launch migration; `/control/status` → `planner:{slot:"chat",model:"mimo-v2.6-flash"}` |
+| Permissions | `permissions.computerControl` was `false` in the persisted document; the document was patched **programmatically** (only that key, `driven programmatically`) and `/control/status` flipped to `available:true` with no restart. `grounding` stayed off: `calls: 0` throughout, no vision request |
+| Pointer away from corners | parked at `(771,542)` before launch; every click this run landed inside the Allice window; no `input aborted by the mouse failsafe` row exists in either task |
+| Audit offset | **533 lines / 157575 B** before the first run; both tasks' rows are quoted from after that line only. After both runs: **608 lines / 180159 B** (**+75 lines**) |
+
+**One disclosed stage note, before any scenario ran:** the chat composer had read `/control/status`
+once at mount, while the permission was still off, and drew `computer control is switched off in
+Settings`. The first `Ctrl+Enter` therefore only re-read the status and started nothing (5.4 c's
+documented behaviour); the affordance then showed enabled with the draft intact, and the **second**
+`Ctrl+Enter` started the task. No task id, no `task.started` frame and no audit row existed at the
+first press — the single attempt for (b) began at the second. For (g) the composer was already
+enabled and **one** `Ctrl+Enter` started it.
+
+### (b) Explorer create + rename — **PASS** (`witnessed`, task `c47a6f7a8c3b4bd0a4c58e83426f479e`)
+
+`task.done` payload, verbatim from `/events`:
+
+```
+{"event":"task.done","taskId":"c47a6f7a8c3b4bd0a4c58e83426f479e","ok":true,"steps":23}
+```
+
+Panel: the `[task-panel]` group expands to `List "Steps"` with **23 `ListItem`s** and the footer
+`Done — 23 steps`; the collapsed header reads `23 steps`. First rows, verbatim from the panel's UIA
+tree: `1 · app.launch · name=explorer · ok`, `4 · uia.click · window=File Explorer control=Desktop ·
+error…`, `21 · input.hotkey · keys=['enter'] · ok`.
+
+**Charged vs total (measured with the shipped `planner._spent`, from this run's 46 audit rows):**
+**23 calls, 11 charged, 12 free** — 2 `outcome:"error"` rows, 1 tool refusal (`denied`), 9 free reads.
+No `budget` row, no refusal-ceiling row, no `decision:"budget"` anywhere.
+
+| # | call | outcome | charge |
+|---|------|---------|--------|
+| 1 | `app.launch("explorer")` | ok — `started explorer.exe (pid 12596)` | **1** |
+| 2 | `uia.list_windows()` | ok — 13 windows | free (read) |
+| 3 | `uia.read_tree("File Explorer")` | ok — 199 lines, `(1 zero-area item hidden)` | free (read) |
+| 4 | **`uia.click("File Explorer","Desktop")`** | **error** — zero-area `(0,0,0,0)` refusal | **free (error)** |
+| 5 | `uia.read_tree("File Explorer")` | ok | free (read) |
+| 6 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** by the allowlist | **free (denied)** |
+| 7 | `input.hotkey(["ctrl","l"])` | ok | **2** |
+| 8 | `input.type_text(<21 chars>)` | ok | **3** |
+| 9 | `input.hotkey(["enter"])` | ok | **4** |
+| 10 | `input.hotkey(["ctrl","shift","n"])` | ok — folder created | **5** |
+| 11 | `input.type_text("sp6_51_a")` | ok — 8 chars | **6** |
+| 12 | `input.hotkey(["enter"])` | ok | **7** |
+| 13 | `uia.read_tree("File Explorer")` | **error** — `no window or dialog matches 'File Explorer'…` | **free (error)** |
+| 14 | `uia.list_windows()` | ok | free (read) |
+| 15 | `uia.read_tree("Desktop")` | ok — 74 lines | free (read) |
+| 16 | `shell.run('Test-Path "$env:USERPROFILE\Desktop\sp6_51_a"')` | ok — 6 chars → `True` | free (read-only shell) |
+| 17 | `uia.read_tree("Desktop")` | ok | free (read) |
+| 18 | `uia.click("Desktop","sp6_51_a")` | ok — `clicked "sp6_51_a" in "Desktop"` | **8** |
+| 19 | `input.hotkey(["f2"])` | ok | **9** |
+| 20 | `input.type_text("sp6_51_b")` | ok — 8 chars | **10** |
+| 21 | **`input.hotkey(["enter"])`** | ok — rename committed | **11 of 12** |
+| 22 | `shell.run('Test-Path …\Desktop\sp6_51_b')` | ok — 6 chars → `True` | free (read-only shell) |
+| 23 | `shell.run('Test-Path …\Desktop\sp6_51_a')` | ok — 7 chars → `False` | free (read-only shell) |
+
+**The two `outcome:"error"` rows, verbatim** (both `decision:"allow"`, both announced as panel rows,
+neither charged):
+
+```
+{"step":4,"tool":"uia.click","capabilities":["uia.act"],"decision":"allow","args":{"window":"File Explorer","control":"Desktop"},"outcome":"error","detail":"\"Desktop\" reports an empty rectangle at (0,0) with size 0x0: nothing was clicked, because aiming at a zero-area control moves the pointer to the corner of the screen and can trip the mouse failsafe","durationMs":1289.2}
+{"step":13,"tool":"uia.read_tree","capabilities":["uia.read"],"decision":"allow","args":{"window":"File Explorer"},"outcome":"error","detail":"no window or dialog matches 'File Explorer': searched 13 top-level window(s) and the dialogs inside them; call uia.list_windows for the titles that are actually open","durationMs":1538.4}
+```
+
+**The rename's `enter` landed inside 12:** step 21 is the **11th** charged action, one action of
+headroom. Proof of the effect on disk, read after the task: `Desktop\sp6_51_b` exists (directory,
+13:58:25) and `Desktop\sp6_51_a` does not (`Test-Path` → `False`, and `Get-ChildItem` lists only
+`sp6_51_b`). UIA did the *selection* (`uia.click` on the item); **SendInput was needed and is visible
+in the panel** for the create (`ctrl+shift+n`), the name, the rename (`f2` + `type_text` + `enter`) —
+the fallback was exercised, not invented.
+
+**Counterfactual, same rows under GR-023's rule** (errors charged): 12 charges, the last being step
+21 — i.e. exactly the ceiling, zero headroom. GR-024's fourth pass died because its model also
+attempted an invented `ListItem "sp6_51_a"` click (a third charged error), which this run's plan did
+not contain. So the pass is **11/12 by measurement**, not by the 12−2=10 prediction.
+
+### (g) Three applications — **FAIL** (`witnessed`, task `14052c4d790046dca5e8e05d9147aee1`)
+
+It reached **one** application — **Notepad** (pid 10984) — and stopped at **step 15**, where the
+**sidecar process disappeared mid-call** and the app's supervisor restarted it. There is no
+`task.done` and no `task.error`: the task simply has no terminal event.
+
+**Charged vs total at the moment it died:** **15 calls, 3 charged, 11 free** (2 `outcome:"error"`
+rows free, 2 tool refusals free, 7 reads/free shell) — plus **step 15 in flight with no outcome row**.
+
+| # | call | outcome | charge |
+|---|------|---------|--------|
+| 1 | `uia.list_windows()` | ok — 12 windows | free (read) |
+| 2 | `app.launch("bloc de notas")` | ok — `started notepad.exe (pid 10984)` | **1** |
+| 3 | `uia.read_tree("Bloc de notas")` | **error** — `no window or dialog matches ' Bloc de notas'…` | free (error) |
+| 4 | `uia.list_windows()` | ok — 13 windows | free (read) |
+| 5 | `uia.read_tree("Untitled - Notepad")` | ok — 27 lines | free (read) |
+| 6 | `uia.set_text(…,"Text Editor","hola")` | ok — `wrote 4 character(s) … via set_edit_text` | **2** |
+| 7 | `input.hotkey(["ctrl","s"])` | ok | **3** |
+| 8 | `uia.list_windows()` | ok | free (read) |
+| 9 | `uia.read_tree("Untitled - Notepad")` | ok — 99 lines, `(4 zero-area items hidden)` | free (read) |
+| 10 | `uia.click("Untitled - Notepad","Desktop")` | **error** — zero-area `(0,0,0,0)` refusal | free (error) |
+| 11 | `shell.run("[Environment]::GetFolderPath('Desktop')")` | **denied** | free (denied) |
+| 12 | `shell.run('Get-ItemProperty "HKCU…User Shell Folders" \| Select-Object Desktop')` | **denied** (the `\|` separator) | free (denied) |
+| 13 | `shell.run('Get-ItemProperty "HKCU…User Shell Folders"')` | ok — 2710 chars | free (read-only shell) |
+| 14 | `uia.read_tree("Untitled - Notepad")` | ok — 99 lines | free (read) |
+| 15 | **`uia.set_text("Untitled - Notepad","Name", <35 chars>)`** | **no outcome row — the sidecar died** | **in flight** |
+
+**The stopping row, verbatim** (the last audit row this task ever wrote):
+
+```
+{"ts":"2026-10-29T19:06:14.944Z","taskId":"14052c4d790046dca5e8e05d9147aee1","step":15,"tool":"uia.set_text","capabilities":["uia.act"],"decision":"allow","args":{"window":"Untitled - Notepad","control":"Name","text":"[redacted]","textLength":35},"outcome":"allowed","detail":"uia.set_text window=Untitled - Notepad control=Name","durationMs":null}
+```
+
+**What happened to the process, as far as the artefacts show** (`witnessed`): the old sidecar
+(`uv` 15572 → interpreter 14016, port **52310**) was gone and a **new** one existed (uv 12112 →
+interpreter 7188, port **54751**) with creation time **14:06:22**, while `allice.exe` (16172) kept
+running and its status went back to `backend: connected`. The task's `task.step` stream stops at
+index 14; step 15's decision row was written but its outcome never was. Notepad disappeared with the
+sidecar (it is launched as a child of the sidecar, and the supervisor terminates the sidecar's job on
+restart), so the Save As dialog and the document went with it. **Whether the supervisor killed it for
+three failed health probes (`sidecar.rs:414-427`, 1 s interval, threshold 3) or the interpreter exited
+on its own is `not determined`**: no WER dump exists for pid 14016 (WER does write dumps for
+`python.exe` on this machine — three from 10:01-10:02 today), and the app's own status detail had
+already reverted to "connected" when I looked. I did not reproduce it (one attempt, R-014).
+
+**Calculator: never reached.** There is no `app.launch("calculadora")` step and no Calculator process
+or window at any point, so it was **not** "refused on budget" — the task died 11 steps before that
+call could be attempted, with 3 of 12 charges spent. `Desktop\tres_apps.txt` does not exist (no
+`enter` was ever pressed on the Save As dialog) and `Desktop\sp6_51_g` does not exist.
+
+**Panel consequence** (`witnessed`): the `[task-panel]` shows **14 rows** and **no footer** — the
+task is still drawn as running, because the terminal event never arrived. This is a visible defect of
+the restart path, independent of the budget.
+
+### What the measured numbers imply for `MAX_TASK_STEPS` (still **12**, not raised)
+
+* **(b) fits at 12 with failed calls free — measured: 11 charged / 12, 1 action of headroom.** No
+  reason to raise the ceiling for Explorer. Under GR-023's accounting the same rows are 12/12 (zero
+  headroom), which is why the fourth pass's extra failed `ListItem` click was fatal then and is not
+  now.
+* **(g) cannot be answered from this run**: its plan died at step 15 of a process restart, with 3
+  charges spent, so there is **no measured plan length** to size a ceiling against. The only
+  arithmetic on record remains GR-024's: 13 actions → the smallest fit with one action of headroom
+  would be **14**. I did **not** raise the constant (the brief and R-014 forbid it here); the running
+  build kept `MAX_TASK_STEPS = 12`.
+
+### Regression sanity (`witnessed` / `driven programmatically`)
+
+* `MAX_TASK_STEPS` is still **12**, `MAX_TASK_ERRORS` is **6**, `MAX_TASK_REFUSALS` is **6** — read
+  from the module the sidecar loads (`file: …\core\allice_core\control\planner.py`).
+* Scenario (a)'s behaviour is untouched: the only file changed under `core/allice_core/control/` is
+  `planner.py` (`git status --porcelain core/allice_core/control/` → one ` M`), and replaying (a)'s
+  own historical rows (task `0aee6313a2594064ba96776f96b01a35`, 26 rows, 0 error rows) through the
+  **new** `_spent` gives the identical charge set as the old rule: `[1, 4, 6, 9, 10, 11]` both ways,
+  `identical True`. (a) was **not re-run**, per the brief.
+
+### Cleanup
+
+`Desktop\sp6_51_b` deleted (the scenario's own artefact; `Test-Path` → `False`); the Explorer window
+the run opened closed; Notepad gone with the sidecar; the skill-proposal directory the (b) task's
+post-task hook wrote (`%APPDATA%\Allice\proposals\1155f5…`, 14:00:23, `status:"pending"`) deleted, so
+`%APPDATA%\Allice` holds no new proposal; `settings.json` restored from the backup →
+`804D3656…7D13`, **784 B**, byte-identical to before; `allice.db` unchanged (69632 B, 13:25:42);
+`audit.jsonl` grew **533 → 608 lines (+75)**, kept as evidence. No `allice.exe`, `uv`, sidecar,
+`vite`/`tauri` node process or listener on 52310/54751/1420 remains; the throwaway harnesses and
+screenshots live in `%TEMP%` (`sp6_51f_*`) as evidence.
+
+- Decisions: (1) **(b) PASS** on the measured arithmetic and the on-disk rename, **(g) FAIL** on
+  `task.done` never arriving; both are recorded from one attempt each, with no retry, no prompt edit
+  and no manual completion. (2) **The charged count is computed with the shipped `planner._spent`**
+  over this run's audit rows, not with a hand-rolled rule, so the number is what the running sidecar
+  actually counted. (3) **`MAX_TASK_STEPS` was not raised** — (b) fits, and (g) has no measured plan
+  to justify a value; the decision belongs to the orchestrator (R-014 (3)). (4) The composer's
+  status-re-read press before (b) is disclosed above as stage-setting, because it started nothing.
+- Issues: (1) **A task can end with no terminal event when the sidecar is restarted.** (g) died at
+  `uia.set_text(…,"Name",…)`; the process was replaced by the supervisor, `task.done`/`task.error`
+  were never published, and the panel still shows the task as running with 14 rows. Whatever the
+  restart trigger, the planner has no re-attach or fail-fast path, so the person sees a task that
+  never finishes. Hint: publish `task.error {detail:"the sidecar restarted during this task"}` from
+  the supervisor's restart path (or have the frontend mark a task stopped when the backend drops).
+  (2) **The restart takes the task's launched apps with it** — Notepad died because it is a child of
+  the sidecar's job; a restart is therefore destructive to the user's work, not just to the task.
+  (3) **The `uia.set_text` target `"Name"` inside the Save As dialog is the step that hung.** It is a
+  35-character absolute path aimed at a control named `Name` while the dialog's real field is
+  `File name:`; the GR-021 listing-cell guard did not refuse it, and the tool's own 8 s
+  `UIA_TIMEOUT_SECONDS` never got to report `timeout` because the process was gone first. Worth
+  re-checking the render/target list for a `Name` element in the dialog (column header?) rather than
+  guessing. (4) A `task.step` row and its audit outcome row can disagree by one when the process
+  dies between them (panel 14 rows vs 15 audited steps) — recorded, not a defect by itself.
+- NEXT: orchestrator — criterion 1 stays **OPEN** (one app reached, no `task.done`), criterion 3's
+  Explorer half is **closed PASS** by (b). If SP-6 is closed for good per R-014 (5), issue (1) above
+  is the one to carry into SP-8's gap list, because it is a user-visible hang, not a budget question.

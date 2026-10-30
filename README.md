@@ -1,410 +1,487 @@
 # Allice
 
-Windows desktop AI companion: a Tauri 2 shell (Rust) supervising a local Python sidecar.
+A Windows desktop AI companion: a Tauri 2 shell (Rust) that supervises a local Python core, plus a
+separate child process that runs generated skills. You get a chat window, a voice loop with an avatar
+overlay, long-term memory, computer control behind a confirmation gate, a skill library, and webcam
+vision — all talking to the opencode-go subscription through one model gateway.
 
-**Current state: type → see a streamed reply.** The Rust side spawns and supervises the Python
-core in `core/`, the core streams model output over server-sent events, and the chat window
-renders deltas as they arrive. Streaming was verified end-to-end on `glm-5.3-flash` and
-`glm-5.3` with a real opencode-go subscription key. A missing key or a crashed sidecar produces a
-visible error instead of taking the app down, and a crash is replaced automatically.
+**Status: 0.1.0 is built, packaged and installed.** This README describes the tree as it is on
+2026-10-30, not the plan that produced it. Every behavioural claim below is traceable to a file in
+this repository (paths are cited inline) or to a dated measurement recorded in
+`.aiw/worklogs/allice-integration-polish.md`. Numbers that can drift (artifact hashes, gate counts,
+latency) are presented as measurements of a specific build, never as promises.
 
-## Prerequisites
+## What ships
 
-| Requirement      | Verified on this repo       | Notes                                              |
-| ---------------- | --------------------------- | -------------------------------------------------- |
-| Windows          | 10 22H2 (build 19045)       | Windows 10 or 11                                   |
-| WebView2 runtime | 155.0.4283.62               | Ships with Windows 11; install on Windows 10       |
-| Node + pnpm      | Node v24.18.1, pnpm 11.22.0 | `pnpm` is the only package manager used            |
-| Rust             | 1.98.1 stable, MSVC target  | Needs VS Build Tools 2022 (MSVC + Windows SDK)     |
-| uv               | 0.13.1, CPython 3.13.16     | `core/.python-version` pins 3.13; `>=3.11` allowed |
+| Piece       | What it is                                                                                         | Where                                       |
+| ----------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Shell       | `allice.exe`, a Tauri 2 window + tray application, Rust                                            | `src-tauri/`                                |
+| Core        | `sidecar\allice-core.exe`, a frozen (PyInstaller onedir) Python 3.13 FastAPI server on `127.0.0.1` | `core/`                                     |
+| Skill child | `allice-sandbox.exe`, a stdlib-only onefile interpreter launched per skill run                     | `core/allice_core/skills/_sandbox_entry.py` |
+| Installer   | `Allice_0.1.0_x64-setup.exe` (NSIS, `currentUser`, no elevation)                                   | `src-tauri/target/release/bundle/nsis/`     |
 
-`uv` must be on `PATH`: the app launches the Python core through `uv run`, there is no bundled
-interpreter or sidecar binary yet (see [Known limitations](#known-limitations)).
+Three processes run in both shapes: the shell, the core, and one skill child per run. Packaging changes
+how the last two exist — the core becomes the onedir tree `sidecar\allice-core.exe` (1 047 files /
+0.43 GB, copied by `bundle.resources`; `src-tauri/tauri.conf.json`), and the skill child becomes a
+**fourth executable**, `allice-sandbox.exe`, a stdlib-only onefile binary that exists because the
+frozen `allice-core.exe` cannot run `_sandbox_entry.py` as a script (`core/allice-core.spec`,
+`core/allice_core/skills/sandbox.py`). The VAD graph ships beside them as `assets/vad`. The
+whisper/Kokoro speech weights and the CUDA payload are **downloaded on the user's action** into
+`%APPDATA%\Allice`, never bundled.
 
-## Run it
+## Install and first run
+
+The installer is unsigned: SmartScreen warns on a downloaded copy. A locally built setup carries no
+Mark-of-the-Web, and installing needs no administrator rights (`installMode: "currentUser"`,
+`src-tauri/tauri.conf.json`), so the files land in `%LOCALAPPDATA%\Allice` (1 050 files on the
+2026-10-30 build). The registry entry and Start-menu shortcut are per-user.
+
+```powershell
+# Measure the artifact you are about to install — a rebuild changes both numbers.
+$setup = "src-tauri\target\release\bundle\nsis\Allice_0.1.0_x64-setup.exe"
+Get-Item $setup | Select-Object Length, LastWriteTime
+(Get-FileHash $setup -Algorithm SHA256).Hash
+```
+
+Reference point (2026-10-30 16:01): **159 833 973 B**, sha256
+`19A0098A6675E8A8A93FC0FBE981C29BE3B3399406DE7CF2A085583FA4AA57EF`. An earlier build of the same
+version measured 159 797 690 B / `609D9C26…4C8AA1EC`; record the sha256 of the artifact **you**
+installed.
+
+**First run.** With no `settings.json`, the shell opens the `wizard` window before chat is usable
+(`src-tauri/src/main.rs` setup block; `src-tauri/src/windows.rs`). The chat window is hidden behind
+it until setup finishes.
+
+| Step             | What it does                                                                                                                                         | Route it calls                              |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Welcome          | Says what setup will ask for; nothing else                                                                                                           | —                                           |
+| Subscription key | Shows whether a key is present in the launching process, with the PowerShell line to set one and a Re-check. **The key is never typed into the app** | `key_status` (Rust)                         |
+| Microphone       | Lists the real input devices, plays one test sample                                                                                                  | `GET /audio/devices`, `POST /voice/preview` |
+| Camera           | Takes one frame and shows the sidecar's own refusal when the switch is off                                                                           | `POST /vision/capture`                      |
+| Prepare speech   | Downloads the whisper and Kokoro weights, with per-family state                                                                                      | `POST/GET /voice/prefetch`                  |
+| Avatar           | Opt-in for the bundled Live2D pack; default off, skippable                                                                                           | —                                           |
+| Memory           | Explanation and switch; on by default                                                                                                                | —                                           |
+| Finish           | Writes `settings.json` — which is exactly what stops setup reappearing                                                                               | `tauri-plugin-store`                        |
+
+Every step is skippable and leaves a sane default. Setup is not a one-shot trap: the settings footer
+carries **Run setup again** (`src/pages/settings/shell.ts`). Because the chat page's own bootstrap
+creates a default document on its first load, an abandoned setup does not reopen by itself — the
+footer is the way back in (`src/main.ts`).
+
+**Uninstall** removes the install directory, the Start-menu shortcut and the uninstall registry key,
+and leaves `%APPDATA%\Allice` byte-identical — measured 2026-10-30: 49 files / 4 540 029 571 B,
+0 differing lines in a full path|size|sha256 manifest before and after. Models and the CUDA payload
+survive a reinstall, and a reinstalled app reads `cuda:"done"` instead of downloading again.
+
+## Run it from source
+
+| Requirement | Verified on this repo   | Notes                                          |
+| ----------- | ----------------------- | ---------------------------------------------- |
+| Windows     | 10 Pro 22H2 (19045)     | 10 or 11                                       |
+| WebView2    | 155.0.4283.62           | Ships with Windows 11; install on Windows 10   |
+| Node + pnpm | v24.18.1, pnpm 11.22.0  | pnpm is the only package manager used          |
+| Rust        | 1.98.1 stable, MSVC     | Needs VS Build Tools 2022 (MSVC + Windows SDK) |
+| uv          | 0.13.1, CPython 3.13.16 | `core/.python-version` pins 3.13               |
 
 ```bash
 pnpm install
-cd core && uv sync && cd ..   # once, so the first launch is not a cold Python install
-cd core && uv run python -m allice_core.voice.prefetch && cd ..   # once: whisper weights (~1.5 GB)
-pnpm tauri dev
+cd core && uv sync && cd ..     # once, so the first launch is not a cold Python install
+pnpm tauri dev                  # Vite on 1420 + the shell + a uv-spawned core
 ```
 
-That starts the Vite dev server (port 1420, strict), launches Allice with its tray icon, and
-spawns the Python core. The chat window is titled "Allice"; its status chip goes
-`backend: connecting` → `backend: connected` within roughly 3–5 s.
-
-The prefetch step is the only download the voice pipeline ever needs; it writes the weights to
-`%APPDATA%\Allice\models\faster-whisper\medium` (relocatable with `ALLICE_MODELS_DIR`) and the
-sidecar loads them from there with no network. Skipping it is not fatal: the app still runs, and
-`/voice/status` reports `mode: error` with the command to run while the microphone and the
-triggers keep working.
-
-The subscription key is read from the **launching** process environment, so set it before
-starting Allice:
-
-```powershell
-$env:ALLICE_OPEN_CODE_SUBSCRIPTION_KEY = "..."   # then: pnpm tauri dev
-```
-
-Without it the app still runs and connects: the chat window shows a header notice and each
-attempt to send produces an error bubble instead of a reply.
-
-Frontend-only loop (no Tauri APIs, therefore no backend): `pnpm dev` serves port 1420 in a plain
-browser, where the chat window renders but the chip stays on `backend: connecting`.
-
-## Build
+The release shape is built in three steps, each of which you can run alone:
 
 ```bash
-pnpm build                    # typecheck + Vite build into dist/ (frontend only)
-pnpm tauri build --no-bundle  # release Windows executable
+pnpm sidecar:build   # PyInstaller onedir tree at core/dist-sidecar/allice-core/ (+ allice-sandbox.exe)
+pnpm payload:build   # stages core/dist-payload/<version>/ with manifest.json (build machine only)
+pnpm bundle          # the two above, then `tauri build` -> the NSIS setup
 ```
 
-`pnpm tauri build --no-bundle` produces `src-tauri/target/release/allice.exe` and is the
-verified build path. The executable locates `core/` at runtime — the repo layout for dev and
-no-bundle builds, or a `core/` directory beside the executable — so the Python sources are not
-embedded in the binary. Installer bundling (NSIS/MSI) is part of the packaging milestone.
+`pnpm tauri build` alone produces `src-tauri/target/release/allice.exe`, but the packaged spawn
+resolves `<resource_dir>/sidecar/allice-core.exe`, so a shell built without `sidecar:build` has
+nothing to supervise.
 
-## Quality gates
+The subscription key is read from the **launching** process environment and is never stored:
 
-Every command below passes on the current tree.
+```powershell
+$env:ALLICE_OPEN_CODE_SUBSCRIPTION_KEY = "..."   # then launch Allice
+```
 
-| Scope    | Command                                              | Result               |
-| -------- | ---------------------------------------------------- | -------------------- |
-| TS lint  | `pnpm biome check .` (also formats; `pnpm lint:fix`) | 37 files, clean      |
-| TS types | `pnpm typecheck` (`tsc --noEmit`, strict)            | clean                |
-| TS tests | `pnpm test` (`vitest run`)                           | 10 files / 152 tests |
-| Rust     | `cargo fmt --check` (in `src-tauri/`)                | clean                |
-| Rust     | `cargo clippy --all-targets -- -D warnings`          | clean                |
-| Rust     | `cargo test`                                         | 27 tests             |
-| Python   | `uv run ruff check .` (in `core/`)                   | clean                |
-| Python   | `uv run mypy .` (strict)                             | 46 source files      |
-| Python   | `uv run pytest -q` (in `core/`)                      | 249 tests (+3 gpu)   |
+Without it the app still starts and connects: the header shows a notice, each send produces an error
+bubble instead of a reply, and `/diagnostics` reports the endpoint state.
 
-Rust gates run from `src-tauri/`, Python gates from `core/`. Biome is scoped to the JS/TS tree —
-`src-tauri/`, `core/`, `assets/` and `.aiw/` are excluded so it can never reformat Rust, Python
-or plan files. `uv run pytest -q` deselects the `gpu` marker (`-m "not gpu"` in `addopts`), so
-the Python gate needs neither a GPU nor the downloaded weights; `uv run pytest -q -m gpu` runs
-the real-model tests (3 of them) on a CUDA machine.
-
-## Architecture
-
-Three layers, one contract: **REST for commands, SSE for everything asynchronous.**
+## The three processes
 
 ```text
-Tauri WebView (chat window)
-  │  invoke get_sidecar_port · listen allice://sidecar-state
-  │  GET /health · GET /events (SSE) · POST /chat
-  ▼
-Rust supervisor (src-tauri/src/sidecar.rs, one thread)
-  │  spawn: uv run python -m allice_core.main   (cwd core/, CREATE_NO_WINDOW)
-  │  handshake: one "ALICE_PORT=<n>" line on stdout
-  │  liveness: GET /health every 1 s
-  ▼
-Python core (core/allice_core, FastAPI on 127.0.0.1 only)
-  └─ model layer → opencode-go subscription endpoints
+Allice.exe (Tauri 2 shell, Rust)                    src-tauri/
+  ├─ windows: chat, settings, overlay, confirm, wizard        src-tauri/src/windows.rs
+  ├─ tray + global hotkey + 1 s polls                         src-tauri/src/tray.rs, triggers.rs
+  ├─ supervisor: spawn, ALICE_PORT handshake, health, restarts src-tauri/src/sidecar.rs
+  │    ▼
+  ├─ sidecar\allice-core.exe (frozen Python, FastAPI on 127.0.0.1)   core/allice_core/main.py
+  │    ├─ /events (SSE) ← one asyncio bus for everything asynchronous core/allice_core/ipc/
+  │    ├─ SQLite memory + sqlite-vec                          core/allice_core/memory/
+  │    ├─ control loop, UIA, gate, audit                      core/allice_core/control/
+  │    └─ skills library + runner + sandbox                   core/allice_core/skills/
+  │         ▼
+  └─ allice-sandbox.exe (one child per skill run, job-object killed)  skills/sandbox.py
 ```
 
-**Rust supervisor.** Spawns the core at app start with no console window, waits for the single
-`ALICE_PORT=` line, then polls `GET /health` until it answers 200 — that moment is
-`backend: connected` and normally lands 3–5 s after boot. The frontend asks for the port with
-`get_sidecar_port` and follows every change through the `allice://sidecar-state` event (payload
-`{state, port, restarts, detail}`); `sidecar_status` returns the same snapshot on demand. A crashed
-process — or one that fails three consecutive health probes — is restarted with capped backoff, at
-most **3 consecutive attempts**; the counter resets after a healthy connect. On exit the whole
-`uv` → `python` tree is terminated through a Windows job object, so nothing outlives Allice.
-`ALLICE_CORE_DIR` overrides where the supervisor looks for `core/` (tests, alternate checkouts).
+- **Handshake.** The core binds `127.0.0.1:0` and prints exactly one `ALICE_PORT=<n>` line on
+  stdout; everything else goes to stderr. The supervisor reads that line and then polls
+  `GET /health` every second. `CONNECT_CEILING` is 20 s (`src-tauri/src/sidecar.rs`).
+- **Restarts.** A process that vanishes, or that fails three consecutive health probes, is restarted
+  with capped backoff, at most **3 consecutive attempts** (`MAX_RESTART_ATTEMPTS`); the counter resets
+  after a healthy connect. A restart hands out a **new** port, which is why the frontend re-runs the
+  whole handshake instead of pinning an `EventSource` URL (`src/shared/api.ts`).
+- **Dev vs packaged spawn.** In a debug build the supervisor runs `uv run python -m allice_core.main`
+  in `core/`; in a release build it runs the resource `sidecar/allice-core.exe` with
+  `ALLICE_ASSETS_DIR=<resource_dir>/assets` and `ALLICE_PAYLOAD_SOURCE` (inherited when set and
+  non-empty, else `<resource_dir>/payload`). Both are pinned by source tests.
+- **Job object.** The whole tree is created in a Windows job with
+  `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`. Only one call site asks to leave the job —
+  `control/apps.py::_spawn` with `CREATE_BREAKAWAY_FROM_JOB` — so an application a task launched
+  survives a sidecar restart while skill children still die with the job.
+- **Single instance.** A second launch forwards to the running instance and re-focuses chat
+  (`tauri-plugin-single-instance`). Closing chat (X) hides it to the tray; the process keeps running.
 
-**Frontend transport.** `src/shared/api.ts` performs the handshake `get_sidecar_port` →
-`GET /health` → `GET /events`, then reads the SSE stream with a hand-rolled parser over `fetch`
-rather than `EventSource`, because a supervisor restart hands out a **new** ephemeral port and
-`EventSource` pins its URL. Every retry repeats the whole handshake, with jittered exponential
-backoff (250 ms base, 5 s cap); a supervisor `connected` event cuts a pending wait short, and a
-supervisor `error` (restarts exhausted) stops retrying instead of hiding it.
+## Settings — seven tabs
 
-**Python core.** FastAPI bound to `127.0.0.1` with a CORS allow-list for the Vite dev server and
-the Tauri origins (never a wildcard). Every turn is a background task; events fan out through an
-asyncio bus to all `/events` subscribers, which is why voice, avatar and memory can publish on the
-same stream later without a protocol change.
+The rail is `TABS` in `src/pages/settings/shell.ts`; every tab is functional. All controls write
+immediately (no Save button) and roll back with an error toast when the write fails.
+
+| Tab             | What it does                                                                                                                                                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Models**      | Three per-modality pickers (chat, vision, utility) over the active catalog, plus catalog sync and auto-sync. A stale selection stays visible and labelled.                                                                                    |
+| **Voice**       | Voice on/off, trigger mode, the push-to-talk binding, input/output device pickers, the Kokoro voice, **Prepare speech** (whisper + Kokoro download) and **Add GPU acceleration** (the CUDA payload).                                          |
+| **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                             |
+| **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                    |
+| **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                 |
+| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                   |
+| **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**. |
+
+The footer shows the resolved `settings.json` path and whether it is writable, plus **Run setup
+again**.
+
+## Data home
+
+Everything durable lives in one directory — `%APPDATA%\Allice` by default:
+
+| Path                              | Contents                                                                  | Written by                                                 |
+| --------------------------------- | ------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `settings.json`                   | The whole settings document                                               | `tauri-plugin-store`, path resolved by `settings_snapshot` |
+| `settings.json.<millis>.corrupt`  | A document that could not be parsed, moved aside and never overwritten    | `src-tauri/src/settings.rs`                                |
+| `allice.db`                       | Memory: messages, facts, episodes, vectors, the skill trust table         | `core/allice_core/memory/`                                 |
+| `models/`                         | whisper weights and Kokoro graph/voices                                   | `POST /voice/prefetch`                                     |
+| `payload/cuda/<version>/nvidia/…` | The CUDA runtime the downloadable payload installs                        | `core/allice_core/voice/payload.py`                        |
+| `skills/`                         | One folder per accepted skill                                             | `core/allice_core/skills/`                                 |
+| `proposals/`                      | Generated-but-unaccepted candidates (sibling of `skills/`, never scanned) | `core/allice_core/skills/proposer.py`                      |
+| `clips/`                          | Recorded webcam clips                                                     | `core/allice_core/vision/webcam.py`                        |
+| `audit.jsonl`                     | Two rows per control step: the gate decision and the planner outcome      | `core/allice_core/control/audit.py`                        |
+| `proposal-failures.jsonl`         | One row per proposal attempt that produced nothing, with the reason       | `core/allice_core/skills/proposer.py`                      |
+
+`ALLICE_DATA_DIR` overrides the home for **both** the Rust store and Python
+(`settings::data_home_in`, `paths.data_dir`). Use an **absolute** path: a relative value resolves
+against each process's own working directory, so the two can disagree. Rust treats a whitespace-only
+value as unset, Python treats it as set — the divergence is documented in
+`core/allice_core/paths.py` rather than hidden. The release spawn sets the variable for neither
+process, which is what keeps an installed run on the default home.
 
 ## IPC contract
 
-| Endpoint      | Behaviour                                                                                                                                                                                                                 |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /health` | `{ok, version, models: {chat, vision, utility}}`. `ok` is liveness only — it stays `true` when the subscription key is missing. `models` reports the ids **selected** in settings, not the resolved/fallback ones.        |
-| `GET /events` | SSE. Each frame is `event: <name>` plus one JSON `data:` line carrying the same `"event"` name; comments (`: keep-alive`, every 15 s) keep the stream open. Replays the current `backend.status` to every new subscriber. |
-| `POST /chat`  | `{message, history: [{role, content}]}` → `{turnId}` immediately. The reply itself is not returned here; it streams on `/events`.                                                                                         |
+Two channels, one rule: **REST for commands, SSE for everything asynchronous.**
 
-| Event            | Payload                               | Meaning                                                                   |
-| ---------------- | ------------------------------------- | ------------------------------------------------------------------------- |
-| `reply.start`    | `{turnId, model}`                     | Turn accepted; `model` is the bare id that actually answered (footer)     |
-| `reply.delta`    | `{turnId, text}`                      | Display text chunk; never contains the mood tag                           |
-| `reply.done`     | `{turnId}`                            | All text produced; the frontend strips a residual trailing mood tag here  |
-| `reply.mood`     | `{turnId, mood, intensity}`           | Parsed mood, published **after** `reply.done`                             |
-| `reply.error`    | `{turnId, detail}`                    | Turn failed; `detail` is safe to show and the key is redacted             |
-| `backend.status` | `{state: "ready" \| "error", detail}` | Process-level readiness (key present / missing), shown as a header notice |
+### HTTP (core, `127.0.0.1` only)
 
-`transcript.*` and `emotion` are reserved names for the voice and avatar milestones; they already
-belong to the bus contract, so those plans need no protocol change.
+| Area    | Routes                                                                                                                                                                                             |
+| ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| System  | `GET /health`, `GET /events`, `GET /diagnostics`, `POST /diagnostics/endpoint`                                                                                                                     |
+| Chat    | `POST /chat`                                                                                                                                                                                       |
+| Voice   | `GET /audio/devices`, `GET /voice/status`, `GET /voice/voices`, `GET /voice/latency`, `POST /voice/preview`, `POST /voice/listen`, `POST /voice/cancel`, `GET/POST /voice/prefetch`                |
+| Memory  | `GET /memory/status`, `GET /memory/search`, `GET /memory/facts`, `GET /memory/episodes`, `POST /memory/facts/{id}`, `POST /memory/facts/{id}/forget`, `POST /memory/reset`, `POST /memory/rebuild` |
+| Control | `GET /control/status`, `POST /control/tasks`, `POST /control/tasks/{id}/cancel`, `GET /control/pending`, `POST /control/requests/{id}`                                                             |
+| Skills  | `GET /skills`, `POST /skills/{name}/trust`, `POST /skills/{name}/rearm`, `POST /skills/reveal`, `POST /skills/{name}/run`, `GET /skills/proposals`, `POST /skills/proposals/{id}`                  |
+| Vision  | `POST /vision/capture`, `POST /vision/clip`, `POST /vision/watch`, `POST /vision/watch/stop`, `GET /vision/status`                                                                                 |
 
-The voice milestone (SP-3) adds `GET /audio/devices`, `GET /voice/status` and `POST /voice/listen`
-to this surface, a `voice.state` event (`idle`/`listening`/`thinking`/`speaking`), and a `loading`
-value for `backend.status` while a wake-word model warms up in the background. The reserved slots
-are `transcript.partial`, `transcript.final`, `tts.start`, `tts.chunk`, `tts.end` and `tts.rms`;
-`core/README.md` documents the full contract and the local-only audio rules.
+`GET /events` frames are `event: <name>` plus one JSON `data:` line carrying the same `"event"`
+name, with `: keep-alive` comments every 15 s. The complete set is `EVENT_NAMES` in
+`core/allice_core/ipc/events.py` — **21 names**, all of which the frontend's allow-list accepts:
+
+| Name                                                      | Payload                                                |
+| --------------------------------------------------------- | ------------------------------------------------------ |
+| `reply.start`                                             | `{turnId, model}` — the bare id that actually answered |
+| `reply.delta`                                             | `{turnId, text}` — never contains the mood tag         |
+| `reply.done`                                              | `{turnId}`                                             |
+| `reply.mood`                                              | `{turnId, mood, intensity}`                            |
+| `reply.error`                                             | `{turnId, detail}` — redacted                          |
+| `backend.status`                                          | `{state: loading \| ready \| error, detail}`           |
+| `backend.latency`                                         | one measured turn (`{status, metrics, …}`)             |
+| `transcript.partial` / `transcript.final`                 | `{turnId?, text}`                                      |
+| `tts.start` / `tts.chunk` / `tts.end` / `tts.rms`         | playback lifecycle and level                           |
+| `voice.state`                                             | `{state: idle \| listening \| thinking \| speaking}`   |
+| `permission.request` / `permission.resolved`              | the confirmation surface's own pair                    |
+| `task.started` / `task.step` / `task.done` / `task.error` | control-task progress                                  |
+| `skill.proposal`                                          | a candidate skill is ready for review                  |
+
+`voice.state` and `reply.*` are published by the voice loop and the agent on the same bus, so one
+stream carries every feature. Unknown names are dropped by the client — a new name needs both sides
+in one change (`src/shared/api.ts`).
+
+### Shell commands (`invoke`)
+
+`get_sidecar_port`, `sidecar_status`, `settings_snapshot`, `settings_quarantine`, `avatar_config`,
+`key_status`, `show_settings`, `show_overlay`, `show_confirm`, `show_wizard`, `finish_wizard`,
+`autostart_get`, `autostart_set`, `apply_voice_hotkey` (`src-tauri/src/main.rs`).
+
+The shell also emits two of its own events: `allice://sidecar-state`
+(`{state, port, restarts, detail}`) and `allice://avatar-config`.
+
+## How each feature behaves
+
+### Voice
+
+- **Entry points:** the global push-to-talk hotkey (`Ctrl+Shift+Space` by default,
+  `src-tauri/src/triggers.rs`), the tray **Listening** item, and open-mic VAD. **There is no wake
+  word** — the name is never a trigger, and no shipped string claims one.
+- **Weights:** **Prepare speech** posts `POST /voice/prefetch` with the `whisper` and `kokoro`
+  families and writes them under `%APPDATA%\Allice\models`. Nothing downloads automatically at boot
+  or on a settings change.
+- **GPU:** **Add GPU acceleration** installs the CUDA payload into
+  `%APPDATA%\Allice\payload\cuda\<version>` and needs a relaunch. Without it, whisper runs
+  `cpu/int8` and `/voice/status` says so — the detail is
+  `whisper medium int8 on cpu (CPU fallback: degraded)` (`core/allice_core/voice/stt.py`). That is a
+  working degraded mode, not an error.
+- **Echo and barge-in:** a `speech_start` that arrives while she is speaking is held, not applied,
+  until the utterance has outlasted `BARGE_IN_MIN_VOICED_MS = 240` on the driver's own clock; a
+  shorter blip is dropped when it closes (`core/allice_core/voice/loop.py`). That is what stops her
+  own TTS from starting a turn. An utterance that captured no voiced frames ends `idle` without
+  running a turn.
+- **Latency is measured, not promised:** `/voice/latency` keeps the newest 50 turns with
+  `pipeline_ms = total_ms − llm_first_ms`. See _Known limitations_ for the shipped build's numbers.
+
+### Avatar
+
+Live2D Cubism, driven through pixi.js (`@jannchie/pixi-live2d-display`), using the standard
+parameter set for mood, lip sync and idle sway (`src/pages/overlay/`). The bundled pack is
+`public/models/allice/`, embedded by Vite. The overlay is a separate click-through window, anchored
+**bottom-right of one monitor's work area**, with a constant **360 × 520 physical** footprint
+(`src/pages/overlay/monitor-placement.ts`); the monitor is chosen in Settings → Avatar. There is no
+VRM model, no roaming between monitors, and no idle fade (`src/pages/overlay/avatar-config.ts`), and
+her position is never persisted — only the monitor, scale and opacity are.
+
+### Memory
+
+On by default (`memory.enabled: true`). Storage is SQLite in `allice.db` plus `sqlite-vec` for
+similarity search, with 384-dimension vectors from `BAAI/bge-small-en-v1.5` through `fastembed`
+(`core/allice_core/memory/embedder.py`). Facts are extracted on the **utility** slot by one bounded
+call and written **in the conversation's language** — the language is stated in the instructions and
+in the prompt, and a batch that comes back in another language is re-asked once rather than
+filtered (`core/allice_core/memory/extractor.py`). Recall survives a restart: same ids, same text,
+same `createdAt` after a tray Quit and relaunch (measured 2026-10-30).
+
+### Computer control
+
+- **Starting a task** is the composer's **Run as task** action, or `Ctrl+Enter`: the same text is
+  posted to `POST /control/tasks` instead of `/chat`, and the task panel renders the steps
+  (`src/pages/chat/chat.ts`, `taskPanel.ts`).
+- **Budgets:** at most `MAX_TASK_STEPS = 12` charged actions, `MAX_TASK_REFUSALS = 6` and
+  `MAX_TASK_ERRORS = 6` (`core/allice_core/control/planner.py`). Read-only calls, denials and errored
+  calls are **free** — they do not consume a step.
+- **Confirmation:** a destructive or irreversible action parks in the gate and raises the focused
+  `confirm` window (560 × 320, fixed). **Deny** leaves the target byte-identical — verified live on
+  a 17-byte file, sha256 and mtime unchanged. An unanswered confirmation expires after
+  `CONFIRM_TIMEOUT_SECONDS = 90` and is audited `decision:"timeout"` with a sentence saying no
+  answer arrived. The run bound is 120 s, so the person's reading time is never charged to the skill.
+- **Windows are addressed by identity:** `title:`, `pid:`, `class:` and `exe:` prefixes, plus bare
+  text (exact before substring). `uia.list_windows` renders one `title (class, pid N)` line per
+  window in Z-order with a **1 500-character** budget and `(+N more)` when it bites; a miss returns
+  `data.targetMissing` plus up to 8 `{title, pid, class}` candidates and quotes them in its detail
+  (`core/allice_core/control/uia.py`, `planner.py`).
+- **Audit:** every step writes **two** rows to `audit.jsonl` — the gate decision and the planner
+  outcome. `scripts/measure-task.py <taskId>` re-derives the charged/free arithmetic from them using
+  the shipped predicate.
+
+### Skills
+
+A completed task can produce a proposal about 40 s later (`skill.proposal`), carrying its lint
+findings and a dry-run verdict. The trust ladder is fixed
+(`core/allice_core/skills/trust.py`): `draft → reviewed → trusted`, `* → quarantined`, and
+`quarantined → draft` only through an explicit re-arm.
+
+- **A blocking dry run is binding.** Accepting a proposal whose dry run is `failed`, `timeout` or
+  `violation` answers **422** and writes nothing; promoting such a skill to `trusted` answers
+  **409**; a skill that is already `trusted` is **quarantined** at the next library scan, with its
+  reason on the row and in the log. The chat card disables Accept and the Skills tab shows the
+  reason.
+- **Silent runs** are opt-in: `skills.allowTrustedSilent` lets a `trusted` skill run without a
+  prompt. `reviewed` never runs silently.
+- **Generated skills live in `%APPDATA%\Allice\skills`**; candidates wait in `proposals/`, which is
+  never scanned as a library.
+
+### Webcam vision
+
+Capture goes through the **vision** slot and its own permission switch, independent of computer
+control: with control off, the camera still works when `permissions.webcam` is on
+(`src/pages/settings/tabs/permissions.ts`). While the camera is held, the tray icon shows the camera
+variant. Turning the switch off produces a refusal with a reason, not a silent fallback.
+
+### Tray and windows
+
+Menu, in order: **Open chat · Show chat (check item) · Listening (check item) · Show avatar ·
+Drag avatar · Settings · Quit** (`src-tauri/src/tray.rs`). The icon reflects the shell's own state —
+idle, listening, thinking, speaking, confirmation-pending — and the camera variant outranks all of
+them while the camera is held, restoring the current shell state afterwards.
+
+Window labels are contractual: `chat` (declared in `tauri.conf.json`), and `settings`, `overlay`,
+`confirm`, `wizard` created on demand. The Diagnostics tab's **Start Allice when I sign in** writes
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Allice` with the quoted exe path, reads it back to
+confirm, and is disabled with a reason in a debug build (where the running exe is not the installed
+one). The error list is an in-memory ring of the newest 200 warnings and errors; there is no log
+file, and the panel says so.
+
+## Safety model
+
+Three layers, deliberately unequal:
+
+1. **The permission switches** decide what the features may attempt. Computer control gates
+   _actions_; the webcam has its own switch; `destructiveAlwaysConfirm` makes irreversible actions
+   ask regardless of any trust level.
+2. **The control gate** is the human decision point. Every gated action parks in the Python gate until
+   a person answers in the `confirm` window; the answer is an HTTP POST, the first answer wins, and
+   the decision plus the outcome are both written to `audit.jsonl`.
+3. **The skill sandbox** is the isolation for generated code. Its honest limit, stated in
+   `core/allice_core/skills/_sandbox_entry.py` and not hidden anywhere:
+
+   > All of it is an _in-process_ control, not a kernel security boundary.
+
+   What it actually does: the child runs with an isolated import path (the `-I -S -B` launch in a dev
+   build; the freeze itself in the packaged build), an import hook that refuses `subprocess`,
+   `socket`, `ctypes`, `_winapi` and `sqlite3`, the destructive `os` surface, and a
+   `sys.addaudithook` write guard that refuses any write-mode open or file operation outside the
+   workspace and the skill's declared `allowed_paths`. The child is killed with the job object. What
+   it does **not** do: contain code that reaches below the Python layer (a C extension, a debugger),
+   and it does not change the fact that a skill runs with the user's own file permissions. The real
+   boundary remains the trust ladder and mandatory review.
+
+## Quality gates
+
+Every command below was green on this tree on **2026-10-30** (the numbers are that day's
+measurement, not a guarantee).
+
+| Layer               | Command                                                          | Result                                                                 |
+| ------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| JS/TS lint + format | `pnpm biome check .`                                             | 101 files, clean                                                       |
+| TS types            | `pnpm exec tsc --noEmit`                                         | clean                                                                  |
+| TS tests            | `pnpm test` (`vitest run`)                                       | 588 passed / 32 files                                                  |
+| Rust format / lint  | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | clean                                                                  |
+| Rust tests          | `cd src-tauri && cargo test`                                     | 128 passed                                                             |
+| Python lint         | `cd core && uv run ruff check .`                                 | clean                                                                  |
+| Python types        | `cd core && uv run mypy .`                                       | 150 source files, clean                                                |
+| Python tests        | `cd core && uv run pytest -q`                                    | 1524 passed / 15 deselected                                            |
+| Live UIA            | `cd core && uv run pytest -q -m notepad`                         | 6 passed — needs the live **Save As** dialog and a file on the Desktop |
+| Real models         | `cd core && uv run pytest -q -m gpu`                             | 5 passed — needs `ALLICE_MODELS_DIR` pointing at the real model cache  |
+| Offline journey     | `cd core && uv run pytest -q -m e2e`                             | one process, no network, no window                                     |
+
+`addopts` excludes `gpu`, `embedding`, `live`, `notepad` and `e2e` (`core/pyproject.toml`), so the
+default Python gate needs neither a GPU, the weights, a desktop session nor a network. There is **no
+CI**: every number above came from a person or an agent running the command, and the transcript is
+the evidence.
+
+## Known limitations
+
+Measured, not hidden. None of these is a packaging gap any more — the sidecar and the installer both
+ship.
+
+- **The packaged voice sample misses GR-005's latency gate.** On `cuda/int8` with Kokoro on the CPU,
+  `pipeline_ms` p50 **3 176 ms** / p95 **5 016 ms** against a **3 600 ms** p95 gate (n = 10 ok turns,
+  2026-10-30). `llm_first_ms` (p50 1 684 / p95 39 695) is reported beside it and is non-binding. The
+  miss is the reply→audio half, not STT.
+- **TTS runs on the CPU in the shipped shape**, because the installer deliberately carries no CUDA
+  ONNX provider (`core/allice-core.spec`). `/voice/status` reports
+  `ttsDetail: "kokoro 82m (54 voices, CPUExecutionProvider)"`.
+- **Explorer is launched and read, but not always driven.** In the 3-app task its address bar stayed
+  on `Quick access` and the listing the answer used came from `shell.run`, so "three applications
+  reached" is true and "three applications driven" is not.
+- **A task is bounded by charges, not by calls.** Free reads are unmetered: a 38-call `-Filter` loop
+  was observed after the listing it needed already existed, and one run spent all 12 charged actions
+  before reaching the third application.
+- **No wake word.** Entry is push-to-talk, the tray item, or open-mic VAD — by design, but worth
+  repeating because it is the most common assumption about this kind of app.
+- **No CI.** `.github/` holds `dependabot.yml`, `SECURITY.md` and `CODEOWNERS` only; no workflow
+  exists, so a green Dependabot PR means nothing until someone runs the gate and pastes it.
+- **One moderate dependency advisory is still unnamed.** It is not identifiable from the tree — no
+  manifest, lockfile or worklog names it. The repository owner must read the Security tab; see
+  `.aiw/research/dependency-alerts-2026-10.md`.
+- **The installer is unsigned.** SmartScreen warns on a downloaded copy; this is accepted for
+  personal use.
+- **The clean-profile install test ran as a PATH-stripped, same-user launch.** This machine cannot
+  create a second Windows account without elevation, so "no uv/Python/Node/Rust on `PATH`" was proved,
+  "a genuinely different profile" was not.
+- **The Diagnostics error list is memory-only.** Closing Allice forgets it, and a crash that kills
+  the process before the tab is opened leaves nothing to read.
+- **No CSP yet.** `security.csp` is `null` in `tauri.conf.json`.
+- **Routing coverage:** every live run in the record used `mimo-v2.6-flash` (`openai-completions`).
+  `anthropic-messages` is covered by unit tests; `google`-style catalog entries have no native route
+  and fall back to the default chat model with a warning
+  (`core/allice_core/llm/opencode.py`).
+- **No "stop generating" for a chat turn.** Voice turns can be cancelled (`POST /voice/cancel`) and
+  tasks cancelled (`POST /control/tasks/{id}/cancel`); a second chat message sent mid-stream races
+  the first.
+- **A non-trailing mood tag leaks.** Only the trailing `[mood:<name>:<intensity>]` form is stripped,
+  server-side while streaming and again on `reply.done`.
+- **Catalog metadata is partial.** The live endpoint publishes no modality or route, so modality is
+  advisory and every synced id carries a curated or fallback `endpointStyle`.
 
 ## Repository layout
 
 ```text
-index.html                 # chat window entry (Vite input "main")
-settings.html              # settings window entry (Vite input "settings")
+index.html settings.html overlay.html confirm.html wizard.html   # the five Vite entries
 src/
-  main.ts                  # chat bootstrap; also owns first-run settings load
-  pages/chat/              # chat window: message list, composer, renderDelta, backend wiring
-  pages/settings/          # settings shell, key-status pill, tabs/
-  shared/api.ts            # port discovery → /health → SSE over fetch, backoff, postChat
-  shared/settings.ts       # typed settings schema + defaults + load/save
-  shared/catalog.ts        # the single TS source of the model catalog
+  shared/            api.ts (port discovery -> /health -> SSE), settings.ts, catalog.ts, avatar.ts
+  pages/chat/        message list, composer (Send / Run as task), task panel, proposal card
+  pages/settings/    shell.ts (TABS), tabs/, wizard.ts, keyStatus.ts
+  pages/overlay/     Live2D stage, mood/lip sync/idle, monitor placement
+  pages/confirm/     the one decision surface
 src-tauri/
-  tauri.conf.json          # identifier com.allice.app, chat window, data-dir override
-  capabilities/default.json# window ACL + scoped http permission
-  src/main.rs              # plugins, IPC commands, close-to-hide handler, sidecar shutdown
-  src/sidecar.rs           # sidecar supervisor: spawn, handshake, health, restarts, job object
-  src/windows.rs           # window labels and on-demand settings creation
-  src/tray.rs              # tray icon and menu routing
-  src/settings.rs          # settings path resolution, snapshot, corrupt-file quarantine
+  tauri.conf.json    one declared window, bundle.resources, NSIS currentUser
+  src/main.rs        plugins, IPC commands, first-run check, exit hook
+  src/sidecar.rs     spawn (dev vs packaged), ALICE_PORT handshake, health, restarts, job object
+  src/windows.rs     window labels, sizes, single-flight creation
+  src/tray.rs        menu, check items, icon states
+  src/triggers.rs    push-to-talk hotkey, tray/voice polls, shell-state icon
+  src/settings.rs    data home resolution, snapshot, quarantine, legacy migration
+  src/diagnostics.rs autostart registry reads/writes
 core/
-  allice_core/main.py      # entrypoint: bind 127.0.0.1:0, print ALICE_PORT=<n>, run uvicorn
-  allice_core/app.py       # FastAPI app: /health, /events, /chat, CORS allow-list
-  allice_core/agent.py     # streaming chat turn, system prompt, mood publishing
-  allice_core/config.py    # read-only settings.json reader (per turn, never cached)
-  allice_core/ipc/         # event types, asyncio fan-out bus, SSE encoder
-  allice_core/llm/         # catalog mirror, modality resolver, provider factory, mood parser
-  tests/                   # pytest suite (offline: fake models, no vendor calls)
-assets/icons/              # app + tray icons, regenerable (see below)
-scripts/generate-icons.ps1 # draws the icon source PNG with System.Drawing
+  allice_entry.py    the frozen entry point
+  allice-core.spec   PyInstaller onedir spec + the allice-sandbox onefile
+  allice_core/       app.py (routes), ipc/, llm/, voice/, memory/, control/, skills/, vision/
+  tests/             pytest suite; e2e/test_journey.py is the offline cross-feature journey
+scripts/             build-sidecar.ps1, build-payload.ps1, measure-task.py, icon generators
+docs/                e2e-runbook.md, e2e-evidence/
+.aiw/                plans, worklogs, research — not part of the product
 ```
-
-`.aiw/` holds the plans and worklogs; it is not part of the product.
-
-## Windows and behaviour
-
-- **Two windows.** `chat` loads `index.html` and is declared in `tauri.conf.json`.
-  `settings` loads `settings.html` and is created on demand only — never at boot — and
-  recreated after it is closed. Window labels `chat` and `settings` are contractual.
-- **Tray menu.** Open chat / Settings / Quit. Left-clicking the icon focuses the chat
-  window; Quit exits the process fully, which also stops the Python sidecar.
-- **Hide to tray.** Closing the chat window (the X) hides it; the process keeps running
-  and the tray icon stays. The settings window still closes normally.
-- **Single instance.** Launching `allice.exe` again forwards to the running instance and
-  re-shows the chat window instead of creating a second tray icon.
-
-## Where data lives
-
-`%APPDATA%\Allice\settings.json` — the only persisted state today.
-
-The downloaded speech models live next to it, in `%APPDATA%\Allice\models` (the Silero VAD graph
-is small enough to ship in `assets/`; the ~1.5 GB whisper conversion is not).
-
-This is enforced twice, because Tauri's default would be `%APPDATA%\com.allice.app`:
-
-1. `appDirectoriesOverride.data = "$DATA/Allice"` in `tauri.conf.json`, so every later
-   feature (memory DB, downloaded models) inherits the same home;
-2. the frontend passes the absolute path resolved by the `settings_snapshot` command to
-   `tauri-plugin-store`, so the write cannot land in the identifier directory.
-
-`tauri-plugin-store` owns the write path. The Python core only ever **reads** the same document,
-on every turn and never from a cache, so a model picker change takes effect immediately with no
-sync step. Unreadable values degrade to defaults instead of failing a turn.
-
-Loading is defensive:
-
-- missing or mistyped keys fall back to defaults, so a hand-edited file cannot crash the
-  app;
-- a file that cannot be parsed is **never overwritten** — it is moved aside as
-  `settings.json.<millis>.corrupt` and a fresh default document is written. The read is
-  done in Rust for exactly this reason: `tauri-plugin-store` ignores deserialize errors
-  and would silently replace the file on the next save;
-- an existing document is left untouched (same bytes, same mtime) until something is
-  actually edited.
-
-The settings window footer shows the resolved path and whether it is writable.
-
-## Settings
-
-Six tabs: **Models, Voice, Avatar, Memory, Skills, Permissions**. Only Models is
-functional; the other five render "Configured in a later milestone."
-
-**Models** has three pickers — chat, vision, utility — over the _active catalog_:
-the synced catalog if one is cached, otherwise the bundled default. Defaults are
-`models.chat = glm-5.3-flash`, `models.vision = gemini-4-argon-contributor`,
-`models.utility = glm-5.3-flash`. Changes persist and survive a restart, and the sidecar picks
-them up on the next turn.
-
-**Subscribing.** The app only ever uses the opencode-go subscription; there are no
-direct Anthropic/OpenAI/Google API keys. The header pill reads
-`subscription key missing — set ALLICE_OPEN_CODE_SUBSCRIPTION_KEY and restart Allice`
-(amber) or `subscription key detected` (green). The key is reduced to a boolean when it crosses
-IPC: its value never reaches the frontend, is never logged, and is never rendered. The check
-happens when the settings page renders — there is no live watcher, hence "restart".
-
-## Model catalog
-
-`src/shared/catalog.ts` is the single TypeScript source of model ids; `core/allice_core/llm/catalog.py`
-mirrors it for the backend, with a test asserting the two lists agree. Each entry carries
-`modality` (`text` / `vision`) and `endpointStyle` (`openai-completions` / `anthropic-messages` /
-`google`).
-
-- **Bundled default: exactly 23 models**, frozen, used offline and as the fallback.
-- **Sync model catalog** (Models tab) fetches
-  `GET https://opencode.ai/inference/go/v1/models` through `tauri-plugin-http` — a plain
-  webview `fetch` would hit CORS. The result is validated, mapped, and written atomically
-  to `opencode.catalog.models` with a `syncedAt` timestamp; the pickers re-render.
-  The last live sync returned **37 models**.
-- A non-empty synced catalog takes precedence over the bundled list for backend routing; the
-  bundled list itself is never replaced. A failed or offline sync leaves the stored catalog and
-  the on-screen picker list untouched and shows an error toast.
-- Auto-sync is available but **off by default** (interval 24 h). When enabled it is
-  evaluated when the settings page opens; there is no background timer.
-- The live endpoint publishes only `id`, `object`, `created`, `owned_by` — no modality or
-  route. Known ids therefore keep their curated route (e.g. Claude stays
-  `anthropic-messages`), and unknown ids default to `openai-completions` with a warning.
-- A previously selected model that disappears from the synced set stays selectable and is
-  labelled "(not in the active catalog)".
-
-Network access is scoped in `src-tauri/capabilities/default.json` to
-`https://opencode.ai/inference/go/*`. Any new outbound origin needs a capability entry.
-
-## Model routing and auth
-
-Each turn, the resolver maps the modality slot (`models.chat` / `models.vision` /
-`models.utility`) to a catalog entry from the active catalog, falling back to the bundled
-metadata and finally to the documented default. Routing then follows the catalog's
-`endpointStyle`, never a hardcoded per-model list:
-
-| `endpointStyle`      | Route                                                       |
-| -------------------- | ----------------------------------------------------------- |
-| `openai-completions` | `https://opencode.ai/inference/go/openai/v1`                |
-| `anthropic-messages` | `https://opencode.ai/inference/go/anthropic/v1`             |
-| `google`, unknown    | warning, then the default chat model via openai-completions |
-
-`opencode.baseUrl` in settings can override the OpenAI-style base URL. Requests carry
-`User-Agent: allice/1.0` and an `x-opencode-session` id that is stable for the sidecar's
-lifetime. Model ids stay bare (`glm-5.3`, not `opencode-go/glm-5.3`).
-
-Auth is exactly one env var, `ALLICE_OPEN_CODE_SUBSCRIPTION_KEY`. When it is unset the provider
-factory raises a typed `NoKeyError` **before** any request; the turn turns into a
-`reply.error`, the stream stays open, and the supervisor does not restart anything.
-
-## Chat window
-
-Message list (`role="log"`, scrollable), a multiline composer (Enter sends, Shift+Enter adds a
-line, IME-safe), and a status chip driven by the transport: `backend: connecting`,
-`backend: connected`, `backend: reconnecting`, `backend: error`.
-
-Sending goes through `POST /chat` and the reply is rendered as it streams:
-
-- `reply.start` creates the answer bubble and its footer with the model id that actually
-  answered — so a routing fallback is visible instead of hidden;
-- `reply.delta` feeds `renderDelta(msgId, text)`, which creates the message on the first chunk,
-  then appends text nodes (no HTML parsing, no re-render);
-- `reply.done` marks the turn finished and strips a residual trailing `[mood:…]` tag;
-- `reply.mood` adds a mood chip (`title` carries the intensity, e.g. `happy (80%)`);
-- `reply.error` renders a message bubble with `role="alert"` reading `Reply failed — <detail>`;
-- `backend.status` errors appear as a header notice. The chip deliberately keeps **transport**
-  state, so a missing key shows the notice and the error bubble while the chip still reads
-  `backend: connected`.
-
-Text only — a payload like `<img src=x onerror=...>` renders as escaped text. Conversation
-history is the rendered DOM, so it is per-window and not persisted yet.
-
-## Python core
-
-`core/` is a uv-managed package, `allice_core`, started by the Rust supervisor and bound to
-`127.0.0.1` on an ephemeral port. The entrypoint prints exactly one `ALICE_PORT=<n>` line on
-stdout and sends all logging to stderr, so stdout stays a protocol channel.
-
-```bash
-cd core
-uv sync
-uv run pytest -q
-uv run python -m allice_core.main               # prints ALICE_PORT=<n>, then serves
-uv run uvicorn allice_core.app:app --port 8765  # manual smoke test: /docs, /health, /events
-```
-
-Debugging notes:
-
-- one sidecar is **one** `uv` process plus two `python.exe` entries on Windows (the venv launcher
-  and the interpreter it starts), with a single listening socket — process count is not evidence
-  of a duplicate;
-- the FastAPI app is factory-built (`create_app`), so the bus, settings provider and model
-  provider can be replaced in tests; the suite makes no network calls;
-- on Windows a deliberately stopped core exits with status 3 (uvicorn re-raises the captured
-  `SIGBREAK`). That is a clean shutdown, not a crash: an exit code is never the crash signal, only
-  a process that vanished (or stopped answering `/health`) without being asked to stop.
-
-`core/README.md` carries the same IPC surface for the Python side.
-
-## Known limitations
-
-- **Only openai-completions routing is proven live.** `anthropic-messages` is unit-tested but has
-  not been exercised against the real gateway, and `google` has no native route: those turns fall
-  back to the default chat model with a warning. Because the bundled default vision model is
-  Google-style, **vision turns currently use the chat model** regardless of the picker.
-- **The sidecar is a dev-mode child, not a bundled binary.** It is launched with `uv run python -m
-  allice_core.main`, so `uv` and the Python toolchain must be installed; shipping a self-contained
-  sidecar is packaging work.
-- **The Models picker → store hop is a human check.** Model switching was proven by editing the
-  settings document and observing `/health` and `reply.start` change with no sync step; automation
-  did not click the picker.
-- **No "stop generating".** A second turn sent mid-stream races the first, and the partial answer
-  becomes part of the conversation history.
-- **A non-trailing mood tag leaks.** Only the trailing `[mood:<name>:<intensity>]` form is
-  stripped, on the server while streaming and again on `reply.done`; a model that puts the tag
-  mid-text leaves it visible.
-- **First Anthropic-style turn is slow.** That SDK is imported lazily (~4–6 s here), paid once per
-  sidecar process.
-- **`restarts` counts consecutive failures**, not restarts this session — it resets after every
-  healthy connect, so the `restarting (1/3)` detail string is the only trace of an attempt budget.
-- **Tray visuals are unreviewed.** Menu actions, hide-to-tray and single-instance were
-  driven end-to-end against the release binary; the tooltip and menu labels were captured,
-  but a physical icon click and the icon's appearance remain human checks.
-- **Catalog metadata is partial.** The live endpoint publishes neither modality nor route:
-  modality is advisory, and every synced id carries either a curated or a fallback
-  `endpointStyle`.
-- **No CSP yet.** `security.csp` is `null` (the official template default); a strict
-  policy is deferred to the packaging milestone because a wrong CSP breaks dev HMR
-  silently.
-- **No installer bundling.** `pnpm tauri build --no-bundle` is the verified path.
-- The bundle identifier `com.allice.app` triggers a macOS-only naming warning during
-  build; it is noise on Windows.
-
-## Regenerating icons
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/generate-icons.ps1
-pnpm tauri icon assets/icon-source.png -o assets/icons
-```
-
-`bundle.icon` entries in `tauri.conf.json` are relative to `src-tauri/`
-(`../assets/icons/...`); a build fails if they are missing.
-
-## Roadmap
-
-Remaining milestones from `.aiw/global-plan.md` (the skeleton shell and the core sidecar are
-done):
-
-1. **Voice loop** — wake word, STT, TTS, barge-in.
-2. **Avatar** — VRM overlay, emotions, lip sync, multi-monitor roaming.
-3. **Memory** — SQLite + sqlite-vec, fact extraction.
-4. **Computer control** — planner/executor, UIA, SendInput, vision grounding.
-5. **Skills system & webcam vision**.
-6. **Integration, packaging & E2E polish** — includes the bundled sidecar binary and a CSP.
 
 ## Conventions
 
-pnpm + Vite + TypeScript (strict) + Vitest + Biome for JS/TS; Cargo with `tauri = "2"`
-pinned to the 2.x line; uv + ruff + mypy (strict) + pytest for Python. Settings key paths
-(`models.chat`, `opencode.catalog.models`, …), window labels, the `ALICE_PORT=` handshake, the
-`allice://sidecar-state` event and the event names in the IPC contract are read by more than one
-milestone — change them deliberately, not incidentally.
+pnpm + Vite + TypeScript (strict) + Vitest + Biome for JS/TS; Cargo with `tauri = "2"`; uv + ruff +
+mypy (strict) + pytest for Python. Biome is scoped away from `src-tauri/`, `core/`, `assets/` and
+`.aiw/` so it can never rewrite Rust, Python or plan files.
+
+Some strings are contracts read by more than one process: the `ALICE_PORT=` handshake, the
+`allice://sidecar-state` event, every name in `EVENT_NAMES`, window labels, settings key paths
+(`models.chat`, `voice.*`, `permissions.*`, …), the data-home file names, and the audit
+vocabulary. Change them deliberately, with both sides in one commit. `pnpm bundle` rebuilds the
+sidecar before the installer because `tauri-build` validates `bundle.resources` while the crate
+compiles — a missing `core/dist-sidecar/allice-core` fails the build, not just the bundle.
+
+## Further reading
+
+- `docs/e2e-runbook.md` — the five live scenarios on an installed build, with their verdicts and the
+  evidence each step leaves.
+- `docs/e2e-evidence/` — committed excerpts (the full raw captures are git-ignored).
+- `.aiw/research/dependency-map-2026-10.md` and `.aiw/research/dependency-alerts-2026-10.md` — what
+  ships, what is held, and why.
+- `.aiw/research/options-report.md` — background: the options considered before this shape was
+  chosen. Historical context only; it does not describe the current tree.
+- `core/README.md` — the Python side's own notes.
+- `.aiw/worklogs/allice-integration-polish.md` — the measurements behind every number in this file.
