@@ -22,6 +22,11 @@ dependencies = [
     # already pulled for ctranslate2. ``[cuda,cudnn]`` adds the cudart/cufft/curand wheels the
     # CUDA execution provider loads; ``voice/stt.py`` registers their ``bin`` dirs.
     "onnxruntime-gpu[cuda,cudnn]>=1.26,<1.27",
+    # The webcam (SP-7 node 5.1) is OpenCV: DSHOW capture, JPEG encode, a small video writer. The
+    # *headless* wheel on purpose — nothing here draws a window, and the GUI build drags Qt on
+    # Windows. Capped below 5: the documented API is the 4.x one (``VideoCapture``/``imencode``/
+    # ``VideoWriter``), and ``>=4.10`` alone resolves to 5.0.0.93 today.
+    "opencv-python-headless>=4.10,<5",
     "pydantic>=2.10",
     "pydantic-ai-slim[openai,anthropic]==2.61.0",
     # The SKILL.md front matter is YAML and the loader parses it with ``yaml.safe_load`` (SP-7).
@@ -48,6 +53,10 @@ dependencies = [
 dev = [
     "httpx>=0.28",
     "mypy>=1.15",
+    # Freezes the sidecar into the onedir bundle the installer ships (SP-8 node 4.1,
+    # `allice-core.spec`). Dev-only on purpose: nothing at run time imports PyInstaller, so it must
+    # never reach the frozen tree (the spec's `excludes` keeps it out even if it did).
+    "pyinstaller>=6.11",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
     "ruff>=0.11",
@@ -127,6 +136,11 @@ module = [
     "pyperclip",
     "mss",
     "mss.*",
+    # OpenCV ships no stubs either. ``vision/webcam.py`` imports ``cv2`` lazily inside its methods
+    # and every frame/capture/writer handle is an opaque ``Any`` by design (the module duck-types
+    # the four calls it makes, which is what lets a test drive it with a fake module).
+    "cv2",
+    "cv2.*",
 ]
 ignore_missing_imports = true
 
@@ -150,12 +164,15 @@ asyncio_mode = "auto"
 # (`uv run pytest -q -m live tests/control/test_image_capability.py -s`). `notepad` is excluded for
 # the same reason one level down: it drives the real Notepad over UIA, so it needs an interactive
 # desktop session and must never run in a headless check
-# (`uv run pytest -q -m notepad tests/control/test_uia_notepad.py`). --strict-markers keeps a typo
-# from silently deselecting a whole module.
-addopts = "-ra -m \"not gpu and not embedding and not live and not notepad\" --strict-markers"
+# (`uv run pytest -q -m notepad tests/control/test_uia_notepad.py`). `e2e` is the cross-feature
+# journey: one process, offline, under a minute, but it builds two app instances and runs a whole
+# day's worth of seams — `uv run pytest -q -m e2e` is how it is asked for, never as a side effect
+# of the unit gate. --strict-markers keeps a typo from silently deselecting a whole module.
+addopts = "-ra -m \"not gpu and not embedding and not live and not notepad and not e2e\" --strict-markers"
 markers = [
     "gpu: needs the prefetched models (whisper weights and/or the Kokoro graph); some also need a CUDA device (deselected by default)",
     "embedding: needs the downloaded fastembed ONNX model (deselected by default)",
     "live: sends one real request to opencode-go (needs ALLICE_OPEN_CODE_SUBSCRIPTION_KEY and network; deselected by default)",
     "notepad: drives the real Notepad through UIA (needs a desktop session; deselected by default)",
+    "e2e: the offline cross-feature journey over create_app's seams (deselected by default)",
 ]
