@@ -1,3 +1,16 @@
+# Supply-chain delay, in MINUTES: 10080 = 7 days. A version must be published this long before pnpm
+# will resolve it (pnpm's unit is minutes, not days). pnpm 11's default is 1440 (1 day); 7 days matches
+# the weekly Dependabot cadence in .github/dependabot.yml, so a PR never asks for a version that is still
+# inside the window.
+#
+# The trade-off is stated, not hidden: a security fix published this morning cannot be installed until it
+# is a week old. The escape hatch is below — add the exact version to `minimumReleaseAgeExclude` in the
+# same commit as the fix, with the advisory in the commit message and the gate transcript in the worklog.
+minimumReleaseAge: 10080
+
+# Versions exempt from the window above. Each entry is `<name>@<version>` and pins ONE version: these were
+# installed at a time when they were younger than the delay (pnpm listed them), so removing an entry means
+# that exact version can no longer be resolved until it ages past the window.
 minimumReleaseAgeExclude:
   - "@biomejs/biome@2.6.3"
   - "@biomejs/cli-android-arm64@2.6.3"

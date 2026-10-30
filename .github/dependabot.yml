@@ -1,0 +1,129 @@
+# Dependabot — the three ecosystems this repository actually ships from.
+#
+# Measured 2026-10-30 (`.aiw/research/dependency-map-2026-10.md`):
+#   npm   /            package.json 5 runtime + 7 dev; pnpm-lock.yaml 129 entries
+#   cargo /src-tauri   Cargo.lock 507 crates
+#   uv    /core        uv.lock 119 packages; the interpreter is pinned to 3.13 by core/.python-version
+#
+# There is still NO CI in this repository (no `.github/workflows/`), and this file does not create one.
+# Dependabot can open a pull request; nothing runs on it. Every bump therefore lands with a pasted
+# command transcript in `.aiw/worklogs/allice-integration-polish.md` — a green check on the PR means
+# nothing until someone has run the gate and pasted it.
+#
+# Held packages (the do-not-bump table, dependency map §9) appear under `ignore` in their ecosystem
+# with the reason, so the updater cannot force a bump across a hold. A hold is a decision with a gate,
+# not a "never touch": release it by editing this file in the same commit as the deliberate bump.
+version: 2
+
+updates:
+  # ------------------------------------------------------------------ npm (repo root, pnpm)
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      # First, and deliberately closed over the whole scope: `@tauri-apps/api`, `cli`, `plugin-http`
+      # and `plugin-store` move together in one PR. The crate half of the pair arrives from the cargo
+      # block below in its own PR; pairing the two is the reviewer's job (batch 3's lockstep rule).
+      tauri-2x-js:
+        patterns:
+          - "@tauri-apps/*"
+      # Dev-only bumps are the cheapest batch: 113 of the 129 lock entries never reach `dist/` (map §2).
+      npm-development:
+        dependency-type: "development"
+        patterns:
+          - "*"
+      npm-production:
+        dependency-type: "production"
+        patterns:
+          - "*"
+    ignore:
+      # HOLD 1 — the Cubism 6 alias in src/pages/overlay/model.ts:161-188 is written against 1.4.0's
+      # shape (`drawables.renderOrders` moved to the model root in 6, and raw WebGLTexture handles are
+      # bound at model.ts:20), so anything past 1.4.0 can move both.
+      - dependency-name: "@jannchie/pixi-live2d-display"
+        versions: [">1.4.0"]
+      # HOLD 2 — pixi.js stays 8.x: the live2d package peers on `^8` and Pixi 9 changes the texture system.
+      - dependency-name: "pixi.js"
+        versions: [">=9.0.0"]
+      # HOLD 3 — the Tauri 2.x family; 3.x is a recorded decision with a gate, never an update PR.
+      - dependency-name: "@tauri-apps/*"
+        versions: [">=3.0.0"]
+
+  # ------------------------------------------------------------------ Rust / cargo (`src-tauri`)
+  - package-ecosystem: "cargo"
+    directory: "/src-tauri"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      # `tauri`, `tauri-build` and `tauri-plugin-*` in one PR — the crate half of HOLD 3's lockstep.
+      tauri-2x-crates:
+        patterns:
+          - "tauri*"
+      # Everything else, so a cargo week is one reviewable PR rather than twenty.
+      cargo-crates:
+        patterns:
+          - "*"
+    ignore:
+      # HOLD 3 — crate side of the Tauri 2.x family (Cargo.toml:10,23,26,27,30,31). Never half a pair:
+      # today the crate resolves to 2.12.5 while the JS side is 2.12.4.
+      - dependency-name: "tauri*"
+        versions: [">=3.0.0"]
+      # HOLD 4 — `windows-sys` 0.61 is called directly for job objects, window styles and the Run key
+      # (Cargo.toml:40-45); 0.61.2 is what Tauri 2 already links, so 0.62 adds a fifth major to the lock.
+      # (The 0.45/0.52 transitive copies are not ours to pin — they belong to jni/ring.)
+      - dependency-name: "windows-sys"
+        versions: [">=0.62.0"]
+    # Not expressible here, recorded so the next reader does not look for it: `rust-version = "1.77.2"`
+    # (Cargo.toml:7) is an MSRV promise that Dependabot does not manage, and `cargo tree -d`'s baseline
+    # (21 names / 44 duplicate blocks) is a manual gate, not an updater setting.
+  # ------------------------------------------------------------------ Python / uv (`core`)
+  - package-ecosystem: "uv"
+    directory: "/core"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      uv-development:
+        dependency-type: "development"
+        patterns:
+          - "*"
+      uv-runtime:
+        dependency-type: "production"
+        patterns:
+          - "*"
+    ignore:
+      # HOLD 5 — `onnxruntime-gpu` stays < 1.27: 1.26.x is the last PyPI build linked against CUDA 12.
+      - dependency-name: "onnxruntime-gpu"
+        versions: [">=1.27.0"]
+      # HOLD 6 — the cu12 stack. `ctranslate2` links cuBLAS 12 / cuDNN 9 at run time and the CUDA payload
+      # is *downloaded*, not shipped, so a cu13 wheel under the same name silently breaks a downloaded tree.
+      - dependency-name: "nvidia-cublas-cu12"
+        versions: [">=13.0.0"]
+      - dependency-name: "nvidia-cudnn-cu12"
+        versions: [">=10.0.0"]
+      # HOLD 7 — `pydantic-ai-slim == 2.61.0` is an exact pin; the agent layer, tool registry and
+      # `capture_run_messages` grounding all sit on its API.
+      - dependency-name: "pydantic-ai-slim"
+        versions: [">2.61.0"]
+    # Not expressible here, recorded so the next reader does not look for it: **Python 3.13** is pinned by
+    # `core/.python-version` and `requires-python` is deliberately left at `>=3.11` (map §9 row 9) — there is
+    # no interpreter bump for the updater to make; and `[tool.uv] exclude-dependencies = ["onnxruntime"]`
+    # (pyproject.toml:72-77) is a resolver guard, not a package the updater can move.

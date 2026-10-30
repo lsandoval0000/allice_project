@@ -1,0 +1,21 @@
+# Default owner for every path in this repository.
+#
+# Derived, not guessed: `git remote -v` → origin https://github.com/lsandoval0000/allice_project.git,
+# so the repository owner is the GitHub account `lsandoval0000` → `@lsandoval0000`. The local git user
+# ("Luis Sandoval", lsandoval0000@gmail.com) is the same person; the remote owner was used because it is
+# the identity GitHub resolves for a review request.
+#
+# Rules are evaluated bottom-up and the last matching pattern wins, so the specific blocks below override
+# the catch-all. Keep the catch-all last only if you turn this file into a multi-owner list.
+*               @lsandoval0000
+
+# Dependency tooling changes the rules for every future bump; they get a human, not just the default.
+/dependabot.yml                @lsandoval0000
+/pnpm-workspace.yaml           @lsandoval0000
+/package.json                  @lsandoval0000
+/pnpm-lock.yaml                @lsandoval0000
+/src-tauri/Cargo.toml          @lsandoval0000
+/src-tauri/Cargo.lock          @lsandoval0000
+/core/pyproject.toml           @lsandoval0000
+/core/uv.lock                  @lsandoval0000
+/core/.python-version          @lsandoval0000
