@@ -58,6 +58,10 @@ class _FakeInfo:
     name: str = ""
     automation_id: str = ""
     rectangle: _FakeRect = field(default_factory=_FakeRect)
+    #: What ``wrapper.process_id()``/``wrapper.class_name()`` answer — the two identifiers
+    #: ``uia.list_windows`` prints beside a title and the ``pid:``/``class:`` locators match.
+    process_id: int = 0
+    class_name: str = ""
     #: What ``element_info.parent`` returns: wired by ``_FakeNode`` so the listing-ancestry rule
     #: (GR-021) can be exercised offline, the way pywinauto's ``UIAElementInfo.parent`` answers.
     parent: _FakeInfo | None = None
@@ -70,14 +74,22 @@ class _FakeNode:
         self.element_info = info
         self._children = list(children or ())
         self._title = info.name
+        #: The parent *node*, so ``parent()`` answers the way ``BaseWrapper.parent()`` does — the
+        #: owning-dialog walk (SP-8 1.1) climbs wrappers, not ``element_info`` objects.
+        self._parent: _FakeNode | None = None
         for child in self._children:
             child.element_info.parent = info
+            child._parent = self
         #: Recorders: the point of a click test is that nothing reached the pointer.
         self.clicks = 0
         self.focused = 0
         #: What a write left behind, and which path it took (``set_edit_text`` vs ``type_keys``).
         self.value = ""
         self.typed = 0
+
+    def parent(self) -> _FakeNode | None:
+        """The parent wrapper (``None`` at the top of the fake tree)."""
+        return self._parent
 
     def children(self) -> list[_FakeNode]:
         return self._children
@@ -94,6 +106,14 @@ class _FakeNode:
 
     def window_text(self) -> str:
         return self._title
+
+    def process_id(self) -> int:
+        """The owner process, as pywinauto's ``BaseWrapper.process_id`` reports it."""
+        return self.element_info.process_id
+
+    def class_name(self) -> str:
+        """The window class, as pywinauto's ``BaseWrapper.class_name`` reports it."""
+        return self.element_info.class_name
 
     def click_input(self) -> None:
         self.clicks += 1
@@ -132,6 +152,8 @@ def _node(
     *,
     rect: _FakeRect | None = None,
     children: list[_FakeNode] | None = None,
+    pid: int = 0,
+    class_name: str = "",
 ) -> _FakeNode:
     """Build one fake node with a 10x10 rectangle unless one is given."""
     info = _FakeInfo(
@@ -139,6 +161,8 @@ def _node(
         name=name,
         automation_id=automation_id,
         rectangle=rect if rect is not None else _FakeRect(),
+        process_id=pid,
+        class_name=class_name,
     )
     return _FakeNode(info, children)
 
@@ -723,6 +747,117 @@ def test_a_window_row_is_still_a_write_target(monkeypatch: pytest.MonkeyPatch) -
     assert row.value == "hola.txt"
 
 
+# ------------------------------------------- SP-8 1.1: the owning dialog decides, not the title
+#
+# The measured defect (GR-032, 2026-10-29 14:20): the task called
+# `uia.set_text(..., "Name", <35 chars>)` against Notepad — the *owner* of the Save As dialog — and
+# the name resolved a file-list cell inside that dialog. `_is_dialog(hit)` was False because the
+# title named a window, so the GR-021 refusal never ran, the cell answered `ok` and kept nothing,
+# and the task ended with no terminal event. The guard is now a property of the element
+# (`_owning_dialog`), so the title a step happens to use cannot switch it off.
+
+
+def test_a_write_addressed_to_the_owner_window_refuses_its_dialogs_listing_cell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before: ``status="ok"``, 32 characters into ``Edit "Name" [System.ItemNameDisplay]``, the
+    dialog's field untouched. After: an ``error`` with ``listingCell``, naming ``File name:``.
+
+    The call shape is GR-032's exactly: the owner window's title, a name only a listing cell
+    carries, a 35-character file name. Nothing is focused and nothing is typed, anywhere in the
+    tree.
+    """
+    dialog = _save_as_dialog()
+    notepad = _node("Window", "Untitled - Notepad", "Notepad", children=[dialog])
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(notepad))
+    field = next(
+        node for node in dialog.descendants() if node.element_info.automation_id == "1001"
+    )
+
+    outcome = asyncio.run(uia.uia_set_text("Untitled - Notepad", "Name", "x" * 35))
+
+    assert outcome.status == "error", outcome.summary
+    assert outcome.data["listingCell"] is True
+    assert outcome.data["written"] is False
+    resolved = outcome.data["resolved"]
+    assert isinstance(resolved, dict), resolved
+    assert resolved["controlType"] == "Edit"
+    assert resolved["name"] == "Name"
+    assert resolved["automationId"] == "System.ItemNameDisplay"
+    # The refusal names the dialog's real field, and the dialog it belongs to — not the window the
+    # step happened to address, which would send the model looking in the wrong place.
+    assert 'Edit "File name:" [1001]' in outcome.detail, outcome.detail
+    assert outcome.data["window"] == "Save As", outcome.data["window"]
+    assert field.value == ""
+    assert all(node.typed == 0 and node.value == "" for node in notepad.descendants()), (
+        "a write landed"
+    )
+    assert all(node.focused == 0 for node in notepad.descendants()), "a refusal must not focus"
+
+
+def test_the_owner_windows_real_field_is_still_writable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The guard is about *cells*: the same owner-window title reaches the dialog's real field."""
+    dialog = _save_as_dialog()
+    notepad = _node("Window", "Untitled - Notepad", "Notepad", children=[dialog])
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(notepad))
+
+    outcome = asyncio.run(uia.uia_set_text("Untitled - Notepad", "File name:", "informe.txt"))
+
+    assert outcome.status == "ok", outcome.detail
+    resolved = outcome.data["resolved"]
+    assert isinstance(resolved, dict), resolved
+    assert resolved["automationId"] == "1001"
+
+
+def test_an_exact_name_tie_prefers_a_real_field_over_a_listing_cell() -> None:
+    """A cell cannot outrank a non-listing control of the same kind (``_preference``, SP-8 1.1).
+
+    A dialog that carries a real ``Edit "Name"`` *and* a file list whose rows are also
+    ``Edit "Name"`` must resolve to the field: the cell would accept the write and keep nothing.
+    """
+    field = _node("Edit", "Name", "2002")
+    cell = _node("Edit", "Name", "System.ItemNameDisplay")
+    dialog = _node(
+        "Window",
+        "Rename",
+        "",
+        children=[_node("List", "Items", "ListView", children=[cell]), field],
+    )
+
+    assert uia._find_control(dialog, "Name") is field
+
+
+def test_the_owning_dialog_is_the_nested_dialog_and_never_the_window_itself() -> None:
+    """``_owning_dialog`` climbs to the owned dialog; a top-level window is not one."""
+    dialog = _save_as_dialog()
+    editor = _node("Edit", "Text Editor", "15")
+    _node("Window", "Untitled - Notepad", "Notepad", children=[editor, dialog])
+    cell = next(
+        node
+        for node in dialog.descendants()
+        if node.element_info.automation_id == "System.ItemNameDisplay"
+    )
+
+    assert uia._owning_dialog(cell) is dialog
+    assert uia._owning_dialog(editor) is None, "a control in a window is not in a dialog"
+    assert uia._owning_dialog(dialog) is None, "a top-level window is the window, not a dialog"
+
+
+def test_the_owning_dialog_walk_is_bounded_like_the_listing_walk() -> None:
+    """A cell too far below the dialog is not attributed to it: the walk shares the listing bound.
+
+    The bound is the same constant ``_is_listing_cell`` uses, so the two cannot disagree about what
+    a dialog is — and a pathological tree cannot spend a chain of COM round trips on one write.
+    """
+    cell = _node("Edit", "Name", "System.ItemNameDisplay")
+    deep: _FakeNode = cell
+    for _level in range(uia._LISTING_ANCESTRY_DEPTH + 1):
+        deep = _node("Pane", children=[deep])
+    _node("Window", "Save As", "", children=[deep])
+
+    assert uia._owning_dialog(cell) is None
+
+
 def test_a_zero_area_control_is_refused_before_the_pointer_moves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1055,3 +1190,236 @@ def test_a_zero_area_item_hidden_from_the_tree_is_still_refused_by_name(
 def test_typed_text_escapes_the_key_parser(text: str, typed: str) -> None:
     """The ``type_keys`` fallback must not swallow the characters its parser treats as modifiers."""
     assert uia.escape_keys(text) == typed
+
+
+# ---------------------------- GR-035 / node 8.1: the inventory and the locators
+# The measured failure: the packaged run reached 2 of 3 apps twice and died on
+# `failed 6 times without acting ... (the last was uia.read_tree)`. The model *had* asked for the
+# window list (5 read-only calls) and still could not see `File Explorer`: 500 characters plus a
+# list reducer that kept 12, 9, 7 … 1 four-key objects cut it out, so it guessed localized titles.
+# These tests build the 12-window desktop of attempt 2 and pin the whole chain: the inventory, the
+# miss's candidates, and the identity locators that make a title optional.
+
+
+def _twelve_windows() -> list[_FakeNode]:
+    """GR-035's desktop: one real ``File Explorer`` among eleven Notepad-shaped windows, Z-order.
+
+    The Explorer window is first because that is the Z-order the desktop walk reports (the
+    foreground window first), and it carries three children so a tree read of it is usable.
+    """
+    explorer = _node(
+        "Window",
+        "File Explorer",
+        pid=9256,
+        class_name="CabinetWClass",
+        children=[
+            _node("TreeItem", "Home", "HomeTreeItem", pid=9256, class_name="SysTreeView32"),
+            _node("ListItem", "Documents", "DocumentsItem", pid=9256, class_name="UIItemsView"),
+            _node("Edit", "Search", "SearchBox", pid=9256, class_name="Edit"),
+        ],
+    )
+    notepads = [
+        _node(
+            "Window",
+            f"Document {index} - Notepad",
+            pid=1000 + index,
+            class_name="Notepad",
+            children=[_node("Edit", "Text Editor", "15", pid=1000 + index, class_name="Edit")],
+        )
+        for index in range(1, 12)
+    ]
+    return [explorer, *notepads]
+
+
+def test_a_twelve_window_desktop_reaches_the_model_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """8.1 (a) — before: the 500-character budget and the list reducer kept 9 of 12 objects with
+    clipped titles, so ``File Explorer`` never arrived; after: the rendered observation carries all
+    twelve lines, each with its pid and class, inside the tool's own budget.
+    """
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    outcome = asyncio.run(planner_module.list_windows())
+
+    assert outcome.status == "ok"
+    assert outcome.data["windowCount"] == 12
+    raw_lines = outcome.data["lines"]
+    assert isinstance(raw_lines, list), raw_lines
+    lines = [str(line) for line in raw_lines]
+    assert lines[0] == "File Explorer (CabinetWClass, pid 9256)", lines[0]
+    assert len(lines) == 12, lines
+    for index in range(1, 12):
+        assert lines[index] == f"Document {index} - Notepad (Notepad, pid {1000 + index})", lines
+
+    payload = {"status": outcome.status, "summary": outcome.summary, "data": dict(outcome.data)}
+    rendered = planner_module._render(payload, limit=planner_module.WINDOW_LIST_CHARS)
+    assert len(rendered) <= planner_module.WINDOW_LIST_CHARS, len(rendered)
+    for line in lines:
+        assert line in rendered, rendered
+    assert json.loads(rendered)["data"]["windowCount"] == 12
+
+    # The budget is what buys it: the same payload at the default 500 still loses windows — the
+    # "before" half of this test, kept so a future edit cannot quietly drop the per-tool budget.
+    default = json.loads(planner_module._render(payload, limit=MAX_OBSERVATION_CHARS))
+    kept = default["data"]["lines"]
+    assert isinstance(kept, list)
+    assert len([line for line in kept if not str(line).startswith("…")]) < 12, kept
+
+
+def test_the_window_list_keeps_its_machine_record_and_adds_the_model_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The primitive's payload stays complete: ``app.launch`` reads ``data["windows"]`` itself."""
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    listed = asyncio.run(uia.uia_windows())
+
+    records = listed.data["windows"]
+    assert isinstance(records, list), records
+    assert len(records) == 12
+    first = records[0]
+    assert isinstance(first, dict), first
+    assert set(first) == {"title", "pid", "class_name", "rect"}
+    assert first["title"] == "File Explorer"
+    assert first["pid"] == 9256
+    lines = listed.data["lines"]
+    assert isinstance(lines, list), lines
+    assert lines[0] == "File Explorer (CabinetWClass, pid 9256)"
+
+
+def test_a_larger_desktop_names_how_many_lines_the_cap_hid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap is never silent: the last line says how many windows are not shown."""
+    windows = [
+        _node("Window", f"Window {index} - Notepad", pid=2000 + index, class_name="Notepad")
+        for index in range(60)
+    ]
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    listed = asyncio.run(uia.uia_windows())
+
+    lines = listed.data["lines"]
+    assert isinstance(lines, list)
+    assert len(lines) == uia.MAX_WINDOW_LINES + 1
+    assert lines[-1] == f"… (+{60 - uia.MAX_WINDOW_LINES} more)", lines[-1]
+    assert listed.data["windowCount"] == 60
+
+def test_a_locator_miss_names_the_candidates_foreground_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """8.1 (b) — before: a miss answered only ``searched 12 top-level window(s)``; after: the
+    windows it enumerated travel in ``data.candidates`` and the detail quotes them.
+    """
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    outcome = asyncio.run(uia.uia_tree("Explorador de archivos"))
+
+    assert outcome.status == "error"
+    assert outcome.target_missing is True
+    assert outcome.tree_unusable is False
+    assert outcome.data["targetMissing"] is True
+    candidates = outcome.data["candidates"]
+    assert isinstance(candidates, list), candidates
+    assert len(candidates) == uia.MAX_WINDOW_CANDIDATES
+    rows = [candidate for candidate in candidates if isinstance(candidate, dict)]
+    assert len(rows) == uia.MAX_WINDOW_CANDIDATES
+    assert all(set(row) == {"title", "pid", "class"} for row in rows)
+    assert rows[0] == {"title": "File Explorer", "pid": 9256, "class": "CabinetWClass"}
+    # Foreground first: the whole list is the desktop's Z-order, not an arbitrary sample.
+    assert [row["title"] for row in rows][:3] == [
+        "File Explorer",
+        "Document 1 - Notepad",
+        "Document 2 - Notepad",
+    ]
+    assert "File Explorer" in outcome.detail
+    assert "uia.list_windows" in outcome.detail
+    assert "12 top-level window(s)" in outcome.detail
+    assert outcome.summary == "no window or dialog matches 'Explorador de archivos'"
+
+
+@pytest.mark.parametrize(
+    ("locator", "title"),
+    [
+        ("File Explorer", "File Explorer"),  # bare text: today's title matching
+        ("title:File Explorer", "File Explorer"),
+        ("title:file explorer", "File Explorer"),
+        ("pid:9256", "File Explorer"),
+        ("class:CabinetWClass", "File Explorer"),
+        ("class:cabinetwclass", "File Explorer"),
+        ("pid:1003", "Document 3 - Notepad"),
+    ],
+)
+def test_the_resolver_accepts_title_pid_and_class_locators(
+    locator: str, title: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """8.1 (c): identity, not a display title — each prefix proven on the same fake desktop."""
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    hit = uia._find_window(locator)
+
+    assert hit.wrapper.window_text() == title, locator
+    assert hit.nested is False
+
+
+def test_the_exe_locator_matches_the_process_that_owns_the_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``exe:`` names the executable; the frontmost window of that process is the answer."""
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+    executable = {9256: "explorer.exe", **{1000 + index: "notepad.exe" for index in range(1, 12)}}
+    monkeypatch.setattr(uia, "_exe_names", lambda: executable)
+
+    assert uia._find_window("exe:explorer.exe").wrapper.window_text() == "File Explorer"
+    # Without the extension too, and mixed case: a model should not have to know the spelling.
+    assert uia._find_window("exe:EXPLORER").wrapper.window_text() == "File Explorer"
+    assert uia._find_window("exe:notepad.exe").wrapper.window_text() == "Document 1 - Notepad"
+
+
+def test_two_windows_on_one_pid_resolve_to_the_frontmost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Z-order decides a tie, so the window a person is looking at is the one addressed."""
+    front = _node("Window", "Front - Notepad", pid=4242, class_name="Notepad")
+    back = _node("Window", "Back - Notepad", pid=4242, class_name="Notepad")
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(front, back))
+
+    assert uia._find_window("pid:4242").wrapper is front
+    assert uia._find_window("class:Notepad").wrapper is front
+
+
+def test_a_bare_title_still_ranks_exact_before_substring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The documented order is preserved: a partial title that comes first does not win."""
+    partial = _node("Window", "Notepad - notas.txt", pid=1, class_name="Notepad")
+    exact = _node("Window", "Notepad", pid=2, class_name="Notepad")
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(partial, exact))
+
+    assert uia._find_window("Notepad").wrapper is exact
+    assert uia._find_window("title:Notepad").wrapper is exact
+
+
+def test_the_actions_inherit_the_identity_locators(monkeypatch: pytest.MonkeyPatch) -> None:
+    """8.1 (c): the four actions inherit it — they all resolve through ``_find_window``."""
+    windows = _twelve_windows()
+    monkeypatch.setattr(uia, "_desktop", lambda: _desktop_with(*windows))
+
+    read = asyncio.run(uia.uia_tree("pid:9256"))
+    assert read.status == "ok", read.detail
+    assert read.data["window"] == "File Explorer"
+
+    clicked = asyncio.run(uia.uia_click("class:CabinetWClass", "Documents"))
+    assert clicked.status == "ok", clicked.detail
+
+    wrote = asyncio.run(uia.uia_set_text("title:File Explorer", "Search", "hola"))
+    assert wrote.status == "ok", wrote.detail
+
+    read_back = asyncio.run(uia.uia_get_text("pid:9256", "Search"))
+    assert read_back.status == "ok", read_back.detail
+    assert read_back.data["window"] == "File Explorer"
+

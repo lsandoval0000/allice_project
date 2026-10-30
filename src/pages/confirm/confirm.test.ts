@@ -155,6 +155,8 @@ interface Sidecar {
     online: boolean;
     decisionStatus: number;
     decisionBody: unknown;
+    /** `true` makes the decision POST reject the way a lost reply does. */
+    decisionThrows: boolean;
   };
   readonly deps: ConfirmApiDeps;
 }
@@ -169,6 +171,7 @@ function createSidecar(): Sidecar {
     online: true,
     decisionStatus: 200,
     decisionBody: { requestId: REQUEST.requestId, decision: "approved", resolved: true },
+    decisionThrows: false,
   };
   const fetch: ConfirmFetchLike = async (input, init) => {
     calls.push({ url: input, method: init?.method ?? "GET", body: init?.body });
@@ -185,6 +188,9 @@ function createSidecar(): Sidecar {
           requests: state.requests,
         }),
       };
+    }
+    if (state.decisionThrows) {
+      throw new Error("reset by peer");
     }
     return {
       ok: state.decisionStatus >= 200 && state.decisionStatus < 300,
@@ -245,6 +251,16 @@ async function mount(deps: ConfirmApiDeps, clock: Clock): Promise<HTMLElement> {
   return root;
 }
 
+/**
+ * True once the page has latched an outcome and is waiting for the queue to drop the id.
+ *
+ * The poll starts at mount (SP-8 1.4), so "an interval exists" no longer says a click was
+ * processed — the status line is what proves the POST's answer landed.
+ */
+function settled(): boolean {
+  return textOf(CONFIRM_STATUS_ID).includes("leave the queue");
+}
+
 beforeEach(() => {
   document.body.innerHTML = `<div id="${CONFIRM_ROOT_ID}"></div>`;
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
@@ -286,7 +302,7 @@ describe("the decision page", () => {
     await mount(sidecar.deps, clock);
 
     click(CONFIRM_APPROVE_ID);
-    await settleUntil(() => clock.intervalCount() > 0, "start polling after an approval");
+    await settleUntil(settled, "latch the recorded approval");
 
     expect(sidecar.calls.at(-1)).toEqual({
       url: "http://127.0.0.1:41234/control/requests/req-1",
@@ -297,7 +313,34 @@ describe("the decision page", () => {
     expect(POLL_INTERVAL_MS).toBe(1000);
     expect(textOf(CONFIRM_STATUS_ID)).toContain("Approved");
     expect(textOf(CONFIRM_STATUS_ID)).toContain("waiting for the request to leave the queue");
+    // A recorded answer is terminal: both buttons are dead from here on.
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
     // The request is still in the queue, so nothing closes yet.
+    expect(closed(invocations)).toBe(false);
+  });
+
+  it("latches a recorded answer: a second click and a later poll cannot re-enable the buttons", async () => {
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    await mount(sidecar.deps, clock);
+
+    click(CONFIRM_APPROVE_ID);
+    await settleUntil(settled, "latch the recorded approval");
+    const posts = sidecar.calls.filter((call) => call.method === "POST").length;
+
+    // A second click while the request is still (briefly) listed is a no-op: no second POST.
+    click(CONFIRM_DENY_ID);
+    await Promise.resolve();
+    expect(sidecar.calls.filter((call) => call.method === "POST")).toHaveLength(posts);
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
+
+    // A poll that still sees the request must not revive the surface either.
+    await clock.tick();
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
     expect(closed(invocations)).toBe(false);
   });
 
@@ -313,7 +356,7 @@ describe("the decision page", () => {
     await mount(sidecar.deps, clock);
 
     click(CONFIRM_DENY_ID);
-    await settleUntil(() => clock.intervalCount() > 0, "start polling after a refusal");
+    await settleUntil(settled, "latch the recorded refusal");
 
     expect(sidecar.calls.at(-1)).toEqual({
       url: "http://127.0.0.1:41234/control/requests/req-1",
@@ -330,7 +373,7 @@ describe("the decision page", () => {
     await mount(sidecar.deps, clock);
 
     click(CONFIRM_APPROVE_ID);
-    await settleUntil(() => clock.intervalCount() > 0, "start polling after an approval");
+    await settleUntil(settled, "latch the recorded approval");
 
     // The gate concluded: the request is gone, and a newer one is already waiting. This window's
     // question is over — closing is the only correct outcome.
@@ -345,6 +388,102 @@ describe("the decision page", () => {
     expect(clock.intervalCount()).toBe(0);
   });
 
+  it("watches the queue from mount: a request that expires unanswered closes the window", async () => {
+    // The SP-8 gate's live measurement: a request was raised, nobody answered, the gate's 90 s
+    // expired it — and the window stayed on screen with both answers live, having never re-read
+    // `GET /control/pending`. A request that leaves the queue unanswered is as terminal as an
+    // answered one, so the page must already be watching before the first click.
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.requests = [REQUEST];
+
+    await mount(sidecar.deps, clock);
+
+    expect(clock.intervalPeriods()).toEqual([POLL_INTERVAL_MS]);
+
+    // The gate concluded the request without an answer: it is gone from the queue.
+    sidecar.state.requests = [];
+    await clock.tick();
+
+    expect(closed(invocations)).toBe(true);
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
+    // Nothing was ever posted: the person made no choice, and a click must not be invented here.
+    expect(sidecar.calls.every((call) => call.method === "GET")).toBe(true);
+    expect(clock.intervalCount()).toBe(0);
+  });
+
+  it("adopts a request raised while its own question disappeared, so the new id is the one answered", async () => {
+    // The risk the gate named: a window opened for request A, A expires, request B is raised and
+    // `show_confirm` only focuses the window that is already open. The page therefore has to move
+    // itself onto B — answering A's dead id would leave B unanswered forever.
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.requests = [REQUEST];
+
+    await mount(sidecar.deps, clock);
+    expect(textOf(CONFIRM_TOOL_ID)).toBe("input.send");
+
+    // A expired unanswered; B is now the only live request.
+    sidecar.state.requests = [NEWER];
+    await clock.tick();
+
+    expect(closed(invocations)).toBe(false);
+    expect(textOf(CONFIRM_TOOL_ID)).toBe("uia.act");
+    expect(textOf(CONFIRM_SUMMARY_ID)).toBe("Click Save");
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(false);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(false);
+    expect(document.activeElement).toBe(buttonOf(CONFIRM_DENY_ID));
+
+    click(CONFIRM_APPROVE_ID);
+    await settleUntil(
+      () => sidecar.calls.some((call) => call.method === "POST"),
+      "post the answer",
+    );
+
+    // The answer is for the request that is actually waiting, not the one this window opened with.
+    expect(sidecar.calls.at(-1)).toEqual({
+      url: "http://127.0.0.1:41234/control/requests/req-2",
+      method: "POST",
+      body: JSON.stringify({ decision: "approve" }),
+    });
+  });
+
+  it("keeps an unanswered, still-live request answerable across polls", async () => {
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.requests = [REQUEST];
+
+    await mount(sidecar.deps, clock);
+    await clock.tick();
+    await clock.tick();
+
+    expect(closed(invocations)).toBe(false);
+    expect(textOf(CONFIRM_TOOL_ID)).toBe("input.send");
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(false);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(false);
+  });
+
+  it("does not close an unanswered question over a queue it could not read", async () => {
+    // A poll that fails proves nothing about the request: closing then would silently drop a
+    // question that may still be waiting for exactly this answer.
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.requests = [REQUEST];
+
+    await mount(sidecar.deps, clock);
+    sidecar.state.online = false;
+    await clock.tick();
+
+    expect(closed(invocations)).toBe(false);
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(false);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(false);
+  });
+
   it("treats a 409 as already answered instead of an error, then closes when the id is gone", async () => {
     const sidecar = createSidecar();
     const clock = createClock();
@@ -354,10 +493,13 @@ describe("the decision page", () => {
     await mount(sidecar.deps, clock);
 
     click(CONFIRM_APPROVE_ID);
-    await settleUntil(() => clock.intervalCount() > 0, "start polling after a 409");
+    await settleUntil(settled, "latch a 409 as already answered");
 
     expect(textOf(CONFIRM_STATUS_ID)).toContain("already answered");
     expect(textOf(CONFIRM_STATUS_ID)).not.toContain("already decided or has expired");
+    // 409 is terminal too: the request is over, so both buttons are dead.
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
 
     sidecar.state.requests = [];
     await clock.tick();
@@ -365,37 +507,99 @@ describe("the decision page", () => {
     expect(closed(invocations)).toBe(true);
   });
 
-  it("keeps both buttons usable and never closes when the POST fails", async () => {
+  it("treats a 404 as terminal: the request is gone, so both buttons die for good", async () => {
     const sidecar = createSidecar();
     const clock = createClock();
     const invocations = installTauriStub();
     sidecar.state.decisionStatus = 404;
     sidecar.state.decisionBody = { detail: "request req-1 is not pending" };
     await mount(sidecar.deps, clock);
+    // A 404 means *this* id is not pending; a newer request may still be queued and must not
+    // make the page think its own question is still open.
+    sidecar.state.requests = [NEWER];
 
     click(CONFIRM_APPROVE_ID);
     await settleUntil(
-      () => textOf(CONFIRM_STATUS_ID).includes("not pending"),
-      "draw the sidecar's detail",
+      () => textOf(CONFIRM_STATUS_ID).includes("no longer pending"),
+      "latch a 404 as terminal",
     );
 
-    expect(textOf(CONFIRM_STATUS_ID)).toBe("request req-1 is not pending");
+    expect(textOf(CONFIRM_STATUS_ID)).toContain("no longer pending");
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
+
+    // A second click cannot revive it or send another answer.
+    const posts = sidecar.calls.filter((call) => call.method === "POST").length;
+    click(CONFIRM_DENY_ID);
+    await Promise.resolve();
+    expect(sidecar.calls.filter((call) => call.method === "POST")).toHaveLength(posts);
+
+    await clock.tick();
+    expect(closed(invocations)).toBe(true);
+  });
+
+  it("treats a lost reply as terminal when the queue proves the answer was recorded", async () => {
+    // The GR-030 shape: the sidecar recorded the decision but the reply never reached the page.
+    // The request is gone from the queue, so the page must latch instead of offering a second
+    // answer that can only be a 409.
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.decisionThrows = true;
+    await mount(sidecar.deps, clock);
+    sidecar.state.requests = [NEWER];
+
+    click(CONFIRM_DENY_ID);
+    await settleUntil(
+      () => textOf(CONFIRM_STATUS_ID).includes("no longer pending"),
+      "latch a lost reply as terminal",
+    );
+
+    expect(textOf(CONFIRM_STATUS_ID)).toContain("no longer pending");
+    expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(true);
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
+
+    const posts = sidecar.calls.filter((call) => call.method === "POST").length;
+    click(CONFIRM_APPROVE_ID);
+    await Promise.resolve();
+    expect(sidecar.calls.filter((call) => call.method === "POST")).toHaveLength(posts);
+
+    await clock.tick();
+    expect(closed(invocations)).toBe(true);
+  });
+
+  it("keeps a real transport failure retryable while the request is still queued", async () => {
+    const sidecar = createSidecar();
+    const clock = createClock();
+    const invocations = installTauriStub();
+    sidecar.state.decisionThrows = true;
+    await mount(sidecar.deps, clock);
+
+    click(CONFIRM_APPROVE_ID);
+    await settleUntil(
+      () => textOf(CONFIRM_STATUS_ID).includes("reset by peer"),
+      "draw the transport failure",
+    );
+
+    expect(textOf(CONFIRM_STATUS_ID)).toContain("reset by peer");
     expect(buttonOf(CONFIRM_APPROVE_ID).disabled).toBe(false);
     expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(false);
-    expect(clock.intervalCount()).toBe(0);
+    // Nothing is proven, so the window stays and the queue is watched for a late answer.
     expect(clock.delayCount()).toBe(0);
     expect(closed(invocations)).toBe(false);
 
-    // Usable means usable: the second attempt goes through and starts the watch.
+    // Usable means usable: the second attempt goes through and latches.
+    sidecar.state.decisionThrows = false;
     sidecar.state.decisionStatus = 200;
     sidecar.state.decisionBody = {
       requestId: REQUEST.requestId,
-      decision: "approved",
+      decision: "denied",
       resolved: true,
     };
     click(CONFIRM_DENY_ID);
-    await settleUntil(() => clock.intervalCount() > 0, "accept a retry after a failed answer");
+    await settleUntil(() => textOf(CONFIRM_STATUS_ID).includes("Denied"), "accept a retry");
     expect(sidecar.calls.at(-1)?.body).toBe(JSON.stringify({ decision: "deny" }));
+    expect(buttonOf(CONFIRM_DENY_ID).disabled).toBe(true);
   });
 
   it("shows 'Nothing to confirm' and closes itself after 1.5 s", async () => {

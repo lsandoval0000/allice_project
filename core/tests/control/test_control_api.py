@@ -243,6 +243,62 @@ async def test_the_asgi_round_trip_approves_a_parked_request() -> None:
     assert rows[0]["outcome"] == "allowed"
 
 
+async def test_a_decided_request_leaves_the_queue_in_the_same_event_loop_turn() -> None:
+    """SP-8 1.4(b): the queue stops offering a request the POST just answered — immediately.
+
+    ``Gate.resolve`` sets the waiter's future synchronously, but the entry is popped only when the
+    waiter runs its ``finally``, a couple of event-loop turns later. ``GET /control/pending`` is
+    the confirm window's truth, so it must not list a decided request in between: a client that
+    posts and then reads would otherwise see a question whose only remaining answer is a 409.
+
+    No sleep and no retry: the very next read must already be empty. The waiter still concludes
+    exactly once (one audit row, one ``permission.resolved``), and the gate's first-answer-wins
+    semantics are unchanged — a second POST is still a 409.
+    """
+    bus = EventBus()
+    app = _app(ControlService(_provider(), bus=bus, timeout=5.0), bus=bus)
+    control: ControlService = app.state.control
+
+    with bus.subscribe() as queue:
+        waiting = asyncio.create_task(
+            control.gate.request(
+                _delete_spec(),
+                task_id="task-immediate",
+                summary="fs.delete hola.txt",
+            )
+        )
+        announced = await asyncio.wait_for(queue.get(), 1.0)
+        request_id = announced.payload["requestId"]
+
+        async with _client(app) as client:
+            before = await client.get("/control/pending")
+            assert [row["requestId"] for row in before.json()["requests"]] == [request_id]
+
+            answered = await client.post(
+                f"/control/requests/{request_id}", json={"decision": "deny"}
+            )
+            assert answered.status_code == 200
+
+            # The same task, the next await: no timer, no retry, no "eventually".
+            after = await client.get("/control/pending")
+            assert after.json()["requests"] == []
+            assert control.pending == ()
+
+            assert await asyncio.wait_for(waiting, 1.0) is False
+            resolved = await asyncio.wait_for(queue.get(), 1.0)
+            assert resolved.name == PERMISSION_RESOLVED
+            assert resolved.payload["requestId"] == request_id
+
+            again = await client.post(
+                f"/control/requests/{request_id}", json={"decision": "approve"}
+            )
+
+    assert again.status_code == 409
+    rows = _audit_rows()
+    assert [row["decision"] for row in rows] == ["denied"]
+    assert rows[0]["taskId"] == "task-immediate"
+
+
 async def test_deny_resolves_the_waiter_as_false_and_is_audited() -> None:
     control = ControlService(_provider(), timeout=5.0)
     app = _app(control)

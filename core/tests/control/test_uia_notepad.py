@@ -72,6 +72,25 @@ def _reported_title(outcome: Observation) -> str:
     return value
 
 
+def _listing_cell_name(lines: list[str]) -> str:
+    """The name of the dialog's first shell property cell — ``Name`` on an English Windows.
+
+    The measured Save As dialog names its file-list column cells ``Name``/``Date modified``/… and
+    gives them automation ids in the ``System.`` namespace; GR-032's write aimed at the first of
+    them. Reading the name from the rendered tree keeps the test honest on a Spanish Windows
+    (``Nombre``) without weakening what it proves: a name that **only a listing cell carries**.
+    """
+    for line in lines:
+        if "[System." not in line:
+            continue
+        quoted = line.split('"')
+        if len(quoted) >= 3 and quoted[1].strip():
+            return quoted[1]
+    pytest.fail(
+        "the dialog's listing has no shell property cell to aim a write at:\n" + "\n".join(lines)
+    )
+
+
 async def _wait_for_notepad(pid: int) -> list[dict[str, Any]]:
     """The windows of ``pid``, polled until UIA can see at least one."""
     deadline = time.monotonic() + WINDOW_TIMEOUT_SECONDS
@@ -194,12 +213,15 @@ async def _open_save_as() -> Observation:
 async def test_the_save_as_dialog_is_reachable_by_its_title(
     notepad: subprocess.Popen[bytes],
 ) -> None:
-    """Node 5.1(a), live: the dialog ``ctrl+s`` opens is a descendant of Notepad, and it is usable.
+    """Node 5.1(a) + SP-8 1.1, live: the dialog ``ctrl+s`` opens is a descendant of Notepad, it is
+    usable, and a write aimed at a *listing cell* is refused while the real field still takes text.
 
-    Three claims, all measured rather than assumed: the dialog resolves from the title a model would
+    Four claims, all measured rather than assumed: the dialog resolves from the title a model would
     use (it is *not* in ``Desktop.windows()``, which is why this failed on 2026-10-28); its editable
-    field is in the head of the rendered tree (so the 500-character observation keeps it); and the
-    field accepts a path, which is what finishes the scenario.
+    field is in the head of the rendered tree (so the 500-character observation keeps it); a write
+    addressed to the **owner window** by a name only a file-list cell carries is refused with the
+    field named — the GR-032 shape, which used to land in the cell and report ``ok``; and the field
+    itself still accepts a path, which is what finishes the scenario.
 
     The dialog is closed with Escape and Notepad is terminated by the fixture: nothing is saved.
     """
@@ -221,6 +243,19 @@ async def test_the_save_as_dialog_is_reachable_by_its_title(
             "the head of a save dialog must be its file-name field, not its chrome: " + field
         )
         assert not any("Date modified" in line for line in lines[1:4]), lines[:4]
+
+        # GR-032 / SP-8 1.1, live: the stopping call of the fifth attempt was a write addressed to
+        # the *owner* window (`Notepad`) with a name only a listing cell carries (`Name`), which
+        # resolved the file-list cell and reported success. It must now be refused, and the refusal
+        # must name the dialog's real field so the model can correct itself in one step.
+        owner = (await _wait_for_notepad(notepad.pid))[0]["title"]
+        cell = _listing_cell_name(lines)
+        refused = await uia.uia_set_text(str(owner), cell, "sp8_1_1_refused.txt")
+        assert refused.status == "error", refused.summary
+        assert refused.data["listingCell"] is True
+        assert refused.data["written"] is False
+        assert f'Edit "{name}"' in refused.detail, refused.detail
+        assert refused.data["window"] == _reported_title(dialog), refused.data["window"]
 
         # Reachable *and* writable: the model's next step is uia.set_text(window, control, path).
         # GR-020 rider 1, live: the name "File name:" matches both the dialog's *label* and its

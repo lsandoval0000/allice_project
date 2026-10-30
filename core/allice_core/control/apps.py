@@ -14,7 +14,10 @@ to this file and a new row in the test's expected table; there is no other way i
 
 **One spawn seam.** :func:`_spawn` is the only function in the package that creates a process, which
 is what lets a test prove that a refused name never reached the OS: the spy on that one function
-records zero calls. Everything else here reads (a process snapshot, the window list) or decides.
+records zero calls. It is also the only process creation in the sidecar that asks to leave the
+supervisor's Windows job object (:data:`CREATE_BREAKAWAY_FROM_JOB`), because an application a task
+opened is the person's work and must outlive a sidecar restart. Everything else here reads (a
+process snapshot, the window list) or decides.
 
 **"Already open" is a running process, and its title is read when there is one.** Launching an app
 the person is already looking at should not produce a second copy, so the first step is a reading of
@@ -45,6 +48,7 @@ import asyncio
 import ctypes
 import logging
 import subprocess
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -60,6 +64,7 @@ from allice_core.control.uia import WindowInfo
 __all__ = [
     "ALLOWED_ALIASES",
     "CAPABILITIES",
+    "CREATE_BREAKAWAY_FROM_JOB",
     "LAUNCHABLE",
     "ProcessInfo",
     "launch",
@@ -306,6 +311,25 @@ def _already_running(executable: str, pid: int, title: str) -> Observation:
 # --------------------------------------------------------------------------- the one spawn
 
 
+#: ``CREATE_BREAKAWAY_FROM_JOB``: the only flag that makes a child leave the supervisor's Windows
+#: job object. The job is created with ``JOB_OBJECT_LIMIT_BREAKAWAY_OK`` as well
+#: (``src-tauri/src/sidecar.rs``), and a job that does not allow breakaway refuses this call with
+#: ``ERROR_ACCESS_DENIED`` (``PermissionError``).
+#:
+#: It is used for exactly one thing: an application a task opened must survive a sidecar restart.
+#: The job's ``KILL_ON_JOB_CLOSE`` is what makes a restart (or an Allice crash) take the sidecar's
+#: tree down, and without this flag it would take the person's document with it — which is what
+#: GR-032 measured. Nothing else the sidecar starts asks to leave: the skill sandbox child
+#: (``allice_core.skills.sandbox``) is started by its own ``Popen`` without the flag and still dies
+#: with its job.
+CREATE_BREAKAWAY_FROM_JOB: Final[int] = 0x0100_0000
+
+#: What :func:`_spawn` asks the OS for. ``creationflags`` is a Windows-only argument — any non-zero
+#: value raises ``ValueError`` elsewhere — so the flag is requested only where it exists. The app
+#: targets Windows; this keeps the module importable (and its tests runnable) on any host.
+_SPAWN_FLAGS: Final[int] = CREATE_BREAKAWAY_FROM_JOB if sys.platform == "win32" else 0
+
+
 def _spawn(executable: str) -> int:
     """Start ``executable`` and return its pid. **The only process creation in this package.**
 
@@ -319,18 +343,42 @@ def _spawn(executable: str) -> int:
     is watching. ``CREATE_NO_WINDOW`` is deliberately not used: these are GUI applications and a
     console flag is meaningless to them.
 
+    **The child leaves the supervisor's job object.** ``CREATE_BREAKAWAY_FROM_JOB`` is what actually
+    moves the new process out of it (the job only *permits* it); without that, the job's
+    ``KILL_ON_JOB_CLOSE`` would close the person's document whenever the supervisor restarted the
+    sidecar. A job that forbids breakaway answers ``ERROR_ACCESS_DENIED``, so the start is retried
+    once **without** the flag and the fallback is logged: an app that dies with the sidecar is
+    still better than an app that never opens at all.
+
     Raises:
-        FileNotFoundError: the executable is not on this machine.
-        OSError: Windows refused the start.
+        FileNotFoundError: the executable is not on this machine. Never retried — the flag is not
+            the reason the call failed.
+        OSError: Windows refused the start, with or without the flag.
     """
-    process = subprocess.Popen(
-        [executable],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        shell=False,
-    )
+    base: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "shell": False,
+    }
+    try:
+        process = subprocess.Popen([executable], creationflags=_SPAWN_FLAGS, **base)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        # Which path ran is part of the contract: the warning says the app was started without the
+        # flag, so "it died with the sidecar" is explained by the log instead of looking like a bug.
+        logger.warning(
+            "the job refused breakaway for %s (%s: %s); started it without "
+            "CREATE_BREAKAWAY_FROM_JOB, so it will not survive a sidecar restart",
+            executable,
+            type(exc).__name__,
+            exc,
+        )
+        process = subprocess.Popen([executable], creationflags=0, **base)
+    else:
+        logger.debug("started %s (pid %s) with CREATE_BREAKAWAY_FROM_JOB", executable, process.pid)
     return int(process.pid)
 
 

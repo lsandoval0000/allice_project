@@ -227,10 +227,17 @@ export interface ChatTurnAccepted {
   readonly turnId: string;
 }
 
-/** Status pushed by the Rust supervisor (`allice://sidecar-state`). */
+/**
+ * Status pushed by the Rust supervisor (`allice://sidecar-state`).
+ *
+ * The transport acts on it (retry now, give up) **and** forwards it verbatim through
+ * {@link BackendClient.onSupervisor}, because a surface that owns a control task needs the raw
+ * port to tell a restarted sidecar from a reconnect on the same one (SP-8 1.2).
+ */
 export interface SupervisorStatus {
   readonly state: "starting" | "connected" | "reconnecting" | "error" | "stopped";
   readonly port: number | null;
+  /** Consecutive restart attempts, reset to 0 by every successful start — not a counter. */
   readonly restarts: number;
   readonly detail: string;
 }
@@ -260,6 +267,15 @@ export interface BackendClient {
   ): () => void;
   /** Subscribes to transport state changes; returns the unsubscribe function. */
   onStatus(handler: (status: BackendStatus) => void): () => void;
+  /**
+   * Subscribes to the Rust supervisor's state, **unfiltered**; returns the unsubscribe function.
+   *
+   * This is the raw channel the transport itself consumes: the client still decides when to retry
+   * or give up, and the handler sees every status exactly as the supervisor published it. It
+   * carries no event name and adds nothing to the SSE allow-list — a consumer derives "the sidecar
+   * was replaced" from it (SP-8 1.2), it is not told.
+   */
+  onSupervisor(handler: (status: SupervisorStatus) => void): () => void;
   /** Sends one turn. Rejects when the sidecar is unreachable or refuses the turn. */
   postChat(message: string, history: readonly ChatHistoryEntry[]): Promise<ChatTurnAccepted>;
 }
@@ -379,6 +395,7 @@ export function createBackendClient(options: BackendClientOptions = {}): Backend
     Set<(payload: ChatEventPayloads[ChatEventName]) => void>
   >();
   const statusHandlers = new Set<(status: BackendStatus) => void>();
+  const supervisorHandlers = new Set<(status: SupervisorStatus) => void>();
 
   function sortie(): BackendStatus {
     return { state, port, detail };
@@ -532,7 +549,22 @@ export function createBackendClient(options: BackendClientOptions = {}): Backend
     }
   }
 
-  function onSupervisor(status: SupervisorStatus): void {
+  /** Fans one supervisor status out to every `onSupervisor` subscriber. */
+  function publishSupervisor(status: SupervisorStatus): void {
+    // Forward first and unfiltered: `handleSupervisor` below decides what *this* client does, while
+    // a consumer (the task panel, SP-8 1.2) needs the raw port and state to spot a replacement.
+    for (const handler of [...supervisorHandlers]) {
+      try {
+        handler(status);
+      } catch (error) {
+        // A broken consumer must never stop the reconnect loop, same rule as the status chip.
+        console.error("[allice] supervisor listener failed", error);
+      }
+    }
+  }
+
+  function handleSupervisor(status: SupervisorStatus): void {
+    publishSupervisor(status);
     if (!running) {
       return;
     }
@@ -563,7 +595,7 @@ export function createBackendClient(options: BackendClientOptions = {}): Backend
 
   async function startSupervisorWatch(): Promise<void> {
     try {
-      const unsubscribe = await watchSupervisor(onSupervisor);
+      const unsubscribe = await watchSupervisor(handleSupervisor);
       if (running) {
         unsubscribeSupervisor = unsubscribe;
       } else {
@@ -630,6 +662,13 @@ export function createBackendClient(options: BackendClientOptions = {}): Backend
       statusHandlers.add(handler);
       return () => {
         statusHandlers.delete(handler);
+      };
+    },
+
+    onSupervisor(handler): () => void {
+      supervisorHandlers.add(handler);
+      return () => {
+        supervisorHandlers.delete(handler);
       };
     },
 

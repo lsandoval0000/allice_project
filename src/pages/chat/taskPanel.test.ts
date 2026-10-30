@@ -17,10 +17,17 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { BackendStatus, ChatEventName, ChatEventPayloads } from "../../shared/api";
+import type {
+  BackendStatus,
+  ChatEventName,
+  ChatEventPayloads,
+  SupervisorStatus,
+} from "../../shared/api";
 import { attachBackend, type ChatBackend, MESSAGE_LIST_ID, mountChat } from "./chat";
 import {
   attachTaskPanel,
+  INTERRUPTED_DETAIL,
+  markInterrupted,
   PENDING_PERMISSION_TEXT,
   renderTaskEvent,
   TASK_PANEL_ID,
@@ -36,6 +43,10 @@ class FakeBackend implements ChatBackend {
     ChatEventName,
     Set<(payload: ChatEventPayloads[ChatEventName]) => void>
   >();
+
+  private readonly statusListeners = new Set<(status: BackendStatus) => void>();
+
+  private readonly supervisorListeners = new Set<(status: SupervisorStatus) => void>();
 
   connect(): Promise<void> {
     return Promise.resolve();
@@ -60,8 +71,18 @@ class FakeBackend implements ChatBackend {
     };
   }
 
-  onStatus(): () => void {
-    return () => undefined;
+  onStatus(handler: (status: BackendStatus) => void): () => void {
+    this.statusListeners.add(handler);
+    return () => {
+      this.statusListeners.delete(handler);
+    };
+  }
+
+  onSupervisor(handler: (status: SupervisorStatus) => void): () => void {
+    this.supervisorListeners.add(handler);
+    return () => {
+      this.supervisorListeners.delete(handler);
+    };
   }
 
   /** The panel is not allowed to answer a request; this throws if anyone tries. */
@@ -74,17 +95,32 @@ class FakeBackend implements ChatBackend {
       listener(payload);
     }
   }
+
+  /** One raw `allice://sidecar-state` frame, as the Rust supervisor publishes it. */
+  emitSupervisor(status: SupervisorStatus): void {
+    for (const handler of [...this.supervisorListeners]) {
+      handler(status);
+    }
+  }
+
+  /** One transport state change; `port` is the one the client is talking to afterwards. */
+  setTransport(state: BackendStatus["state"], port: number | null): void {
+    this.current = { state, port, detail: null };
+    for (const handler of [...this.statusListeners]) {
+      handler(this.current);
+    }
+  }
 }
 
-/** The panel only ever receives `Pick<BackendClient, "on">`; this assignment proves it. */
+/** The panel only ever receives `Pick<BackendClient, "on" | "status">`; this proves it. */
 const panelBackend: TaskBackend = new FakeBackend();
 
 /**
  * `TaskBackend` is a `Pick`, so the panel cannot even *name* `postChat`. This alias is `true` today
- * and becomes `false` the moment somebody widens the seam to the whole `BackendClient` — at which
- * point the assignment in the test below stops compiling.
+ * and becomes `false` the moment somebody widens the seam to a write path — at which point the
+ * assignment in the test below stops compiling.
  */
-type PanelSeamIsSubscribeOnly = keyof TaskBackend extends "on" ? true : false;
+type PanelSeamCannotWrite = Extract<keyof TaskBackend, "postChat"> extends never ? true : false;
 
 const flush = (): Promise<void> =>
   new Promise((resolve) => {
@@ -549,10 +585,214 @@ describe("wiring (2.4 e)", () => {
     }
   });
 
-  it("receives a subscribe-only seam, so it cannot answer a request", () => {
+  it("receives a read-only seam, so it cannot answer a request", () => {
     // The type is the proof; the runtime line keeps the seam object honest too.
-    const subscribeOnly: PanelSeamIsSubscribeOnly = true;
-    expect(subscribeOnly).toBe(true);
+    const readOnly: PanelSeamCannotWrite = true;
+    expect(readOnly).toBe(true);
     expect(typeof panelBackend.on).toBe("function");
+    expect(typeof panelBackend.status).toBe("function");
+  });
+});
+
+/**
+ * A replaced sidecar ends the task as *interrupted* (SP-8 node 1.2).
+ *
+ * The measured defect (GR-032): the sidecar's interpreter was killed mid-task, the supervisor
+ * restarted it on a new port, and the panel kept drawing the task as running — because no
+ * `task.done` and no `task.error` can arrive from a process that no longer exists. These tests drive
+ * the app's real wiring (`mountChat` + `attachBackend`) with a fake backend, so the subscription and
+ * the rule are proven together, and they pin the four states apart: interrupted, not interrupted, a
+ * task that started afterwards, and — the false positive node 1.5 measured — a live task that must
+ * survive a transport blip on its own port.
+ */
+describe("a replaced sidecar interrupts the task (SP-8 1.2)", () => {
+  const STEP = {
+    taskId: "task-1",
+    index: 1,
+    tool: "uia.set_text",
+    target: "hola.txt",
+    status: "ok",
+  } as const;
+
+  interface MountedPanel {
+    readonly root: HTMLElement;
+    readonly backend: FakeBackend;
+    readonly panel: HTMLElement;
+  }
+
+  function mounted(): MountedPanel {
+    const root = rootOrThrow();
+    const backend = new FakeBackend();
+    mountChat(root, { backend });
+    attachBackend(root, backend);
+    return { root, backend, panel: panelOf(root) };
+  }
+
+  function footerOf(panel: HTMLElement): HTMLElement | null {
+    return panel.querySelector<HTMLElement>(".task-panel__footer");
+  }
+
+  it("interrupted-on-new-port: a connected status on another port ends the task as unknown", () => {
+    const { backend, panel } = mounted();
+    backend.emit("task.started", STARTED);
+    backend.emit("task.step", STEP);
+    expect(steps(panel)).toHaveLength(1);
+    // The port the task started under is recorded from the transport, not guessed.
+    expect(panel.dataset.taskPort).toBe("4321");
+
+    // GR-032's shape: the supervisor restarts on a new port. No terminal event ever follows.
+    backend.emitSupervisor({
+      state: "connected",
+      port: 54751,
+      restarts: 0,
+      detail: "allice-core ready on 127.0.0.1:54751",
+    });
+
+    expect(panel.dataset.state).toBe("error");
+    expect(footerOf(panel)?.textContent).toBe(`Interrupted — ${INTERRUPTED_DETAIL}`);
+    expect(footerOf(panel)?.dataset.tone).toBe("stopped");
+    // The copy rule: the outcome is unknown, never "failed".
+    expect(footerOf(panel)?.textContent).not.toMatch(/failed/i);
+
+    // A frame that was already in flight may not resurrect the dead task.
+    backend.emit("task.step", { ...STEP, index: 2, target: "second.txt" });
+    backend.emit("task.done", { taskId: "task-1", ok: true, steps: 2 });
+    expect(steps(panel)).toHaveLength(1);
+    expect(panel.dataset.state).toBe("error");
+    expect(footerOf(panel)?.textContent).toBe(`Interrupted — ${INTERRUPTED_DETAIL}`);
+  });
+
+  it("reconnecting-same-port-is-not-interrupted: a reconnect on the task's own port changes nothing", () => {
+    const { backend, panel } = mounted();
+    backend.emit("task.started", STARTED);
+    backend.emit("task.step", STEP);
+
+    // Every status that does not prove a replacement: a retry in flight (no port at all), a
+    // transient reconnect carrying the same port, and a fresh "starting".
+    backend.emitSupervisor({
+      state: "reconnecting",
+      port: 4321,
+      restarts: 1,
+      detail: "restarting (1/3)",
+    });
+    backend.emitSupervisor({
+      state: "starting",
+      port: null,
+      restarts: 1,
+      detail: "starting allice-core",
+    });
+    backend.emitSupervisor({ state: "connected", port: 4321, restarts: 0, detail: "ready" });
+
+    expect(panel.dataset.state).toBe("running");
+    expect(footerOf(panel)).toBeNull();
+    // The live task keeps accepting steps.
+    backend.emit("task.step", { ...STEP, index: 2 });
+    expect(steps(panel)).toHaveLength(2);
+  });
+
+  it("task-after-reconnect-paints: a task started on the new sidecar draws normally", () => {
+    const { backend, panel } = mounted();
+    backend.emit("task.started", STARTED);
+    // The real sequence: the supervisor announces the restart with no port, then names the new one.
+    backend.emitSupervisor({
+      state: "reconnecting",
+      port: null,
+      restarts: 1,
+      detail: "restarting (1/3)",
+    });
+    backend.emitSupervisor({ state: "connected", port: 54751, restarts: 0, detail: "ready" });
+    expect(panel.dataset.state).toBe("error");
+
+    // The transport re-handshakes on the replacement's port; the next task belongs to *it*, and the
+    // restart evidence that ended the previous one must not carry over.
+    backend.setTransport("connected", 54751);
+    backend.emit("task.started", { taskId: "task-2", text: "save the file" });
+    expect(panel.dataset.taskRestart).toBeUndefined();
+    backend.emit("task.step", {
+      taskId: "task-2",
+      index: 1,
+      tool: "uia.click",
+      target: "Save",
+      status: "ok",
+    });
+    backend.emit("task.done", { taskId: "task-2", ok: true, steps: 1 });
+
+    expect(panel.dataset.taskId).toBe("task-2");
+    expect(panel.dataset.state).toBe("done");
+    expect(panel.dataset.taskPort).toBe("54751");
+    expect(steps(panel)).toHaveLength(1);
+    expect(footerOf(panel)?.textContent).toBe("Done — 1 step");
+    expect(footerOf(panel)?.dataset.tone).toBe("done");
+  });
+
+  it("same-port-stream-blip-is-not-interrupted: a transport reconnect on the task's own port keeps it alive", () => {
+    const { backend, panel } = mounted();
+    backend.emit("task.started", STARTED);
+    backend.emit("task.step", STEP);
+
+    // Node 1.5's measured false positive: `api.ts` marks `reconnecting` on any stream or `/health`
+    // error and re-handshakes on the same port with the process alive. A re-established stream is
+    // not evidence of a replacement, so nothing may end — no footer, no `data-state="error"`.
+    backend.setTransport("reconnecting", null);
+    expect(panel.dataset.taskLink).toBe("down");
+    expect(panel.dataset.state).toBe("running");
+
+    backend.setTransport("connected", 4321);
+
+    expect(panel.dataset.state).toBe("running");
+    expect(panel.dataset.taskLink).toBe("up");
+    expect(footerOf(panel)).toBeNull();
+    // The live task is still live: the next step paints and the count keeps up.
+    backend.emit("task.step", { ...STEP, index: 2 });
+    expect(steps(panel)).toHaveLength(2);
+    expect(panel.querySelector(".task-panel__count")?.textContent).toBe("2 steps");
+  });
+
+  it("interrupts on a re-established stream after an announced restart, even when the port was reused", () => {
+    const { backend, panel } = mounted();
+    backend.emit("task.started", STARTED);
+    backend.emit("task.step", STEP);
+
+    // The supervisor saw the process exit and said so with no port: the evidence a reused ephemeral
+    // port cannot hide. The task is not ended yet — the replacement has to be seen first.
+    backend.emitSupervisor({
+      state: "reconnecting",
+      port: null,
+      restarts: 1,
+      detail: "restarting (1/3)",
+    });
+    expect(panel.dataset.taskRestart).toBe("in-flight");
+    expect(panel.dataset.state).toBe("running");
+
+    backend.setTransport("reconnecting", null);
+    backend.setTransport("connected", 4321);
+
+    expect(panel.dataset.state).toBe("error");
+    expect(footerOf(panel)?.textContent).toBe(`Interrupted — ${INTERRUPTED_DETAIL}`);
+    expect(footerOf(panel)?.dataset.tone).toBe("stopped");
+  });
+
+  it("ends only a running task, and clears the questions it can no longer answer", () => {
+    installTauriStub();
+    const { root, backend, panel } = mounted();
+
+    // Nothing running: there is nothing to interrupt, and no footer may appear.
+    markInterrupted(root, INTERRUPTED_DETAIL);
+    expect(panel.dataset.state).toBeUndefined();
+    expect(footerOf(panel)).toBeNull();
+
+    backend.emit("task.started", STARTED);
+    backend.emit("permission.request", REQUEST);
+    expect(panel.querySelectorAll(".task-panel__permission")).toHaveLength(1);
+
+    markInterrupted(root, INTERRUPTED_DETAIL);
+    // The sidecar that held the request is gone: the waiting row would send the person to a
+    // question that no longer exists.
+    expect(panel.querySelectorAll(".task-panel__permission")).toHaveLength(0);
+    expect(panel.dataset.state).toBe("error");
+
+    // The first ending wins; a second interruption cannot rewrite it.
+    markInterrupted(root, "something else");
+    expect(footerOf(panel)?.textContent).toBe(`Interrupted — ${INTERRUPTED_DETAIL}`);
   });
 });

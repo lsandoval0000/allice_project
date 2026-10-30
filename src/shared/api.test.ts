@@ -6,7 +6,7 @@
  * real clock — the reconnect loop is driven by releasing one queued sleep at a time.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   BACKOFF_BASE_MS,
@@ -845,6 +845,108 @@ describe("skill.proposal frames", () => {
     stream.push(eventFrame("skill.proposal", FRAME));
     await until(() => seen.length === 1, "the valid proposal frame");
     expect(seen).toEqual([FRAME.proposalId]);
+    test.client.disconnect();
+  });
+});
+
+/**
+ * The supervisor channel (SP-8 node 1.2).
+ *
+ * The transport already receives `allice://sidecar-state` and acts on it; `onSupervisor` exposes
+ * the very same frames, unfiltered, so a consumer can tell a replaced sidecar from a reconnect on
+ * the same port. No event name is involved: this is the Rust event, forwarded.
+ */
+describe("supervisor forwarding", () => {
+  it("hands every raw supervisor status to its subscribers, unfiltered", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    const seen: SupervisorStatus[] = [];
+    test.client.onSupervisor((status) => {
+      seen.push(status);
+    });
+
+    await test.client.connect();
+    const supervisor = test.supervisor;
+    if (supervisor === null) {
+      throw new Error("the supervisor watcher was never registered");
+    }
+
+    // Every state reaches the handler, including the ones the transport only refines the message
+    // for ("reconnecting"/"starting") and the one it ignores ("stopped"). The port and the restart
+    // count are the fields a consumer reasons about, so they must survive verbatim.
+    const statuses: SupervisorStatus[] = [
+      { state: "starting", port: null, restarts: 0, detail: "starting allice-core" },
+      { state: "connected", port: 52310, restarts: 0, detail: "ready" },
+      { state: "reconnecting", port: null, restarts: 1, detail: "exited; restarting (1/3)" },
+      { state: "connected", port: 54751, restarts: 0, detail: "ready" },
+      { state: "stopped", port: null, restarts: 0, detail: "allice-core stopped" },
+    ];
+    for (const status of statuses) {
+      supervisor(status);
+    }
+
+    expect(seen).toEqual(statuses);
+    // The transport still owns its own reaction: the last "connected" did not change its port here,
+    // because only a real handshake does that.
+    expect(test.client.status().port).toBe(7);
+    test.client.disconnect();
+  });
+
+  it("stops forwarding once the subscription is released", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+
+    const seen: string[] = [];
+    const off = test.client.onSupervisor((status) => {
+      seen.push(status.state);
+    });
+
+    await test.client.connect();
+    const supervisor = test.supervisor;
+    if (supervisor === null) {
+      throw new Error("the supervisor watcher was never registered");
+    }
+    supervisor({ state: "connected", port: 7, restarts: 0, detail: "ready" });
+    off();
+    supervisor({ state: "reconnecting", port: null, restarts: 1, detail: "exited" });
+
+    expect(seen).toEqual(["connected"]);
+    test.client.disconnect();
+  });
+
+  it("never lets a broken consumer stop the reconnect loop", async () => {
+    const stream = sseStream();
+    const test = harness({
+      respond: (url) =>
+        url.endsWith("/health") ? json({ ok: true }) : new Response(stream.body, { status: 200 }),
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    test.client.onSupervisor(() => {
+      throw new Error("the panel is broken");
+    });
+    const seen: string[] = [];
+    test.client.onSupervisor((status) => {
+      seen.push(status.state);
+    });
+
+    await test.client.connect();
+    const supervisor = test.supervisor;
+    if (supervisor === null) {
+      throw new Error("the supervisor watcher was never registered");
+    }
+    supervisor({ state: "connected", port: 7, restarts: 0, detail: "ready" });
+
+    expect(seen).toEqual(["connected"]);
+    expect(errors).toHaveBeenCalledWith("[allice] supervisor listener failed", expect.anything());
+    errors.mockRestore();
     test.client.disconnect();
   });
 });

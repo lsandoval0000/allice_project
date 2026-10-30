@@ -392,6 +392,12 @@ async def test_a_timeout_denies_and_writes_exactly_one_row(tmp_path: Path) -> No
     assert rows[0]["taskId"] == "task-2"
     assert rows[0]["tool"] == "uia.click"
     assert rows[0]["capabilities"] == ["uia.act"]
+    # SP-8 1.4: a timeout is the *person* not answering, and the row has to say so. Without the
+    # sentence the row only repeats the summary, so "who failed?" is unknowable from the account —
+    # which is what made the 60 s skill-run bound's `cancelled` row read like a skill failure.
+    detail = cast(str, rows[0]["detail"])
+    assert "without an answer" in detail
+    assert "0.05 s" in detail
 
 
 async def test_only_the_first_answer_wins(tmp_path: Path) -> None:

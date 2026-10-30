@@ -28,6 +28,7 @@ from allice_core.control.capabilities import ALL_CAPABILITIES, Capability
 from allice_core.control.redact import clip_value, redact_text
 
 __all__ = [
+    "DEFAULT_OBSERVATION_CHARS",
     "SPEC_ATTRIBUTE",
     "Observation",
     "ObservationStatus",
@@ -70,6 +71,12 @@ class Observation:
     target_missing: bool = False
 
 
+#: The observation budget a tool gets unless it declares its own. The value is the planner's
+#: ``MAX_OBSERVATION_CHARS`` and lives here too because the planner imports this module, not the
+#: other way round; ``planner.MAX_OBSERVATION_CHARS`` is defined from it, so the two cannot drift.
+DEFAULT_OBSERVATION_CHARS: Final = 500
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
     """One declarable tool: what it is called, what it needs, and what it does.
@@ -79,6 +86,11 @@ class ToolSpec:
     switched off, while a destructive-but-reversible one (overwriting a file, sending a message,
     closing a window) honours ``permissions.destructiveAlwaysConfirm``. One flag for both would
     make that switch decorative.
+
+    ``observation_chars`` is the tool's own observation budget (SP-8 node 8.1). It defaults to
+    :data:`DEFAULT_OBSERVATION_CHARS` — the planner-wide 500 — and a tool whose *answer is an
+    inventory* declares a larger one: ``uia.list_windows`` needs to show a whole desktop, and at 500
+    characters the window a task needs was cut out of the list it was given (measured, GR-035).
 
     ``callable`` is the *wrapped* function: :func:`control_tool` builds it with
     :func:`functools.wraps`, so ``inspect.signature`` reports the original's parameters and the
@@ -91,6 +103,7 @@ class ToolSpec:
     callable: Callable[..., object]
     irreversible: bool = False
     destructive: bool = False
+    observation_chars: int = DEFAULT_OBSERVATION_CHARS
 
 
 #: Attribute the decorator stores its :class:`ToolSpec` under (read back by :func:`spec_of`).
@@ -213,6 +226,7 @@ def control_tool(
     capabilities: Iterable[Capability | str],
     irreversible: bool = False,
     destructive: bool = False,
+    observation_chars: int = DEFAULT_OBSERVATION_CHARS,
 ) -> Callable[[_F], _F]:
     """Declare a control tool, preserving its signature for the planner's schema.
 
@@ -236,6 +250,11 @@ def control_tool(
             raise ValueError(f"tool {name!r} declares unknown capabilities {unknown}")
         if not declared:
             raise ValueError(f"tool {name!r} declares no capabilities; the gate needs one")
+        if observation_chars <= 0:
+            raise ValueError(
+                f"tool {name!r} declares observation_chars={observation_chars}; "
+                "an observation budget is a positive number of characters"
+            )
 
         @functools.wraps(function)
         def wrapper(*args: object, **kwargs: object) -> object:
@@ -248,6 +267,7 @@ def control_tool(
             callable=wrapper,
             irreversible=irreversible,
             destructive=destructive,
+            observation_chars=observation_chars,
         )
         setattr(wrapper, SPEC_ATTRIBUTE, spec)
         return cast(_F, wrapper)

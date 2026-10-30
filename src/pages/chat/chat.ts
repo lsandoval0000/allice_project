@@ -10,7 +10,9 @@
  * the two status sources (sidecar transport + `backend.status`), the control channel's six
  * events (`task.*`, `permission.*`), which go to the read-only task panel — never to a decision
  * handler, because the confirm window is the only place an action is approved — and
- * `skill.proposal`, which opens a review card above the conversation.
+ * `skill.proposal`, which opens a review card above the conversation. The Rust supervisor's raw
+ * state is subscribed too, because its port is what ends a task whose sidecar was replaced
+ * (SP-8 1.2) — no event name is added for it.
  *
  * The composer has two explicit actions (SP-6 5.4): Enter or Send sends a chat message, while
  * Ctrl+Enter or "Run as task" posts the same text to `/control/tasks` and lets the panel report
@@ -33,7 +35,13 @@ import type {
 } from "../../shared/api";
 import { backendClient, controlClient } from "../../shared/api";
 import { attachProposalCard, PROPOSAL_LIST_ID } from "./proposalCard";
-import { attachTaskPanel, showTaskRefusal, TASK_PANEL_ID } from "./taskPanel";
+import {
+  attachTaskPanel,
+  noteSupervisorStatus,
+  noteTransportStatus,
+  showTaskRefusal,
+  TASK_PANEL_ID,
+} from "./taskPanel";
 
 export const APP_NAME = "Allice";
 
@@ -103,11 +111,17 @@ export interface MessageInit {
 /**
  * The part of the transport the window needs. Kept structural so tests can pass a fake and
  * the real client is not constructed just by importing this module.
+ *
+ * `onSupervisor` is optional: it is how the task panel learns the sidecar was replaced (SP-8 1.2),
+ * and a surface with no Rust supervisor behind it — a bare message list, a DOM test fake — has
+ * nothing to listen to. Without it a task can still end, but only by its own terminal event.
  */
 export type ChatBackend = Pick<
   BackendClient,
   "connect" | "on" | "onStatus" | "postChat" | "status"
->;
+> & {
+  readonly onSupervisor?: BackendClient["onSupervisor"];
+};
 
 export interface ChatOptions {
   /**
@@ -726,6 +740,9 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
     }),
     backend.onStatus((status) => {
       renderStatus(root, status);
+      // A stream that drops and comes back is the port-independent proof that the sidecar was
+      // replaced (SP-8 1.2): `/events` only ends when the process does.
+      noteTransportStatus(root, status);
       // The composer's task action is gated by a REST read that may run before the sidecar is
       // up (the window boots faster than the Python process). Re-reading on "connected" is what
       // makes the action light up on its own once the backend is reachable (5.4 c).
@@ -745,6 +762,16 @@ export function attachBackend(root: ParentNode, backend: ChatBackend): () => voi
     // the card owns its buttons and its client, so nothing about it leaks into the chat wiring.
     ...attachProposalCard(root, backend),
   ];
+
+  // The supervisor's own state (SP-8 1.2): only its raw port distinguishes a replaced sidecar from
+  // a reconnect on the same one, and the task panel is the surface that has to know. Optional,
+  // because a shell-only mount has no supervisor to listen to.
+  const offSupervisor = backend.onSupervisor?.((status) => {
+    noteSupervisorStatus(root, status);
+  });
+  if (offSupervisor !== undefined) {
+    offs.push(offSupervisor);
+  }
 
   return () => {
     for (const off of offs) {

@@ -8,7 +8,7 @@
  * front (`show_confirm`), which is also how a request the person closed without answering is
  * surfaced again — the page draws the oldest request, so a fresh announcement must re-open it.
  *
- * Three rules the renderer keeps:
+ * Four rules the renderer keeps:
  *
  * * **Text only.** `summary` and `target` arrive already panel-safe from `redact.task_summary`
  *   (bounded, path-free, secret-free) and are inserted through `textContent`. The panel never asks
@@ -17,13 +17,29 @@
  *   late `task.step` or a `permission.*` for another task cannot attach itself to this one.
  * * **A confirmation is never dropped for lack of a row.** `show_confirm` is invoked for every
  *   `permission.request`, even when the row was skipped (see {@link renderTaskEvent}).
+ * * **A task whose sidecar was replaced ends as *interrupted* (SP-8 1.2).** The process that would
+ *   have published `task.done`/`task.error` is gone, so no terminal event can ever arrive — the
+ *   honest state is "the outcome is unknown", never "failed" and never "still running". A task is
+ *   ended only by evidence that the *process* is gone: the supervisor naming a **different port**
+ *   ({@link noteSupervisorStatus}), or the supervisor announcing a **restart in flight** and the
+ *   stream then coming back ({@link noteTransportStatus}). A stream that merely drops and returns
+ *   is not evidence — a transport error re-establishes it on the same port with the process still
+ *   alive — so on its own it ends nothing. Neither half adds an event name: nothing new travels on
+ *   the wire.
  *
  * State lives in the DOM, like the rest of the chat window: the section carries `data-task-id` and
  * `data-state`, so nothing module-level survives a remount and no table can drift from what the
- * person sees.
+ * person sees. The same holds for the three fields the interruption rule needs — `data-task-port`
+ * (the sidecar the task started under), `data-task-link` (whether its stream is up) and
+ * `data-task-restart` (whether the supervisor has announced a restart in flight).
  */
 
-import type { BackendClient, ChatEventPayloads } from "../../shared/api";
+import type {
+  BackendClient,
+  BackendStatus,
+  ChatEventPayloads,
+  SupervisorStatus,
+} from "../../shared/api";
 
 /** The section `mountChat` reserves between the header and the message list. */
 export const TASK_PANEL_ID = "task-panel";
@@ -38,6 +54,15 @@ export const PENDING_PERMISSION_TEXT =
 /** The heading in front of the sidecar's own wording when a task never started (5.4 a). */
 export const TASK_REFUSED_HEADING = "Task not started";
 
+/**
+ * The copy rule for a task whose sidecar was replaced (SP-8 1.2), in the plan's own words.
+ *
+ * It deliberately says *unknown*: the old process may have finished the step it was on, so calling
+ * the task "failed" would be a claim nobody can make. This string is the whole of the sentence the
+ * footer adds after "Interrupted — ".
+ */
+export const INTERRUPTED_DETAIL = "the backend restarted; this task's outcome is unknown";
+
 /** The six names the panel renders. Every one of them is subscribed in `attachTaskPanel`. */
 export type TaskEventName =
   | "task.started"
@@ -50,8 +75,11 @@ export type TaskEventName =
 /**
  * The part of the transport the panel needs. Structural, so the tests pass a fake and importing
  * this module never constructs a real client.
+ *
+ * `status()` is read, never written: it is how the panel learns which sidecar a task started
+ * under (SP-8 1.2). Nothing here can post, so the panel still cannot answer a request.
  */
-export type TaskBackend = Pick<BackendClient, "on">;
+export type TaskBackend = Pick<BackendClient, "on" | "status">;
 
 /** The same pair, as a discriminated union, so the switch below narrows `payload` by `name`. */
 type TaskEvent =
@@ -116,10 +144,18 @@ async function openConfirmWindow(): Promise<void> {
  *
  * Building the body here rather than at mount is what keeps `mountChat` an empty hidden section —
  * the chat DOM tests read `root.querySelector("button")` and must keep finding Send.
+ *
+ * A new task also forgets the previous task's sidecar (SP-8 1.2): the port is re-recorded by
+ * {@link noteTaskOrigin} from the transport that delivered this frame, the stream is up by
+ * definition — this task's own announcement just arrived on it — and a restart announced while the
+ * previous task was running says nothing about this one.
  */
 function startTask(panel: HTMLElement, text: string, taskId: string): void {
   panel.dataset.taskId = taskId;
   panel.dataset.state = "running";
+  delete panel.dataset.taskPort;
+  delete panel.dataset.taskRestart;
+  panel.dataset.taskLink = "up";
   panel.hidden = false;
 
   const summary = element("summary", "task-panel__summary");
@@ -140,6 +176,36 @@ function startTask(panel: HTMLElement, text: string, taskId: string): void {
 
 function detailsOf(panel: HTMLElement): HTMLDetailsElement | null {
   return panel.querySelector<HTMLDetailsElement>("details.task-panel__details");
+}
+
+/**
+ * Records the sidecar a just-started task belongs to (SP-8 1.2).
+ *
+ * The port is the transport's own at the instant `task.started` arrived — the event stream is the
+ * process, so that is exactly the sidecar that published the task. A later supervisor status
+ * carrying a different port therefore proves the process was replaced. `null` (an unknown port)
+ * leaves the field absent rather than inventing one: no evidence, no claim.
+ */
+function noteTaskOrigin(root: ParentNode, port: number | null): void {
+  const panel = panelOrNull(root);
+  if (panel === null || panel.dataset.state !== "running" || panel.dataset.taskId === undefined) {
+    return;
+  }
+  if (port === null) {
+    delete panel.dataset.taskPort;
+  } else {
+    panel.dataset.taskPort = String(port);
+  }
+}
+
+/** The port the panel's task started under, or `null` when it was never recorded. */
+function taskPortOf(panel: HTMLElement): number | null {
+  const raw = panel.dataset.taskPort;
+  if (raw === undefined) {
+    return null;
+  }
+  const port = Number(raw);
+  return Number.isInteger(port) && port > 0 ? port : null;
 }
 
 /**
@@ -274,6 +340,97 @@ function failTask(panel: HTMLElement, error: ChatEventPayloads["task.error"]): v
 }
 
 /**
+ * Ends the panel's running task as **interrupted**: its outcome is unknown, and that is all that
+ * can honestly be said (SP-8 1.2).
+ *
+ * `data-state="error"` is what stops the panel drawing again — a later `task.step` for this id is
+ * ignored by {@link addStep}, so a dead task cannot be resurrected by a frame that was already in
+ * flight. The footer's tone is `stopped`, not `error`, because nothing here failed: the old process
+ * may have finished the step it was on, and the copy says so.
+ *
+ * A waiting row is removed with the task: the sidecar that held the request is gone, so leaving
+ * "answer in the confirmation window" under an interrupted footer would send the person to a
+ * question that no longer exists.
+ */
+export function markInterrupted(root: ParentNode, detail: string): void {
+  const panel = panelOrNull(root);
+  if (panel === null || panel.dataset.state !== "running") {
+    return;
+  }
+  panel.dataset.state = "error";
+  for (const row of panel.querySelectorAll(".task-panel__permission")) {
+    row.remove();
+  }
+  setFooter(panel, `Interrupted — ${detail}`, "stopped");
+}
+
+/**
+ * Reads the supervisor's raw status, and ends a running task when it proves the process it started
+ * under is gone (SP-8 1.2).
+ *
+ * Exactly two facts are taken from the channel, and they are facts about the **process**, not the
+ * socket:
+ *
+ * * **A different port.** `connected` is the only state that carries a port, so a port that
+ *   differs from the one the task started under means a replacement is already serving.
+ * * **A restart in flight.** `starting`/`reconnecting` publish `port: null` (`sidecar.rs:283-350`)
+ *   because the process that owned the port has exited. That is recorded, not acted on here: it is
+ *   the evidence {@link noteTransportStatus} needs to tell a replacement handed the same ephemeral
+ *   port from a transient blip, and the task ends once the replacement is actually seen.
+ *
+ * Everything else — a `connected` on the task's own port, a `stopped` — proves neither and leaves
+ * the task alone.
+ */
+export function noteSupervisorStatus(root: ParentNode, status: SupervisorStatus): void {
+  const panel = panelOrNull(root);
+  if (panel === null || panel.dataset.state !== "running") {
+    return;
+  }
+  if (status.port === null) {
+    if (status.state === "starting" || status.state === "reconnecting") {
+      panel.dataset.taskRestart = "in-flight";
+    }
+    return;
+  }
+  if (status.state !== "connected") {
+    return;
+  }
+  const started = taskPortOf(panel);
+  if (started === null || started === status.port) {
+    return;
+  }
+  markInterrupted(root, INTERRUPTED_DETAIL);
+}
+
+/**
+ * Ends a running task when the stream comes back after a restart the supervisor announced
+ * (SP-8 1.2).
+ *
+ * The stream alone proves nothing, and that is the whole rule: `GET /events` can end for a
+ * transport reason — a `/health` hiccup, a socket reset — and the client then re-handshakes on the
+ * *same* port with the process still alive, so a live task must survive it. What the port cannot
+ * hide is a restart already announced with `port: null` ({@link noteSupervisorStatus}): the old
+ * process exited, and a replacement that was handed the same port is now serving. A re-established
+ * stream therefore ends the task **only** on that recorded evidence; without it, a reconnect is
+ * just a reconnect.
+ */
+export function noteTransportStatus(root: ParentNode, status: BackendStatus): void {
+  const panel = panelOrNull(root);
+  if (panel === null || panel.dataset.state !== "running") {
+    return;
+  }
+  if (status.state !== "connected") {
+    panel.dataset.taskLink = "down";
+    return;
+  }
+  const reconnected = panel.dataset.taskLink === "down";
+  panel.dataset.taskLink = "up";
+  if (reconnected && panel.dataset.taskRestart === "in-flight") {
+    markInterrupted(root, INTERRUPTED_DETAIL);
+  }
+}
+
+/**
  * Adds the read-only waiting row.
  *
  * The row says what would run (the panel-safe summary) and where to answer; it offers no decision
@@ -392,11 +549,16 @@ export function renderTaskEvent(
  * The chat window does this through `attachBackend`, which composes this function into its own
  * detach list (one subscription per name, none duplicated); the export exists so a surface that
  * owns only the panel — and the panel's own tests — can bind it the same way.
+ *
+ * `task.started` also records the sidecar the task belongs to (SP-8 1.2). It is read here, from the
+ * transport's own status, because the renderer below is transport-free by design: the port is the
+ * one the frame arrived on, which is the process that published the task.
  */
 export function attachTaskPanel(root: ParentNode, backend: TaskBackend): Array<() => void> {
   return [
     backend.on("task.started", (payload) => {
       renderTaskEvent(root, "task.started", payload);
+      noteTaskOrigin(root, backend.status().port);
     }),
     backend.on("task.step", (payload) => {
       renderTaskEvent(root, "task.step", payload);

@@ -59,6 +59,14 @@ once (GR-021): the dialog's listing subtree is rendered **last**, behind an expl
 naming the field and its automation id in the detail (see :func:`_is_listing_cell`). Reading a
 listing cell stays legitimate — ``uia.get_text`` is how a model checks what a row says.
 
+**A cell belongs to its dialog, not to the title that led to it.** The GR-021 guard was scoped to
+the *resolved* window, so it only ran when the model named the dialog itself. Measured live on
+2026-10-29 (GR-032): the model addressed Notepad — the dialog's owner — and the name ``"Name"``
+resolved to a file-list cell *inside* the Save As dialog, so the guard never ran, the cell answered
+``ok`` and the dialog's own ``Edit "File name:"`` stayed empty. The guard now asks the **element**
+which dialog owns it (:func:`_owning_dialog`), so the title a step happened to use cannot decide
+whether a write into a cell is refused.
+
 **A name that matches two controls resolves to the one that holds a value.** A file dialog labels
 its field ``Text "File name:"`` *and* names the field ``Edit "File name:" [1001]``; tree order puts
 the label first, and returning it made a write land in a label and a verify read the label back as
@@ -77,6 +85,17 @@ and is answered with a normal ``Observation(target_missing=True)`` it can re-pla
 tree that exists but has nothing in it sets ``tree_unusable`` — the signal the grounding policy
 reads. Conflating them meant one mistyped window name ended a task (measured, node 5.1(a)).
 
+**A miss names the windows that were there, and identity is not the display title.** Measured on
+2026-10-30 (GR-035): the packaged run guessed localized titles (``Explorador de archivos``,
+``Documentos``, ``Inicio``) while the real window was called ``File Explorer``, and every miss
+answered only with a *count*, so the model had nothing to correct itself with. Two things changed
+together. ``uia_windows`` now emits one bounded line per window in Z-order with its class and pid
+for the model, because a four-key object per window could never fit the observation budget; and a
+miss carries ``data.targetMissing`` plus ``data.candidates`` — the windows the resolver already
+enumerated, foreground first. The one resolver also accepts ``title:``, ``pid:``, ``class:`` and
+``exe:`` prefixes (:func:`_locator`), so a window can be addressed by identity when its title is in
+another language; bare text keeps exactly the title matching it always had.
+
 Units: every rectangle is a **physical** pixel, in screen coordinates, exactly as UIA reports it.
 ``control/__init__.py`` has already made the process per-monitor DPI aware before this module is
 imported, which is what keeps those numbers comparable with the input and capture layers.
@@ -90,12 +109,12 @@ import functools
 import logging
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final, TypedDict
 
-from allice_core.control.redact import redact_text
+from allice_core.control.redact import MAX_ARG_CHARS, redact_text
 from allice_core.control.registry import Observation
 
 __all__ = [
@@ -103,6 +122,8 @@ __all__ = [
     "DIALOG_TREE_LINES",
     "MAX_TREE_DEPTH",
     "MAX_TREE_LINES",
+    "MAX_WINDOW_CANDIDATES",
+    "MAX_WINDOW_LINES",
     "UIA_TIMEOUT_DETAIL",
     "UIA_TIMEOUT_SECONDS",
     "Rect",
@@ -143,6 +164,22 @@ MAX_FIELD_CHARS: Final = 80
 #: never a ceiling: a caller may ask for more, never for less.
 DIALOG_TREE_LINES: Final = 400
 DIALOG_TREE_DEPTH: Final = 10
+
+#: How many window lines :func:`uia_windows` puts in ``data["lines"]``. Measured on GR-035: the
+#: packaged run was shown a 14-window desktop through a 500-character budget and a list reducer that
+#: kept 12, 9, 7 … 1 items, so the real ``File Explorer`` window never reached the model and it
+#: invented localized titles instead. A whole normal desktop fits this cap, and ``(+N more)`` names
+#: whatever a larger one hid — an inventory is never silently shortened.
+MAX_WINDOW_LINES: Final = 20
+
+#: How many windows a locator miss names in ``data["candidates"]``. Eight is enough for a normal
+#: desktop and small enough that candidates can never become the observation's cost; the list is in
+#: Z-order, so the foreground window comes first.
+MAX_WINDOW_CANDIDATES: Final = 8
+
+#: The locator prefixes :func:`_find_window` understands besides a bare display title. Identity, not
+#: a name: what lets a model address a window whose title it cannot spell (node 8.1(c)).
+_LOCATOR_PREFIXES: Final = ("title", "pid", "class", "exe")
 
 #: Control types a *nested* dialog can present as in the UIA tree: a Win32/common dialog is a
 #: ``Window``, a WinUI one can be a ``Dialog``, and an owned popup is sometimes wrapped in a
@@ -230,6 +267,24 @@ _LISTING_MARKER: Final = "# listing (not fields):"
 #: step that read the label back as if it were the value.
 _STATIC_TYPES: Final = frozenset({"Static", "Text"})
 
+#: How an exact-name tie is decided; lower wins. The key is ``(kind, is a listing cell)``.
+#:
+#: A **listing cell** ranks below every non-listing control of the same kind (SP-8 node 1.1): a file
+#: dialog's file list is 52 ``Edit "Name"`` column cells, and when the same window also exposes a
+#: real ``Edit "Name"`` field the field is what the model meant. A cell still outranks static text,
+#: so a name that only a cell carries resolves to the *cell* — which :func:`_set_text_job` then
+#: refuses with the real field named — instead of being typed into a label.
+_TIE_RANK: Final = {
+    ("typed", False): 0,
+    ("picker", False): 1,
+    ("typed", True): 2,
+    ("picker", True): 3,
+    ("other", False): 4,
+    ("other", True): 5,
+    ("static", False): 6,
+    ("static", True): 7,
+}
+
 #: The classes a **window's** lines are spread across (GR-020 rider 2), and the order one of each is
 #: shown before any class repeats. Document order is what buried Explorer: its 198-line tree begins
 #: with three nested ``Pane "Ribbon"`` rows and a ``ToolBar``, so the head the observation budget
@@ -294,13 +349,34 @@ class WindowInfo(TypedDict):
     rect: Rect
 
 
+#: One candidate a locator miss names: enough identity to address the window next time (8.1(b)).
+#: ``class`` is the wire key the acceptance names, so it stays even though it shadows a keyword.
+WindowCandidate = TypedDict("WindowCandidate", {"title": str, "pid": int, "class": str})
+
+
 class _TargetMissing(RuntimeError):
     """No window or control matched what the caller asked for (never reaches the planner).
 
     This is a *recoverable* failure: the model named something that is not on the desktop. It is
     reported as ``target_missing``, which the observation policy deliberately does **not** read as
     an unreadable window (see the module docstring).
+
+    ``detail`` and ``candidates`` exist for the window resolver (node 8.1(b)): a wrong title used to
+    answer with a bare count, so the model could only guess again. The candidates are the windows
+    that were actually enumerated, in Z-order; ``detail`` quotes as many of them as fit the
+    observation's own bound while still naming where the full list is.
     """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        detail: str = "",
+        candidates: Sequence[WindowCandidate] = (),
+    ) -> None:
+        super().__init__(message)
+        self.detail = detail or message
+        self.candidates: tuple[WindowCandidate, ...] = tuple(candidates)
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,6 +529,11 @@ async def uia_windows() -> Observation:
         ``Observation(status="ok")`` with ``data["windows"]`` a list of
         ``{title, pid, class_name, rect}``, in the desktop's Z-order: the foreground application
         first. ``rect`` is physical pixels with ``left``/``top``/``right``/``bottom``.
+
+        ``data["lines"]`` is the same inventory as one bounded ``"title (class, pid N)"`` line per
+        window — the model-facing form, because the four-key objects above are what overflowed the
+        observation budget (GR-035). ``data["windowCount"]`` is the number enumerated, and a desktop
+        larger than :data:`MAX_WINDOW_LINES` ends its line list with ``… (+N more)``.
     """
     return await _run("list top-level windows", _windows_job)
 
@@ -515,6 +596,11 @@ async def uia_set_text(window: str, control: str, text: str) -> Observation:
     exposes a real field, and the detail names the field to write into instead (GR-021, see
     :func:`_is_listing_cell`). The refusal exists because such a write *reports* success and keeps
     nothing: the leaf accepts synthetic keys without holding a value.
+
+    The refusal is decided by the element's **owning dialog**, so it holds whether ``window`` names
+    the dialog or the window that owns it (SP-8 1.1). GR-032 measured the difference: a write
+    addressed to Notepad by ``"Name"`` resolved a file-list cell of the Save As dialog it owns,
+    reported ``ok`` and left the real field empty; it is now refused, naming ``File name:``.
 
     Args:
         window: The window's title (exactly or as a substring, case-insensitive).
@@ -595,11 +681,18 @@ async def _run(
         reason = str(exc)
         # A locator that matched nothing is the model's mistake, not a window it cannot read:
         # `target_missing` is what keeps the observation policy from grounding (or ending) a task
-        # over a mistyped title.
+        # over a mistyped title. Its `detail` — not the summary — is what the model reads next, and
+        # a window miss carries the candidates it enumerated (node 8.1(b)): a wrong name used to be
+        # answered with a count alone, which is how a task guessed the same title twice.
+        data: dict[str, object] = {"targetMissing": True}
+        if exc.candidates:
+            data["candidates"] = list(exc.candidates)
+            data["candidateCount"] = len(exc.candidates)
         return Observation(
             status="error",
             summary=reason,
-            detail=redact_text(reason),
+            detail=redact_text(exc.detail),
+            data=data,
             target_missing=True,
         )
     except Exception as exc:  # a COM failure is data, never a crash in the planner
@@ -620,7 +713,15 @@ async def _run(
 
 
 def _windows_job() -> Observation:
-    """Enumerate every top-level window, skipping any that closes mid-walk."""
+    """Enumerate every top-level window, skipping any that closes mid-walk.
+
+    Both forms are returned because they answer different questions. ``data["windows"]`` is the
+    machine record (``app.launch`` reads it to name the window of a process that is already
+    running); ``data["lines"]`` is the model-facing inventory, one bounded line per window in
+    Z-order. A four-key object per window cannot survive the observation budget — measured on
+    GR-035, a 14-window desktop arrived as a handful of clipped objects with the real
+    ``File Explorer`` missing — while twenty ``title (class, pid)`` lines do.
+    """
     windows: list[WindowInfo] = []
     for wrapper in _desktop().windows():
         title = _text_of(wrapper, "window_text")
@@ -637,8 +738,30 @@ def _windows_job() -> Observation:
     return Observation(
         status="ok",
         summary=f"{len(windows)} top-level window{'s' if len(windows) != 1 else ''}",
-        data={"windows": windows},
+        data={
+            "windows": windows,
+            "lines": _window_list_lines(windows),
+            "windowCount": len(windows),
+        },
     )
+
+
+def _window_list_lines(windows: Sequence[WindowInfo]) -> list[str]:
+    """One bounded, unambiguous line per window, foreground first, with the cap named when it bites.
+
+    ``"File Explorer (CabinetWClass, pid 9256)"`` is the whole identity a locator needs: a title
+    to read, a class and a pid to address it by when the title is in another language. Titles are
+    folded to one line and clipped (:func:`_one_line`, :func:`_clip`) so one pathological title
+    cannot spend the list's budget, and the last line of a cut list is an explicit ``… (+N more)``
+    naming the count rather than a silent stop.
+    """
+    lines = [
+        f"{_clip(_one_line(window['title']))} ({window['class_name']}, pid {window['pid']})"
+        for window in windows
+    ]
+    if len(lines) <= MAX_WINDOW_LINES:
+        return lines
+    return [*lines[:MAX_WINDOW_LINES], f"… (+{len(lines) - MAX_WINDOW_LINES} more)"]
 
 
 def _tree_job(window: str, max_lines: int, max_depth: int) -> Observation:
@@ -888,18 +1011,26 @@ def _set_text_job(window: str, control: str, text: str) -> Observation:
 
     A **listing cell** is refused before anything is focused or typed (GR-021): see
     :func:`_listing_refusal`. The refusal is a *dialog* rule — a window's list row may legitimately
-    be the thing a task clicks, and nothing here changes that.
+    be the thing a task clicks, and nothing here changes that — and it is decided by the **owning
+    dialog** of the element (SP-8 1.1), not by whether the title the step used named a dialog: a
+    write addressed to the owner window that resolves a cell *inside* its dialog is refused exactly
+    the same way (measured live, GR-032).
     """
     hit = _find_window(window)
     wrapper = hit.wrapper
     node = _find_control(wrapper, control)
     title = _text_of(wrapper, "window_text") or window
-    if _is_dialog(hit) and _is_listing_cell(node):
+    owner = _owning_dialog(node)
+    if owner is None and _is_dialog(hit):
+        # The ancestry walk is bounded, so the older, stricter rule stays as the floor: a title that
+        # named a dialog itself keeps refusing its cells even if the walk was cut short.
+        owner = wrapper
+    if owner is not None and _is_listing_cell(node):
         return _listing_refusal(
-            title=title,
+            title=_text_of(owner, "window_text") or title,
             control=control,
             node=node,
-            fields=_dialog_fields(wrapper),
+            fields=_dialog_fields(owner),
         )
     _focus(node)
     path = "set_edit_text"
@@ -1002,13 +1133,22 @@ def _click_job(window: str, control: str) -> Observation:
 
 
 def _find_window(title: str) -> _Hit:
-    """Resolve a window *or an owned dialog* by title, in four steps.
+    """Resolve a window *or an owned dialog* by display title, or by ``title:``/``pid:``/``class:``/
+    ``exe:`` identity (node 8.1(c)).
 
-    The order is: a top-level exact title, then an exact title on a dialog inside a window, then a
-    top-level substring, then a dialog substring. Exactness is ranked above containment, and a
-    nested exact match beats a top-level substring because a dialog's title is the whole name the
-    model asked for while a partial window title is only a coincidence (``"Save As"`` vs
-    ``"Notepad - Save As.txt"``).
+    A bare locator resolves in four steps, exactly as it always has: a top-level exact title, then
+    an exact title on a dialog inside a window, then a top-level substring, then a dialog substring.
+    Exactness is ranked above containment, and a nested exact match beats a top-level substring
+    because a dialog's title is the whole name the model asked for while a partial window title is
+    only a coincidence (``"Save As"`` vs ``"Notepad - Save As.txt"``).
+
+    A prefixed locator names **identity**, not a display title: ``pid:9256`` is the window whose
+    process owns that pid, ``class:CabinetWClass`` its window class, ``exe:explorer.exe`` the first
+    window of an executable, and ``title:`` is the bare-title path spelled out. That is what lets a
+    model act on a window whose title is in a language it cannot guess (GR-035: the packaged run
+    guessed ``Explorador de archivos`` for ``File Explorer`` until its error budget ran out). These
+    match **top-level** windows only and resolve to the first match in Z-order, so two windows on
+    one pid resolve to the frontmost.
 
     The top-level exact hit returns before anything walks a subtree, so the common, correct call
     costs what it always did. The descendant walk only happens when nothing matched exactly at the
@@ -1016,35 +1156,168 @@ def _find_window(title: str) -> _Hit:
     a title nobody can resolve must not spend the 8 s timeout enumerating a desktop.
 
     Raises:
-        _TargetMissing: nothing matched. The message names *what was searched*, because it is the
-            model's only cue for re-planning (node 5.1(a) measured how unhelpful a bare
-            "no top-level window matches" is).
+        _TargetMissing: nothing matched. The message names *what was searched* and, for a window
+            locator, carries the enumerated windows as ``candidates`` so the model can correct
+            itself in one step (node 5.1(a) measured how unhelpful a bare "no window matches" is).
     """
-    needle = title.strip().casefold()
-    if not needle:
+    requested = title.strip()
+    if not requested:
         raise _TargetMissing("no window title was given")
+    kind, needle = _locator(requested)
     windows = _desktop().windows()
+    if kind != "title":
+        return _find_by_identity(requested, kind, needle, windows)
+    return _find_by_title(requested, needle, windows)
+
+
+def _locator(text: str) -> tuple[str, str]:
+    """Split a locator into ``(kind, value)``; anything without a prefix is a bare title.
+
+    The comparison is case-insensitive and only at the very start, so a display title that happens
+    to contain ``pid:`` later is unaffected. ``title:`` is the explicit spelling of the bare path.
+    """
+    for prefix in _LOCATOR_PREFIXES:
+        marker = f"{prefix}:"
+        if text[: len(marker)].casefold() == marker:
+            return prefix, text[len(marker) :].strip()
+    return "title", text
+
+
+def _find_by_identity(
+    requested: str, kind: str, needle: str, windows: Sequence[Any]
+) -> _Hit:
+    """Resolve ``pid:``/``class:``/``exe:`` over the same desktop walk, first match in Z-order.
+
+    Only top-level windows are matched: a pid, a window class and an executable are facts about a
+    *top-level* window, and a dialog inherits none of them. A value that names nothing is a normal
+    miss — the candidates are what the model needs, not a different exception.
+    """
+    if not needle:
+        raise _miss(requested, windows)
+    if kind == "pid":
+        try:
+            wanted = int(needle)
+        except ValueError:
+            raise _miss(requested, windows) from None
+        for wrapper in windows:
+            if _int_of(wrapper, "process_id") == wanted:
+                return _Hit(wrapper=wrapper, nested=False)
+        raise _miss(requested, windows)
+    if kind == "class":
+        folded = needle.casefold()
+        for wrapper in windows:
+            if (_text_of(wrapper, "class_name") or "").strip().casefold() == folded:
+                return _Hit(wrapper=wrapper, nested=False)
+        raise _miss(requested, windows)
+    exes = _exe_names()
+    for wrapper in windows:
+        if _matches_exe(needle, exes.get(_int_of(wrapper, "process_id"), "")):
+            return _Hit(wrapper=wrapper, nested=False)
+    raise _miss(requested, windows)
+
+
+def _find_by_title(requested: str, needle: str, windows: Sequence[Any]) -> _Hit:
+    """The original order: top-level exact, dialog exact, top-level partial, dialog partial."""
+    folded_needle = needle.casefold()
     top_partial: _Hit | None = None
     for wrapper in windows:
         text = _text_of(wrapper, "window_text")
         if text is None:
             continue
         folded = text.strip().casefold()
-        if folded == needle:
+        if folded == folded_needle:
             return _Hit(wrapper=wrapper, nested=False)
-        if top_partial is None and needle in folded:
+        if top_partial is None and folded_needle in folded:
             top_partial = _Hit(wrapper=wrapper, nested=False)
-    nested_exact, nested_partial = _find_nested_dialog(windows, needle)
+    nested_exact, nested_partial = _find_nested_dialog(list(windows), folded_needle)
     if nested_exact is not None:
         return nested_exact
     if top_partial is not None:
         return top_partial
     if nested_partial is not None:
         return nested_partial
-    raise _TargetMissing(
-        f"no window or dialog matches {title!r}: searched {len(windows)} top-level window(s) and "
-        "the dialogs inside them; call uia.list_windows for the titles that are actually open"
+    raise _miss(requested, windows)
+
+
+def _miss(requested: str, windows: Sequence[Any]) -> _TargetMissing:
+    """The one miss: what was named (summary) plus the windows that were open (detail, candidates).
+
+    The summary is deliberately short. The candidate list is what the model needs next, and the
+    renderer's budget is shared: a summary that repeated the detail's sentence left no room for
+    ``data`` at ``read_tree``'s 500 characters, and the last resort then dropped the candidates
+    entirely — the same "a count, not the windows" answer this node exists to remove. The detail
+    still names what was searched, quotes as many candidates as fit
+    :data:`~allice_core.control.redact.MAX_ARG_CHARS`, and says where the full list is; the full
+    bounded list travels in ``data["candidates"]``.
+    """
+    candidates = _window_candidates(windows)
+    head = f"searched {len(windows)} top-level window(s) and the dialogs inside them"
+    return _TargetMissing(
+        f"no window or dialog matches {requested!r}",
+        detail=_miss_detail(head, candidates),
+        candidates=candidates,
     )
+
+
+def _window_candidates(windows: Sequence[Any]) -> list[WindowCandidate]:
+    """The first :data:`MAX_WINDOW_CANDIDATES` windows of the walk, foreground first."""
+    found: list[WindowCandidate] = []
+    for wrapper in windows:
+        text = _text_of(wrapper, "window_text")
+        if text is None:  # the window vanished mid-walk
+            continue
+        found.append(
+            {
+                "title": _clip(_one_line(text)),
+                "pid": _int_of(wrapper, "process_id"),
+                "class": _text_of(wrapper, "class_name") or "",
+            }
+        )
+        if len(found) >= MAX_WINDOW_CANDIDATES:
+            break
+    return found
+
+
+def _miss_detail(head: str, candidates: Sequence[WindowCandidate]) -> str:
+    """``head`` plus as many quoted candidates as leave the advice inside the detail's clip."""
+    tail = "; call uia.list_windows for the full list"
+    quoted: list[str] = []
+    for candidate in candidates:
+        entry = f"{candidate['title']!r} ({candidate['class']}, pid {candidate['pid']})"
+        trial = f"{head}; open: {', '.join([*quoted, entry])}{tail}"
+        if len(trial) > MAX_ARG_CHARS:
+            break
+        quoted.append(entry)
+    if not quoted:
+        return f"{head}{tail}"
+    return f"{head}; open: {', '.join(quoted)}{tail}"
+
+
+def _exe_names() -> dict[int, str]:
+    """``{pid: executable basename}`` for the ``exe:`` locator, from the same process snapshot.
+
+    The import lives inside the function because ``apps`` imports :class:`WindowInfo` from this
+    module at import time — the reverse import can only happen once both modules exist. A snapshot
+    that cannot be read answers an empty map, so ``exe:`` then simply misses: an unreadable process
+    list is not a reason to raise into the planner.
+    """
+    from allice_core.control.apps import _processes
+
+    try:
+        return {process["pid"]: process["exe"] for process in _processes()}
+    except Exception:  # pragma: no cover - ``apps`` already degrades a failed snapshot to ()
+        logger.debug("the process snapshot could not be read for an exe: locator", exc_info=True)
+        return {}
+
+
+def _matches_exe(needle: str, executable: str) -> bool:
+    """Whether ``exe:needle`` names ``executable``: case-insensitive, with or without ``.exe``."""
+    folded = executable.strip().casefold()
+    wanted = needle.strip().casefold()
+    if not folded:
+        return False
+    return folded == wanted or folded.rsplit(".", 1)[0] == wanted
+
 
 
 def _find_nested_dialog(
@@ -1126,6 +1399,21 @@ def _parent_info(info: Any) -> Any | None:
         return None
 
 
+def _parent_of(wrapper: Any) -> Any | None:
+    """A wrapper's parent **wrapper**, or ``None`` when it has none or refuses to say.
+
+    The wrapper-level twin of :func:`_parent_info`: ``BaseWrapper.parent()`` builds the generic
+    wrapper for the parent element, which is what an ancestry walk needs in order to *use* the
+    ancestor it found (render it, search it). A bare ``element_info`` has no wrapper ``children()``,
+    so a walk that has to hand its result to :func:`_dialog_fields` climbs wrappers.
+    """
+    try:
+        return wrapper.parent()
+    except Exception:  # an element that closed mid-walk is not a failed write
+        logger.debug("an element refused its parent wrapper", exc_info=True)
+        return None
+
+
 def _is_listing_cell(node: Any) -> bool:
     """Whether ``node`` is a row or a cell of a listing rather than a form field.
 
@@ -1157,6 +1445,45 @@ def _is_listing_cell(node: Any) -> bool:
             return False
         current = _parent_info(current)
     return False
+
+
+def _owning_dialog(node: Any) -> Any | None:
+    """The dialog that **owns** ``node``, or ``None`` when the element is not inside one (SP-8 1.1).
+
+    Why the guard asks the element instead of the title: GR-032 measured the hole. The model
+    addressed Notepad — the *owner* of the Save As dialog — and the control name ``"Name"`` resolved
+    to a file-list cell inside that dialog. ``_is_dialog(hit)`` was ``False`` (the title named a
+    window), so the GR-021 refusal never ran, the cell accepted the keys, answered ``ok`` and the
+    dialog's ``Edit "File name:"`` stayed empty. Whether an element is a cell of a dialog is a
+    property of the element, so this walk asks the element and the title cannot decide it.
+
+    The stop rules are :func:`_is_listing_cell`'s, so the two cannot disagree about what a dialog
+    is: at most :data:`_LISTING_ANCESTRY_DEPTH` levels up, and the first ``Window`` or ``Dialog``
+    ends the walk. A ``Dialog`` is a dialog wherever it sits; a ``Window`` is one only when it is
+    *owned*, which is what "another window or dialog encloses it" means — a top-level ``Window`` is
+    the window itself, and treating it as a dialog would refuse every write into a window's own
+    list.
+
+    Returns:
+        The nearest enclosing dialog **wrapper** (a wrapper, not an ``element_info``, because the
+        caller renders it with :func:`_dialog_fields`), or ``None``.
+    """
+    candidate: Any | None = None
+    current = _parent_of(node)
+    for _ in range(_LISTING_ANCESTRY_DEPTH):
+        if current is None:
+            return None
+        control_type = _control_type(current.element_info)
+        if control_type in {"Dialog", "Window"}:
+            if candidate is not None:
+                # Two boundaries in one chain: the inner one is owned by the outer one, so it is
+                # a dialog — and it is the nearer of the two, which is the one that owns the node.
+                return candidate
+            if control_type == "Dialog":
+                return current
+            candidate = current  # a Window, waiting to learn whether something encloses it
+        current = _parent_of(current)
+    return None
 
 
 def _dialog_fields(wrapper: Any) -> list[tuple[str, str, str]]:
@@ -1259,8 +1586,10 @@ def _find_control(window: Any, control: str) -> Any:
     read the label back as if it were the value — a write/verify pair that agreed on the wrong
     element (measured, node 5.1(a)). The ranking is
     :func:`_preference`: typed editable (``Edit``/``Document``), then a ``ComboBox``, then anything
-    else, then static text. Both tools resolve through this one function, so a write and its verify
-    cannot disagree about which element they mean.
+    else, then static text — and a **listing cell** loses to a non-listing control of the same kind
+    (SP-8 1.1), so a file list's ``Edit "Name"`` cell cannot outrank a real ``Edit "Name"`` field.
+    Both tools resolve through this one function, so a write and its verify cannot disagree about
+    which element they mean.
 
     Raises:
         _TargetMissing: the window has no such control.
@@ -1303,15 +1632,24 @@ def _preference(node: Any) -> int:
     ``Document``/``Edit`` first (a path or a name is written there), then ``ComboBox`` (the pickers,
     and the host a file dialog's edit sometimes hides inside), then every other control, and static
     text last — a label is a description of a field, never the field.
+
+    A **listing cell** loses the tie to a non-listing control of the same kind (SP-8 node 1.1),
+    which is the difference between "the field the model meant" and "a row of the file list": the
+    measured Save As dialog names every file row's name cell ``Edit "Name"``, and a window that also
+    has a real ``Edit "Name"`` form field must resolve to the field. The rank table is
+    :data:`_TIE_RANK`, so the two facts — what a control is for, and whether it is a listing cell —
+    are read in one place.
     """
     control_type = _control_type(node.element_info)
     if control_type in _TYPED_EDITABLE_TYPES:
-        return 0
-    if control_type in _EDITABLE_TYPES:
-        return 1
-    if control_type in _STATIC_TYPES:
-        return 3
-    return 2
+        kind = "typed"
+    elif control_type in _EDITABLE_TYPES:
+        kind = "picker"
+    elif control_type in _STATIC_TYPES:
+        kind = "static"
+    else:
+        kind = "other"
+    return _TIE_RANK[(kind, _is_listing_cell(node))]
 
 
 def _focus(node: Any) -> None:

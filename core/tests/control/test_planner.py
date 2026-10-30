@@ -21,6 +21,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -45,10 +46,12 @@ from allice_core.control import input as input_module
 from allice_core.control import planner as planner_module
 from allice_core.control import service as service_module
 from allice_core.control import shell as shell_module
+from allice_core.control import uia
 from allice_core.control.audit import AuditLog, audit_path
 from allice_core.control.gate import Gate, policy_for
 from allice_core.control.planner import (
     MAX_OBSERVATION_CHARS,
+    MAX_TASK_ERRORS,
     MAX_TASK_REFUSALS,
     MAX_TASK_STEPS,
     MAX_TRANSCRIPT_STEPS,
@@ -65,6 +68,7 @@ from allice_core.control.planner import (
 from allice_core.control.redact import MASKED
 from allice_core.control.registry import (
     Observation,
+    ObservationStatus,
     Registry,
     ToolSpec,
     spec_of,
@@ -1102,6 +1106,288 @@ async def test_an_approved_irreversible_shell_command_still_costs_a_step(tmp_pat
         PERMISSION_RESOLVED,
         TASK_STEP,
         TASK_DONE,
+    ]
+
+
+# --------------------------------------------------------------- GR-031: a failure is free too
+#
+# The fourth live pass measured the last of the waste: 2 of 12 charges in (b) and 1 of 12 in (g)
+# were ``uia.click`` calls that answered ``status="error"`` — locator misses against invented
+# ``ListItem`` names, and the zero-area ``Desktop`` item — so nothing was clicked and nothing should
+# have been charged. A failure is now free exactly as a refusal is (GR-023), and the loop bound that
+# freedom gives up is ``MAX_TASK_ERRORS``, a ceiling of its own with its own audit row and detail.
+# Everything the outcome does *not* say "nothing ran" about keeps its charge — ``timeout`` above
+# all, because a click whose window stopped answering may well have landed.
+
+
+def _mixed_registry(calls: list[str], *, click_status: str = "error") -> Registry:
+    """The three tools the GR-031 cases need, recording every dispatch.
+
+    ``uia.click`` is the one that fails, and it fails the way the live runs did:
+    ``click_status="error"`` **raises**, which ``Registry.dispatch`` turns into
+    ``Observation(status="error")`` — so the tests prove the rule reads the *status* and not a flag
+    (neither ``target_missing`` nor ``emptyRect`` is set here). ``click_status="timeout"`` is the
+    shape that must stay charged.
+
+    ``input.hotkey`` is the mutating call that succeeds, and ``uia.read_tree`` the read that is free
+    whatever it answers: the two controls the action budget has always had.
+    """
+
+    async def read_tree(window: str) -> Observation:
+        calls.append(f"read_tree:{window}")
+        return Observation(status="ok", summary=f'1 UIA line from "{window}"')
+
+    async def click(window: str, control: str) -> Observation:
+        calls.append(f"click:{window}/{control}")
+        if click_status == "timeout":
+            return Observation(status="timeout", summary="the window stopped answering")
+        raise ValueError(f'no control matches "{control}" in "{window}"')
+
+    async def hotkey(keys: list[str]) -> Observation:
+        calls.append(f"hotkey:{'+'.join(keys)}")
+        return Observation(status="ok", summary="pressed")
+
+    registry = Registry()
+    registry.register(
+        ToolSpec(
+            name="uia.read_tree",
+            description="Read a window's tree.",
+            capabilities=frozenset({"uia.read"}),
+            callable=read_tree,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="uia.click",
+            description="Click one control.",
+            capabilities=frozenset({"uia.act"}),
+            callable=click,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="input.hotkey",
+            description="Press a key chord.",
+            capabilities=frozenset({"input.send"}),
+            callable=hotkey,
+        )
+    )
+    return registry
+
+
+#: A locator the live model kept inventing: the name of a ``ListItem`` that is not on the desktop.
+INVENTED_LOCATOR: dict[str, object] = {
+    "window": "File Explorer",
+    "control": 'ListItem "sp6_51_a"',
+}
+
+
+def test_the_post_call_charge_reads_the_outcome_and_nothing_else() -> None:
+    """GR-031: ``_spent`` is the capability rule *and* the outcome — table-driven over both.
+
+    The point of the table is the boundary: ``denied`` and ``error`` are free because nothing ran,
+    and every other outcome — ``timeout`` most of all — stays charged, because a call that timed out
+    may have acted. A read is free whatever it answered: it was never an action to begin with.
+    """
+    registry = default_registry()
+    click = _spec(registry, "uia.click")
+    read = _spec(registry, "uia.read_tree")
+    run = _spec(registry, "shell.run")
+    confirmed = _spec(registry, "shell.run_irreversible")
+    args: dict[str, object] = {"window": "w", "control": "c"}
+
+    charged: tuple[ObservationStatus, ...] = ("ok", "timeout", "aborted", "unavailable")
+    for status in charged:
+        outcome = Observation(status=status, summary="s")
+        assert planner_module._spent(click, args, outcome) is True
+    for status in ("denied", "error"):
+        outcome = Observation(status=status, summary="s")
+        assert planner_module._spent(click, args, outcome) is False
+
+    for status in (*charged, "denied", "error"):
+        outcome = Observation(status=status, summary="s")
+        assert planner_module._spent(read, {"window": "w"}, outcome) is False, (
+            f"a read is not an action, even when it answered {status}"
+        )
+
+    # GR-021's split survives: the allowlisted lookup is free, the confirmed path is charged when it
+    # runs — and freed by a refusal or a failure like every other call, because nothing ran.
+    lookup = Observation(status="ok", summary="s")
+    failure = Observation(status="error", summary="s")
+    assert planner_module._spent(run, {"cmdlet": "Get-Item x"}, lookup) is False
+    assert planner_module._spent(confirmed, {"cmdlet": "Get-Date"}, lookup) is True
+    assert planner_module._spent(confirmed, {"cmdlet": "Get-Date"}, failure) is False
+
+
+async def test_three_failures_and_twelve_actions_all_fit_in_one_task(tmp_path: Path) -> None:
+    """GR-031 (a): the probe the fifth attempt rests on — 3 failing calls cost nothing.
+
+    The script is a 15-call plan: three ``uia.click`` calls that fail on an invented ``ListItem``
+    (the measured shape), then twelve mutating calls that run. It must finish with
+    ``actions == MAX_TASK_STEPS`` — the full budget spent, none of it on the failures — and the
+    three failures must still be numbered, audited and announced.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_mixed_registry(calls))
+    script = [_call("uia.click", INVENTED_LOCATOR) for _ in range(3)]
+    script += [_call("input.hotkey", {"keys": ["enter"]}) for _ in range(MAX_TASK_STEPS)]
+    model = _scripted([*script, _final("carpeta renombrada", True)])
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="renombra la carpeta", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome == TaskOutcome(summary="carpeta renombrada", ok=True)
+    assert len(script) == MAX_TASK_STEPS + 3
+    assert len(calls) == MAX_TASK_STEPS + 3, "every call reached dispatch"
+    assert deps.steps.count == MAX_TASK_STEPS + 3, "the panel still numbers every call"
+    assert deps.steps.errors == 3
+    assert deps.steps.actions == MAX_TASK_STEPS, "twelve actions — the three failures cost none"
+    assert deps.steps.refusals == 0
+    # Visible, exactly as before: three error rows in the panel and an `error` outcome per call.
+    statuses = [event.payload["status"] for event in events if event.name == TASK_STEP]
+    assert statuses.count("error") == 3
+    assert [event.name for event in events][-1] == TASK_DONE
+    assert [row["outcome"] for row in rig.rows()].count("error") == 3
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_the_seventh_failure_ends_the_task_with_its_own_budget_row(tmp_path: Path) -> None:
+    """GR-031 (b): the failure ceiling — a free failure is not an unbounded one.
+
+    The model is given one failing call forever. It stops on the sixth, with no action spent, its
+    own ``budget`` row, and a detail that names the tool that kept failing — the same shape GR-023's
+    refusal ceiling uses, so the trail and the panel keep one schema for "a count ended this task".
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_mixed_registry(calls))
+    model = _scripted([_call("uia.click", INVENTED_LOCATOR)])
+    deps = rig.deps()
+
+    assert MAX_TASK_ERRORS == 6
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="bucle de fallos", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome is None, "the failure ceiling is a hard stop, not a result the model may claim"
+    assert deps.steps.actions == 0, "a failed call did nothing, so it never spent an action"
+    assert deps.steps.errors == MAX_TASK_ERRORS
+    assert deps.steps.count == MAX_TASK_ERRORS, "the loop stopped on the sixth failure"
+    assert deps.steps.refusals == 0, "a failure is not a refusal: the two counts are separate"
+    assert len(calls) == MAX_TASK_ERRORS, "the seventh failure never dispatched"
+    assert [event.name for event in events][-1] == TASK_ERROR
+    assert events[-1].payload == {
+        "taskId": "task-1",
+        "detail": "failed 6 times without acting — stopping (the last was uia.click)",
+    }
+
+    rows = rig.rows()
+    # Two rows per failed call — the gate allowed it, then the tool's own `error` — then the stop.
+    assert [row["decision"] for row in rows] == ["allow"] * (2 * MAX_TASK_ERRORS) + ["budget"]
+    assert [row["outcome"] for row in rows] == ["allowed", "error"] * MAX_TASK_ERRORS + ["budget"]
+    assert rows[-1]["step"] == MAX_TASK_ERRORS
+    assert rows[-1]["detail"] == events[-1].payload["detail"]
+    assert rows[-1]["tool"] == "uia.click"
+
+
+async def test_a_refusal_and_a_failure_are_counted_separately_and_both_stay_free(
+    tmp_path: Path,
+) -> None:
+    """GR-031 (c): the refusal ceiling is untouched — and the two counts never absorb each other.
+
+    One task spends one refusal (an irreversible delete the person never answers, so the gate's
+    timeout refuses it), one failure (an invented locator) and one real action. Both free calls cost
+    nothing, each lands in its own count, and the action is the only charge.
+    """
+    calls: list[str] = []
+
+    async def remove(path: str) -> Observation:
+        calls.append(f"remove:{path}")
+        return Observation(status="ok", summary="deleted")
+
+    registry = _mixed_registry(calls)
+    registry.register(
+        ToolSpec(
+            name="fs.delete",
+            description="Delete a file.",
+            capabilities=frozenset({"fs.delete"}),
+            callable=remove,
+            irreversible=True,
+            destructive=True,
+        )
+    )
+    rig = _rig(tmp_path, registry=registry, timeout=0.05)
+    model = _scripted(
+        [
+            _call("fs.delete", {"path": "hola.txt"}),
+            _call("uia.click", INVENTED_LOCATOR),
+            _call("input.hotkey", {"keys": ["enter"]}),
+            _final("hecho", True),
+        ]
+    )
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps, _routed(model), text="borra y renombra", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome == TaskOutcome(summary="hecho", ok=True)
+    assert deps.steps.refusals == 1
+    assert deps.steps.errors == 1
+    assert deps.steps.actions == 1, "only the hotkey ran"
+    assert calls == ["click:File Explorer/ListItem \"sp6_51_a\"", "hotkey:enter"]
+    assert [row["decision"] for row in rig.rows()] == [
+        "timeout",  # the gate refused the delete; it never dispatched
+        "allow",
+        "allow",  # the gate allowed the click; the tool failed
+        "allow",
+        "allow",  # the hotkey ran
+    ]
+    assert [row["outcome"] for row in rig.rows()] == [
+        "denied",  # a timeout is recorded as the refusal it is (`gate._OUTCOME`)
+        "allowed",
+        "error",
+        "allowed",
+        "ok",
+    ]
+    assert all(row["decision"] != "budget" for row in rig.rows())
+
+
+async def test_a_mutating_call_that_timed_out_is_still_charged(tmp_path: Path) -> None:
+    """GR-031 (d): only ``error`` is free — a timeout may have acted, so it keeps its charge.
+
+    This is the boundary the ruling drew and this change must not widen: a click whose window
+    stopped answering is exactly the case where "nothing ran" cannot be claimed.
+    """
+    calls: list[str] = []
+    rig = _rig(tmp_path, registry=_mixed_registry(calls, click_status="timeout"))
+    model = _scripted(
+        [
+            _call("uia.read_tree", {"window": "File Explorer"}),
+            _call("uia.click", {"window": "File Explorer", "control": "New folder"}),
+            _call("input.hotkey", {"keys": ["enter"]}),
+            _final("hecho", False),
+        ]
+    )
+    deps = rig.deps()
+
+    outcome = await run_task(
+        deps, _routed(model), text="crea una carpeta", gate=rig.gate, service=rig.service
+    )
+
+    assert outcome == TaskOutcome(summary="hecho", ok=False)
+    assert deps.steps.actions == 2, "the read is free; the timeout and the hotkey are not"
+    assert deps.steps.errors == 0, "a timeout is not a failure that provably did nothing"
+    assert deps.steps.refusals == 0
+    assert calls == [
+        "read_tree:File Explorer",
+        "click:File Explorer/New folder",
+        "hotkey:enter",
     ]
 
 
@@ -2839,3 +3125,196 @@ async def test_only_one_proposal_per_cooldown_window(
     await _drain_proposals(control)
 
     assert len(proposer.calls) == 2
+
+
+# ------------------------------------- GR-035 / node 8.1: the measured attempt 2, replayed
+# The packaged run reached 2 of 3 apps twice and ended on
+# `task.error {"detail":"failed 6 times without acting — stopping (the last was uia.read_tree)"}`
+# (14 calls / 3 charged / 11 free). The planner established from the code that the window inventory
+# never reached the model whole: 500 characters plus a list reducer that kept 12, 9, 7 … 1 items cut
+# `File Explorer` out of the list, and every miss answered with a count instead of the windows.
+# These tests replay that fingerprint and pin the two rules the fix must not bend: the ceilings and
+# the error sentence.
+
+
+class _FakeInfo:
+    """The ``element_info`` the UIA layer reads from one fake element."""
+
+    def __init__(self, control_type: str, name: str, automation_id: str = "") -> None:
+        self.control_type = control_type
+        self.name = name
+        self.automation_id = automation_id
+        self.rectangle = SimpleNamespace(left=0, top=0, right=10, bottom=10)
+        self.parent: _FakeInfo | None = None
+
+
+class _FakeWindow:
+    """A top-level window as ``uia`` reads one: a title, its identity, and a small child tree."""
+
+    def __init__(
+        self,
+        title: str,
+        pid: int,
+        class_name: str = "Notepad",
+        children: Sequence[tuple[str, str, str]] = (),
+    ) -> None:
+        self._title = title
+        self._pid = pid
+        self._class_name = class_name
+        self.element_info = _FakeInfo("Window", title)
+        self._children = [
+            _FakeNode(_FakeInfo(kind, name, automation_id))
+            for kind, name, automation_id in children
+        ]
+
+    def window_text(self) -> str:
+        return self._title
+
+    def process_id(self) -> int:
+        return self._pid
+
+    def class_name(self) -> str:
+        return self._class_name
+
+    def children(self) -> list[_FakeWindow | _FakeNode]:
+        return list(self._children)
+
+
+class _FakeNode(_FakeWindow):
+    """One child element: an editable field, a list row or a tree item, with no children."""
+
+    def __init__(self, info: _FakeInfo) -> None:
+        super().__init__(info.name, 0, "", ())
+        self.element_info = info
+
+    def children(self) -> list[_FakeWindow | _FakeNode]:
+        return []
+
+
+class _FakeDesktop:
+    """``Desktop(backend="uia")``'s one method: ``windows()`` in Z-order."""
+
+    def __init__(self, windows: Sequence[_FakeWindow]) -> None:
+        self._windows = list(windows)
+
+    def windows(self) -> list[_FakeWindow]:
+        return list(self._windows)
+
+
+def _attempt_two_desktop() -> list[_FakeWindow]:
+    """The 12-window desktop of the measured run: ``File Explorer`` first, then Notepads."""
+    return [
+        _FakeWindow(
+            "File Explorer",
+            9256,
+            "CabinetWClass",
+            children=[
+                ("TreeItem", "Home", "HomeTreeItem"),
+                ("ListItem", "Documents", "DocumentsItem"),
+                ("Edit", "Search", "SearchBox"),
+            ],
+        ),
+        *[
+            _FakeWindow(
+                f"Document {index} - Notepad",
+                1000 + index,
+                "Notepad",
+                children=[("Edit", "Text Editor", "15")],
+            )
+            for index in range(1, 12)
+        ],
+    ]
+
+
+#: The titles attempt 2 invented, in the order the worklog records them (GR-035, issue 1).
+ATTEMPT_TWO_GUESSES: tuple[str, ...] = (
+    "Explorador de archivos",
+    "Documentos",
+    "Inicio",
+    "Home",
+    "Quick access",
+)
+
+
+async def test_the_measured_attempt_2_fingerprint_now_ends_in_a_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """8.1 (d) — before: five misses then a sixth ended the task; after: the same five misses, the
+    window the listing reported, and a ``task.done``. The ceilings are untouched (12/6/6).
+    """
+    monkeypatch.setattr(uia, "_desktop", lambda: _FakeDesktop(_attempt_two_desktop()))
+    rig = _rig(tmp_path, registry=default_registry())
+    requests: list[list[ModelMessage]] = []
+    script = [
+        _call("uia.list_windows"),
+        *[_call("uia.read_tree", {"window": guess}) for guess in ATTEMPT_TWO_GUESSES],
+        # The model reads the listing and addresses what it actually says — not a guessed title.
+        _call("uia.read_tree", {"window": "title:File Explorer"}),
+        _final("abrí el explorador y leí su ventana", True),
+    ]
+    model = _scripted(script, requests=requests)
+    deps = rig.deps()
+
+    with rig.bus.subscribe() as queue:
+        outcome = await run_task(
+            deps, _routed(model), text="copia los documentos", gate=rig.gate, service=rig.service
+        )
+        events = _drain(queue)
+
+    assert outcome == TaskOutcome(summary="abrí el explorador y leí su ventana", ok=True)
+    assert deps.steps.errors == len(ATTEMPT_TWO_GUESSES) == 5, "five misses, none of them the sixth"
+    assert deps.steps.actions == 0, "reads are free: this plan spends no action at all"
+    assert TASK_ERROR not in [event.name for event in events]
+    assert [event.name for event in events][-1] == TASK_DONE
+    assert "failed 6 times without acting" not in json.dumps([event.payload for event in events])
+
+    returns = _tool_returns(requests[-1])
+    listed = json.loads(returns[0])
+    assert listed["status"] == "ok"
+    assert listed["data"]["windowCount"] == 12
+    assert "File Explorer (CabinetWClass, pid 9256)" in listed["data"]["lines"]
+    # The first miss is what the model reads next: the windows it could have named, foreground
+    # first.
+    miss = json.loads(returns[1])
+    assert miss["status"] == "error"
+    assert miss["data"]["targetMissing"] is True
+    candidates = miss["data"]["candidates"]
+    assert isinstance(candidates, list) and len(candidates) <= 8
+    assert candidates[0]["pid"] == 9256
+    # At read_tree's 500-character budget the renderer clips the JSON strings, so the *detail*
+    # is the intact carrier: it quotes the windows the model can now address.
+    assert "'File Explorer' (CabinetWClass, pid 9256)" in miss["detail"]
+    # And the sixth call is the one that acted instead of guessing again.
+    statuses = [json.loads(item).get("status") for item in returns]
+    assert statuses == ["ok", "error", "error", "error", "error", "error", "ok"], statuses
+    hit = json.loads(returns[6])
+    assert hit["status"] == "ok", hit
+    assert hit["data"]["window"] == "File Explorer"
+
+
+def test_the_three_ceilings_and_the_error_sentence_are_unchanged() -> None:
+    """8.1 (d): the fix cannot be read as a ceiling change — pinned, not merely untouched."""
+    assert planner_module.MAX_TASK_STEPS == 12
+    assert planner_module.MAX_TASK_REFUSALS == 6
+    assert planner_module.MAX_TASK_ERRORS == 6
+    assert frozenset({"denied", "error"}) == planner_module._FREE_OUTCOMES
+    assert str(planner_module.ErrorBudgetExceeded()) == "failed 6 times without acting — stopping"
+    assert str(planner_module.ErrorBudgetExceeded(tool="uia.read_tree")) == (
+        "failed 6 times without acting — stopping (the last was uia.read_tree)"
+    )
+
+
+def test_the_list_windows_budget_and_the_identity_prompt_are_declared() -> None:
+    """8.1 (a)/(e): one tool gets the larger budget; the prompt teaches the identity locators."""
+    spec = spec_of(planner_module.list_windows)
+    assert spec is not None
+    assert spec.observation_chars == planner_module.WINDOW_LIST_CHARS == 1_500
+    assert "pid:" in spec.description and "class:" in spec.description
+
+    for other in default_registry().specs():
+        if other.name != "uia.list_windows":
+            assert other.observation_chars == MAX_OBSERVATION_CHARS, other.name
+
+    prompt = planner_module.PLANNER_PROMPT
+    assert "another language" in prompt
+    assert "pid:" in prompt and "class:" in prompt and "exe:" in prompt

@@ -203,8 +203,20 @@ class Gate:
 
     @property
     def pending(self) -> tuple[PendingRequest, ...]:
-        """Every unanswered request, oldest first (insertion order)."""
-        return tuple(open_request.pending for open_request in self._requests.values())
+        """Every request still waiting for an answer, oldest first (insertion order).
+
+        A request whose future already carries an answer is **not** pending, even during the
+        handful of event-loop turns before its waiter runs its ``finally`` and pops the entry:
+        :meth:`resolve` sets the result synchronously, so ``GET /control/pending`` must stop
+        offering a question the moment it has been answered (SP-8 1.4). Filtering here changes
+        only the view; :meth:`resolve`'s first-answer-wins semantics and the waiter's single
+        audit row/``permission.resolved`` publication are untouched.
+        """
+        return tuple(
+            open_request.pending
+            for open_request in self._requests.values()
+            if not open_request.future.done()
+        )
 
     async def allow(
         self,
@@ -356,7 +368,23 @@ class Gate:
         decision: PermissionDecision,
         args: Mapping[str, object] | None,
     ) -> None:
-        """Write the one row for ``decision`` and announce the resolution."""
+        """Write the one row for ``decision`` and announce the resolution.
+
+        The summary is the *question*; when the gate, rather than a person, concluded it, the row
+        also says **who did not answer** — a bare ``timeout`` beside a task summary cannot tell a
+        skill that overran from a confirmation nobody answered (SP-8 1.4 (2): the 60 s run bound
+        used to expire first, so the row said ``cancelled`` and the panel blamed the skill).
+        """
+        detail = pending.summary
+        if decision == "timeout":
+            detail = (
+                f"{pending.summary} — no answer arrived within {self._timeout:g} s, "
+                "so the confirmation expired without an answer"
+            )
+        elif decision == "cancelled":
+            detail = (
+                f"{pending.summary} — the run was cancelled before the confirmation was answered"
+            )
         self._write(
             task_id=pending.taskId,
             step=step,
@@ -364,7 +392,7 @@ class Gate:
             capabilities=pending.capabilities,
             decision=decision,
             outcome=_OUTCOME.get(decision, "denied"),
-            detail=pending.summary,
+            detail=detail,
             args=args,
         )
         if self._bus is not None:
