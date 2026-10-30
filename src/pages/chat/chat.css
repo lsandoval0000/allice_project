@@ -42,10 +42,22 @@ body {
 }
 
 /* Five rows: header, the task panel (hidden until a control task runs), the proposal cards
-   (hidden until a skill is proposed), the only scrollable region, composer. */
+   (hidden until a skill is proposed), the only scrollable region, composer.
+ *
+ * The rows are bounded, not content-sized: a task with twelve steps and a proposal card with an
+ * expanded diff used to claim their whole content height, which starved the conversation to a
+ * 40 px strip and pushed the composer off the window at 800x560 (SP-8 8.5, measured). Header and
+ * composer are max-content (they never grow), the two panels are capped and scroll inside
+ * themselves, and the conversation keeps everything that is left. */
 .chat {
   display: grid;
-  grid-template-rows: auto auto auto minmax(0, 1fr) auto;
+  min-height: 0;
+  grid-template-rows:
+    max-content
+    minmax(0, max-content)
+    minmax(0, max-content)
+    minmax(0, 1fr)
+    max-content;
 }
 
 /* --- header ------------------------------------------------------------- */
@@ -118,6 +130,8 @@ body {
   font-size: 11.5px;
   line-height: 1.35;
   text-align: right;
+  /* A backend detail can carry a long unbroken token; the header strip must wrap it, not widen. */
+  overflow-wrap: anywhere;
 }
 
 .chat__notice[hidden] {
@@ -133,6 +147,12 @@ body {
   border-bottom: 1px solid var(--border);
   background: var(--surface);
   font-size: 12px;
+  /* Bounded, and it scrolls itself: the panel shares the window with the conversation, the
+     proposal slot and the composer, so it may claim at most a quarter of the height and never
+     pushes the composer out of it. The two lists inside keep their own 168 px caps. */
+  max-height: 26vh;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .task-panel[hidden] {
@@ -302,12 +322,17 @@ body {
 /* --- skill proposals (SP-7) --------------------------------------------- */
 
 /* A review card is a decision, not history: the slot sits above the conversation and scrolls on
-   its own when a task produces more than one candidate. */
+   its own when a task produces more than one candidate.
+ *
+ * 26vh, not 46vh: with a task panel open at 46vh the two slots plus the header and the composer
+ * added up to more than the window and the conversation row was squeezed to 20-96 px at the three
+ * measured sizes (SP-8 8.5). Capped in vh, the slot still holds a card and scrolls to the rest. */
 .proposal-cards {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 46vh;
+  max-height: 26vh;
+  min-height: 0;
   padding: 10px 20px;
   overflow-y: auto;
   border-bottom: 1px solid var(--border);
@@ -642,7 +667,9 @@ body {
   grid-area: input;
   width: 100%;
   min-height: 44px;
-  max-height: 168px;
+  /* 168 px is the comfortable cap on a normal window; on a short one it may not take more than
+     a fifth of the height, or a long draft would starve the conversation (SP-8 8.5). */
+  max-height: min(168px, 22vh);
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 8px;

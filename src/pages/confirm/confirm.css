@@ -38,7 +38,10 @@ body {
   display: flex;
   flex: 1;
   min-width: 0;
-  overflow: auto;
+  /* The window is a fixed 560x320 (`.resizable(false)`), so the card below owns the scroll: the
+     root only clips (SP-8 8.5). */
+  min-height: 0;
+  overflow: hidden;
 }
 
 .confirm {
@@ -46,6 +49,11 @@ body {
   flex: 1;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  /* A long tool name, summary or capability list scrolls inside the card; the two answers stay
+     pinned by `.confirm__actions` (SP-8 8.5). */
+  min-height: 0;
+  overflow-y: auto;
   padding: 18px 20px 16px;
   margin: 10px;
   border: 1px solid var(--border);
@@ -146,8 +154,13 @@ body {
 .confirm__actions {
   display: flex;
   gap: 8px;
+  /* Pinned to the bottom of the fixed-height window: however long the question is, the two answers
+     stay reachable without scrolling (SP-8 8.5). */
+  position: sticky;
+  bottom: 0;
   margin-top: auto;
   padding-top: 6px;
+  background: var(--surface);
 }
 
 .button {

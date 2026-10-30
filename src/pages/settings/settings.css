@@ -45,7 +45,12 @@ body {
 
 .settings {
   display: grid;
+  /* The rail is fixed, the content column is the one that gives: `minmax(0, 1fr)` is what lets it
+     shrink below its own content instead of widening the window, and the single row is bounded so
+     the content pane — not the document — is the scroll region (SP-8 8.5). */
   grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
 }
 
 /* --- tab rail ------------------------------------------------------------ */
@@ -54,7 +59,10 @@ body {
   display: flex;
   flex-direction: column;
   gap: 20px;
+  /* Seven tabs in a 520 px-tall window: the rail scrolls itself rather than growing the row. */
+  min-height: 0;
   padding: 22px 14px;
+  overflow-y: auto;
   background: var(--surface);
   border-right: 1px solid var(--border);
 }
@@ -114,6 +122,9 @@ body {
   flex-direction: column;
   gap: 16px;
   min-width: 0;
+  /* The pane owns the window's scroll: without this floor a 50-row list makes the grid row grow
+     past the window and the document — not the pane — becomes the scroller (SP-8 8.5). */
+  min-height: 0;
   padding: 24px 28px;
   overflow-y: auto;
 }
@@ -123,6 +134,9 @@ body {
   flex: 1;
   flex-direction: column;
   gap: 20px;
+  /* A flex child's automatic minimum is its content's: without this floor a card whose text cannot
+     break widens the pane instead of wrapping inside it (SP-8 8.5 / the 560 px sweep). */
+  min-width: 0;
   outline: none;
 }
 
@@ -143,6 +157,10 @@ body {
   margin: 0;
   color: var(--text-muted);
   font-size: 12.5px;
+  /* Paths, skill names and sidecar messages have no spaces to break at. Wrapping anywhere keeps
+     the sentence inside the card at the 560 px minimum instead of widening the pane — the same
+     rule `.chat__notice` already follows (SP-8 8.5). */
+  overflow-wrap: anywhere;
 }
 
 .stack {
@@ -212,12 +230,20 @@ input[type="checkbox"] {
   text-align: right;
 }
 
+/* A sidecar message is drawn as a `<code>` block (the Diagnostics tab's error list). Tracebacks
+   carry file paths and identifiers with no break point, so an unbreakable line is what turned the
+   560 px pane into a horizontal scroller even after its cards learned to wrap (SP-8 8.6). */
+code {
+  overflow-wrap: anywhere;
+}
+
 /* --- cards, rows, buttons ---------------------------------------------- */
 
 .card {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
   padding: 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -232,6 +258,7 @@ input[type="checkbox"] {
 
 .row {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -377,11 +404,30 @@ input[type="checkbox"] {
   display: flex;
   align-items: baseline;
   gap: 8px;
+  /* "Run setup again" is the page-level action: it stays in view at the bottom of the pane while
+     the tab above it scrolls, instead of living at the end of a 50-row list (SP-8 8.5). */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
   margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--border);
+  background: var(--bg);
   color: var(--text-muted);
   font-size: 11.5px;
+}
+
+/* Only the path gives at a narrow width: the label, the state and the action keep their size
+   instead of wrapping into three lines in a 560 px window. */
+.footer__label,
+.footer__state,
+.footer .button {
+  flex: none;
+  white-space: nowrap;
+}
+
+.footer__path {
+  flex: 1 1 auto;
 }
 
 .footer__path {
@@ -432,4 +478,42 @@ input[type="checkbox"] {
 .fatal__title {
   margin: 0 0 8px;
   font-size: 18px;
+}
+
+/* --- narrow windows ------------------------------------------------------ */
+
+/*
+ * At the window's 560 × 520 minimum the two columns leave the content pane 560 − 196 (rail) − 56
+ * (padding) = 308 px, and a card's own controls need more than that: measured 2026-10-30 on the
+ * installed build, the pane needed ~130 px of horizontal scroll while the document stayed put
+ * (SP-8 8.6). Below this width the rail costs more than it gives, so the shell stacks: the rail
+ * becomes one wrapping row of tabs above the pane, which then owns the full 560 − 56 = 504 px.
+ * 719 px is the first width where the fixed rail still leaves a pane wide enough for the measured
+ * content (720 − 196 − 56 = 468), so above it nothing changes.
+ */
+@media (max-width: 719px) {
+  .settings {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .rail {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 16px;
+    padding: 10px 14px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .rail__brand {
+    padding: 0;
+  }
+
+  .rail__tabs {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 2px 4px;
+  }
 }

@@ -50,7 +50,11 @@ body {
   flex-direction: column;
   gap: 10px;
   justify-content: center;
+  /* The window is a fixed 360x520, so a long model path or error line must scroll inside the card
+     rather than clip the hint below the window edge (SP-8 8.5). */
+  min-height: 0;
   padding: 18px;
+  overflow-y: auto;
   border: 1px solid #2b313b;
   border-radius: 12px;
   background: rgba(20, 22, 26, 0.94);
