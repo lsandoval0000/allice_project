@@ -10,8 +10,11 @@ Pacific (UTC−5). Where a step is not green, it says so and the ship line is an
 - **Operator:** SP-8 node 6.3 tester agent (DeepSeek V4.1 Flash), unattended session.
 - **Machine:** Windows 10 Pro 10.0.19045 · Ryzen 5 3400G / RTX 3060 · mic `MME::Microphone (2- GENERAL WEBCAM)`.
 - **Working tree:** `main` at `0d37bee` **plus the uncommitted SP-8 branch** (107 changed entries, 75
-  files, +13 139/−970). **This is the tree the installer was built from** — and the reason step 9 is
-  BLOCKED rather than done.
+  files, +13 139/−970). **This is the tree the installer was built from** — ~~and the reason step 9 is
+  BLOCKED rather than done~~ **and, at 16:48, the reason step 9 was blocked: the branch was committed
+  and `v0.1.0` tagged on its last commit afterwards (step 9), so this tree is `b70fd93` today** —
+  corrected 2026-10-30 22:22: the tag exists, so the block is the execution-time reading, not the state
+  of record.
 
 ---
 
@@ -326,9 +329,13 @@ tag message                       → Allice 0.1.0 — artifact sha256
 
 ## Ship?
 
-**All ten checks pass except the tag**, which is blocked by an uncommitted working tree, not by a
+**All ten checks pass**, ~~except the tag, which is blocked by an uncommitted working tree, not by a
 red gate. As a _release candidate_ this build is green; as a _tagged release_ it is not yet
-shippable, because the tag would name a commit that does not contain it.
+shippable, because the tag would name a commit that does not contain it.~~ **the tag included:
+`v0.1.0`, annotated, on `b70fd93`** — corrected 2026-10-30 22:22: the SP-8 tree was committed and
+tagged after this run ended, so as a _tagged release_ this build is shippable; the one commit after the
+tag (`19d29a8`, the bookkeeping that carried this correction) was made deliberately and leaves `v0.1.0`
+on `b70fd93`.
 
 - **Artifact:** `Allice_0.1.0_x64-setup.exe`, **159 827 390 B**, sha256
   **`130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115`**, built 2026-10-30 16:48:59.
@@ -336,4 +343,8 @@ shippable, because the tag would name a commit that does not contain it.
   mypy 150 files · **pytest 1524 passed / 15 deselected** · `-m notepad` **6** · `-m gpu` **5** ·
   cargo fmt/clippy clean · **cargo test 128**.
 - **Version:** 0.1.0 in `package.json`, `Cargo.toml` and `tauri.conf.json`; installer name carries it.
-- **Tag:** **none** — `v0.1.0` is blocked until the SP-8 tree is committed (step 9).
+- **Tag:** ~~**none** — `v0.1.0` is blocked until the SP-8 tree is committed (step 9).~~ **`v0.1.0`**,
+  annotated, on `b70fd93f00f9ab48778c7c67a94b3e428d5f97bb` (`git rev-parse 'v0.1.0^{commit}'`) —
+  corrected 2026-10-30 22:22: it was created 2026-10-30 17:09:58 −05:00, six seconds after that commit's
+  committer date, so it names the `HEAD` that already carried the whole SP-8 work and the artifact in
+  step 4; the single commit after it, `19d29a8`, is deliberate bookkeeping and does not move the tag.
