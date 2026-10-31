@@ -10,6 +10,8 @@ pnpm-debug.log*
 src-tauri/target/
 src-tauri/gen/
 .tauri/
+# The staged release folder `pnpm bundle` writes: the setup, payload/ and SHA256SUMS.txt.
+/release/
 
 # --- Python (core/ sidecar) ---
 core/.venv/
