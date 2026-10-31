@@ -2,11 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod handoff;
 mod settings;
 mod sidecar;
 mod tray;
 mod triggers;
 mod windows;
+
+use std::ffi::OsString;
 
 use tauri::{Manager, Window, WindowEvent};
 
@@ -38,10 +41,31 @@ fn key_status() -> bool {
 }
 
 fn main() {
+    // SP-10 1.2: the installer's one-shot. `--gpu-setup <payload root>` seeds the payload source
+    // for this process only, and it must happen before `tauri::Builder::default()`: the sidecar is
+    // spawned in `setup` below and reads `ALLICE_PAYLOAD_SOURCE` from the inherited environment.
+    if let Some(source) = handoff::parse(std::env::args_os()) {
+        handoff::note(source.clone());
+        // "an inherited non-empty value wins" (`sidecar::payload_source`): only fill an unset or
+        // empty variable, so a hosted payload or a path the person chose can never be overridden.
+        // Edition 2021: `set_var` is still the safe API here.
+        if let Some(value) = handoff::seed(
+            std::env::var_os(sidecar::PAYLOAD_SOURCE_ENV).as_deref(),
+            &source,
+        ) {
+            std::env::set_var(sidecar::PAYLOAD_SOURCE_ENV, value);
+        }
+    }
     tauri::Builder::default()
         // Registered before anything else: a second launch has to be detected before this
         // instance creates its own windows or tray icon.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // A second launch that carries the flag hands its source over to this instance. The
+            // sidecar of *this* process was spawned with the environment it already had, so the
+            // row reports what the engine actually resolves rather than a value it never saw.
+            if let Some(source) = handoff::parse(argv.into_iter().map(OsString::from)) {
+                handoff::note(source);
+            }
             // The second process forwarded its arguments and exited; surface the running
             // instance instead of letting it sit behind another window.
             if let Err(error) = windows::show_chat(app) {
@@ -69,6 +93,7 @@ fn main() {
             settings::settings_quarantine,
             settings::avatar_config,
             key_status,
+            handoff::gpu_handoff,
             sidecar::get_sidecar_port,
             sidecar::sidecar_status,
             diagnostics::autostart_get,
@@ -191,6 +216,47 @@ mod tests {
         let source = include_str!("main.rs");
         assert!(source.contains("key_status,"));
         assert!(source.contains("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY"));
+    }
+
+    /// SP-10 1.2: the `--gpu-setup` one-shot is parsed at the very top of `main()`, before the
+    /// builder spawns the sidecar in `setup`; the variable is written only through the `seed`
+    /// decision; and the command the chat window calls is registered for IPC.
+    #[test]
+    fn the_gpu_setup_one_shot_is_wired_before_the_builder() {
+        let source = include_str!("main.rs");
+        let parse = source
+            .find("handoff::parse(std::env::args_os())")
+            .expect("main() must scan its own argv for the flag");
+        let seed = source
+            .find("handoff::seed(")
+            .expect("the environment write must go through the pure seed decision");
+        let builder = source
+            .find("\n    tauri::Builder::default()")
+            .expect("the builder is the entry point");
+        let set_var = source
+            .find("std::env::set_var(")
+            .expect("a pending source is seeded into the environment");
+        assert!(
+            parse < seed && seed < set_var && set_var < builder,
+            "the seed must land before the builder spawns the sidecar"
+        );
+        assert!(
+            source[parse..set_var].contains("if let Some(value) =")
+                && source[parse..set_var].contains("handoff::seed("),
+            "set_var is called only when seed() returns a value"
+        );
+        // A second instance forwards its argv; that callback notes the source before focusing.
+        let callback = source
+            .find("handoff::parse(argv.into_iter().map(OsString::from))")
+            .expect("the single-instance callback must scan the forwarded argv");
+        assert!(
+            callback
+                < source[callback..]
+                    .find("windows::show_chat(app)")
+                    .map(|offset| callback + offset)
+                    .expect("the callback still reveals the chat window")
+        );
+        assert!(source.contains("handoff::gpu_handoff,"));
     }
 
     /// SP-8 5.1: the wizard opens when — and only when — there is no settings document, and the

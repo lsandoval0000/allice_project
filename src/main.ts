@@ -1,6 +1,7 @@
 import "./pages/chat/chat.css";
 
 import { APP_NAME, ROOT_ID, startChat } from "./pages/chat/chat";
+import { maybeGpuHandoff } from "./pages/chat/gpuHandoff";
 import { loadSettings } from "./shared/settings";
 
 const root = document.getElementById(ROOT_ID);
@@ -11,6 +12,9 @@ if (root === null) {
   document.title = APP_NAME;
   // Mounts the window and starts the sidecar handshake (port -> health -> event stream).
   startChat(root);
+  // SP-10 1.2: only a launch carrying `--gpu-setup` has a pending source, and the helper never
+  // rejects, so a normal launch is unchanged.
+  void maybeGpuHandoff();
 }
 
 // The chat window is the only window guaranteed to exist, so it owns the settings bootstrap:
