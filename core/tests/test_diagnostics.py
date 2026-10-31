@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from allice_core import __version__
 from allice_core.app import create_app
 from allice_core.config import Settings
 from allice_core.diagnostics import (
@@ -141,7 +142,7 @@ async def test_the_payload_has_the_agreed_shape() -> None:
         "endpoint",
         "errors",
     }
-    assert body["sidecar"] == {"version": "0.1.0", "pid": 4242, "port": 51234}
+    assert body["sidecar"] == {"version": __version__, "pid": 4242, "port": 51234}
     assert body["models"] == {
         "chat": "mimo-v2.6-flash",
         "vision": "mimo-v2.6-flash",

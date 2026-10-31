@@ -1,6 +1,6 @@
 [project]
 name = "allice-core"
-version = "0.1.0"
+version = "0.1.1"
 description = "Allice Python sidecar — HTTP surface for chat, voice and memory wiring"
 readme = "README.md"
 requires-python = ">=3.11"
