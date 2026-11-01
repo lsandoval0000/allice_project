@@ -2140,3 +2140,11 @@ Two limits stated: `800×560` on the chat was reached with `SetWindowPos`, which
   - §9's `As executed (16:48)` block still prints `git tag --list → (empty)` and the struck "BLOCKED: no tag was created" heading — deliberately kept, as the brief requires; the correction sits beside it, and the block's own label names it as the execution-time reading.
   - Header line 6 ("Where a step is not green, it says so and the ship line is answered accordingly") was left untouched: it states the document's policy, not a fact about the tag, and every step's slot (including §9's struck one) still obeys it.
   - The commit hash is not written into the document — a hash written before the commit exists would be a fabrication; `git log --oneline -1` reproduces it.
+
+## [2026-10-31 19:26] builder - SP-8: the plan's stale `> Status:` field reads Done, not Draft
+- Sub-plan: SP-8 (allice-integration-polish)
+- Status: DONE
+- Summary: `.aiw/plans/allice-integration-polish.md` line 2 read `Status: Draft (refreshed 2026-10-29 against the as-built tree)` although all 35 node headings in it are `[x]` and `.aiw/global-plan.md` has carried SP-8 `[x]` since GR-036 closed the sub-plan. The word is now `Done`; nothing else in the file moved. This is the plan's live-progress field catching up with an already-closed sub-plan, not a ruling, an accept line, a node marker or a verdict.
+- Files touched: `.aiw/plans/allice-integration-polish.md` (`> Status:` word on line 2 only: one hunk `@@ -2 +2 @@`, `git diff --numstat` = `1 1`, word-diff's only pair `-Draft` / `+Done`), this worklog entry. No source, test, doc, config, lockfile or tag touched.
+- Decisions: **Corrected in place, and recorded here.** The plan header itself calls status live progress, so it is rewritten when it is wrong rather than struck through like a dated ruling; the strikethrough form stays for rulings, and no ruling text was touched this pass.
+- Issues: none. The two remaining `[ ]`/`[~]` strings in the plan (lines 558 and 587) are quoted prose inside R-021 describing the pre-closure state, not node markers; every `### n.n.` heading reads `[x]`.

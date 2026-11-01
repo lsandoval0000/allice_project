@@ -1,5 +1,5 @@
 # Sub-Plan: Allice Integration, Packaging & E2E Polish
-> Slug: allice-integration-polish Â· Parent index: .aiw/global-plan.md Â· Status: Draft (refreshed 2026-10-29 against the as-built tree) Â· Created 2026-10-23
+> Slug: allice-integration-polish Â· Parent index: .aiw/global-plan.md Â· Status: Done (refreshed 2026-10-29 against the as-built tree) Â· Created 2026-10-23
 
 ## Why
 Phase 6: turn seven landed sub-plans into one shippable Windows app and close every thread the set still owes. Concretely: a sidecar that ships inside the installer so no dev toolchain is needed, a cross-feature E2E that proves the seams rather than the units, the four measured defects the control loop is still carrying, the first-run/diagnostics/tray surfaces that make an installed build usable by a person, documentation that describes what was built, and the dependency pass GR-010 deferred to exactly here. It is also the set-level gate: failures found here belong to the owning sub-plan, not to local patches.
