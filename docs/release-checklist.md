@@ -89,14 +89,28 @@ pnpm bundle  (sidecar:build + tauri build)            exit 0 in 7 m 30 s
   makensis:            Finished 1 bundle (152.42 MiB)
 ```
 
-| field       | value                                                                  |
-| ----------- | ---------------------------------------------------------------------- |
-| path        | `src-tauri\target\release\bundle\nsis\Allice_0.1.0_x64-setup.exe`      |
-| **size**    | **159 827 390 B** (152.42 MiB)                                         |
-| **SHA-256** | **`130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115`** |
-| built       | 2026-10-30 16:48:59                                                    |
+This 0.1.0 run predates the staging step: `pnpm bundle` is now
+`sidecar:build && tauri build && release:stage`, and the last step (`scripts/stage-release.ps1`)
+copies — never moves — the built setup and payload into a git-ignored `release/` at the project root.
+The bundler's own copy, `src-tauri\target\release\bundle\nsis\`, is the build system's output, not the
+artifact a person installs.
 
-This is a **third distinct hash**: the 8.6 artifact was `159 822 791 B` /
+| field       | value                                                                                                                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| path        | `release\Allice_0.1.1_x64-setup.exe`                                                                                                                                    |
+| **size**    | **159 829 324 B** (152.43 MiB) — the 2026-10-31 build; a rebuild changes both numbers                                                                                   |
+| **SHA-256** | **`2f55428e7dc0195bd294c6ec16a5774d5bf91d88a6a93ab69464a704dde4ce15`**                                                                                                  |
+| beside it   | `release\payload\1\` (22 payload files plus `manifest.json`, 2 474 120 478 B) and `release\SHA256SUMS.txt` (24 lines: the setup, the manifest and the 22 payload files) |
+| folder      | 25 files / 2 633 955 718 B                                                                                                                                              |
+| built       | 2026-10-31 18:16:22 — the bundler's copy is byte-identical (same sha256)                                                                                                |
+
+The finish page offers GPU acceleration only when `payload\1\manifest.json` sits **beside** the setup;
+the installed app copies the payload from there after the click, so the setup never embeds it.
+
+The 0.1.0 artifact this checklist itself built measured **159 827 390 B** /
+**`130E0A138F0EEA629E0F2CD20523CB4FD7D3D3EF0ED70B4EB1DEB64E96DD4115`**, built 2026-10-30 16:48:59 at
+`src-tauri\target\release\bundle\nsis\Allice_0.1.0_x64-setup.exe` — `release/` did not exist yet.
+For that build this is a **third distinct hash**: the 8.6 artifact was `159 822 791 B` /
 `38E9611D…C94E99D` and the 8.6b artifact `159 833 973 B` / `19A0098A…AA57EF`. It is **not**
 identical to `19A0098A…`, so the source change (the confirm-window lifecycle) did land in the
 artifact; the size delta against 8.6b is −6 583 B and against 8.6 +4 599 B, consistent with the
@@ -348,3 +362,6 @@ on `b70fd93`.
   corrected 2026-10-30 22:22: it was created 2026-10-30 17:09:58 −05:00, six seconds after that commit's
   committer date, so it names the `HEAD` that already carried the whole SP-8 work and the artifact in
   step 4; the single commit after it, `19d29a8`, is deliberate bookkeeping and does not move the tag.
+
+This section is the 0.1.0 ship record; for the artifact the build produces now, step 4's `release/` row is
+the one to read (`release/` holds the setup, `payload/1/` and `SHA256SUMS.txt`).

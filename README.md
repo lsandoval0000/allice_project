@@ -5,7 +5,11 @@ separate child process that runs generated skills. You get a chat window, a voic
 overlay, long-term memory, computer control behind a confirmation gate, a skill library, and webcam
 vision — all talking to the opencode-go subscription through one model gateway.
 
-**Status: 0.1.0 is built, packaged and installed.** This README describes the tree as it is on
+**Status: 0.1.1 is built and installed, and `pnpm bundle` stages it into `release/`
+(`Allice_0.1.1_x64-setup.exe`, 159 829 324 B, sha256
+`2f55428e7dc0195bd294c6ec16a5774d5bf91d88a6a93ab69464a704dde4ce15`); measured 2026-10-31, the
+installer ran guided and `GET /health` reports `version:"0.1.1"`, while `v0.1.0` remains tagged on
+`b70fd93` and 0.1.1 carries no tag.** This README describes the tree as it is on
 2026-10-30, not the plan that produced it. Every behavioural claim below is traceable to a file in
 this repository (paths are cited inline) or to a dated measurement recorded in
 `.aiw/worklogs/allice-integration-polish.md`. Numbers that can drift (artifact hashes, gate counts,
@@ -13,12 +17,12 @@ latency) are presented as measurements of a specific build, never as promises.
 
 ## What ships
 
-| Piece       | What it is                                                                                         | Where                                       |
-| ----------- | -------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| Shell       | `allice.exe`, a Tauri 2 window + tray application, Rust                                            | `src-tauri/`                                |
-| Core        | `sidecar\allice-core.exe`, a frozen (PyInstaller onedir) Python 3.13 FastAPI server on `127.0.0.1` | `core/`                                     |
-| Skill child | `allice-sandbox.exe`, a stdlib-only onefile interpreter launched per skill run                     | `core/allice_core/skills/_sandbox_entry.py` |
-| Installer   | `Allice_0.1.0_x64-setup.exe` (NSIS, `currentUser`, no elevation)                                   | `src-tauri/target/release/bundle/nsis/`     |
+| Piece       | What it is                                                                                                                                                  | Where                                                |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Shell       | `allice.exe`, a Tauri 2 window + tray application, Rust                                                                                                     | `src-tauri/`                                         |
+| Core        | `sidecar\allice-core.exe`, a frozen (PyInstaller onedir) Python 3.13 FastAPI server on `127.0.0.1`                                                          | `core/`                                              |
+| Skill child | `allice-sandbox.exe`, a stdlib-only onefile interpreter launched per skill run                                                                              | `core/allice_core/skills/_sandbox_entry.py`          |
+| Installer   | `Allice_0.1.1_x64-setup.exe` — 159 829 324 B, sha256 `2f55428e7dc0195bd294c6ec16a5774d5bf91d88a6a93ab69464a704dde4ce15` (NSIS, `currentUser`, no elevation) | `release/`, beside `payload/1/` and `SHA256SUMS.txt` |
 
 Three processes run in both shapes: the shell, the core, and one skill child per run. Packaging changes
 how the last two exist — the core becomes the onedir tree `sidecar\allice-core.exe` (1 047 files /
@@ -38,7 +42,9 @@ Mark-of-the-Web, and installing needs no administrator rights (`installMode: "cu
 
 ```powershell
 # Measure the artifact you are about to install — a rebuild changes both numbers.
-$setup = "src-tauri\target\release\bundle\nsis\Allice_0.1.0_x64-setup.exe"
+# `pnpm bundle` stages it into `release\`, beside `payload\1\` and `SHA256SUMS.txt`;
+# the reference point below is the 8.6b build's measurement, not a target.
+$setup = "release\Allice_0.1.1_x64-setup.exe"
 Get-Item $setup | Select-Object Length, LastWriteTime
 (Get-FileHash $setup -Algorithm SHA256).Hash
 ```
@@ -93,9 +99,19 @@ The release shape is built in three steps, each of which you can run alone:
 
 ```bash
 pnpm sidecar:build   # PyInstaller onedir tree at core/dist-sidecar/allice-core/ (+ allice-sandbox.exe)
-pnpm payload:build   # stages core/dist-payload/<version>/ with manifest.json (build machine only)
-pnpm bundle          # the two above, then `tauri build` -> the NSIS setup
+pnpm payload:build   # separate prerequisite on a build machine, never run by `bundle`: stages core/dist-payload/<version>/ with manifest.json
+pnpm bundle          # `sidecar:build` -> `tauri build` -> `release:stage`; leaves release/ (setup + payload/1/ + SHA256SUMS.txt)
 ```
+
+`pnpm bundle` ends in `pnpm release:stage` (`scripts/stage-release.ps1`), which copies — never moves —
+what the build produced into a git-ignored `release/` at the project root: the setup
+(`Allice_0.1.1_x64-setup.exe`), `payload/1/` (22 payload files plus `manifest.json`) and
+`SHA256SUMS.txt` (24 lines: the setup, the manifest and all 22 payload files). The finish page offers
+GPU acceleration only when `payload\1\manifest.json` sits beside the setup, so install from the whole
+folder — the setup never embeds the payload. The staging step never builds that 2.47 GB payload
+(`pnpm payload:build` does), and it refuses by name when the setup or
+`core/dist-payload/1/manifest.json` is missing. The bundler's own copy stays under
+`src-tauri/target/release/bundle/nsis/`.
 
 `pnpm tauri build` alone produces `src-tauri/target/release/allice.exe`, but the packaged spawn
 resolves `<resource_dir>/sidecar/allice-core.exe`, so a shell built without `sidecar:build` has
