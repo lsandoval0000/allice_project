@@ -1,5 +1,5 @@
 # Global Plan: Allice — Windows Desktop AI Companion
-> Status: Active (SP-1…SP-9 `[x]` at 0.1.0; SP-10 planned — 2 branches / 7 nodes, execution paused at the user's request) · Created 2026-10-23 · Source: planner manifest (ses_e93f8e4eeffegw9uBYiGd3eBYD)
+> Status: Active (SP-1…SP-10 `[x]` — 0.1.0 shipped, 0.1.1 tagged `v0.1.1` on the SP-10 release commit, 2026-10-31) · Created 2026-10-23 · Source: planner manifest (ses_e93f8e4eeffegw9uBYiGd3eBYD)
 
 ## Goal
 Build "Allice": a Windows 10 desktop AI companion with API+GUI computer control, local voice loop (push-to-talk and VAD, STT/TTS), webcam vision, an emotional Live2D avatar anchored on one monitor, tray + settings with per-modality model picker, SQLite/sqlite-vec memory, and self-created Agent Skills — cloud models exclusively via the opencode-go subscription.
@@ -16,7 +16,7 @@ Build "Allice": a Windows 10 desktop AI companion with API+GUI computer control,
 | SP-7 | Skills System & Webcam Vision | .aiw/plans/allice-skills-vision.md | .aiw/worklogs/allice-skills-vision.md | SP-6, SP-5 | [x] |
 | SP-8 | Integration, Packaging & E2E Polish | .aiw/plans/allice-integration-polish.md | .aiw/worklogs/allice-integration-polish.md | SP-1…SP-7 | [x] |
 | SP-9 | Model Catalog — `mimo-v2.6-flash` seeded and default for chat, vision & utility | .aiw/plans/allice-model-catalog.md | .aiw/worklogs/allice-model-catalog.md | — | [x] |
-| SP-10 | GPU Payload Add-on & Release Output | .aiw/plans/allice-gpu-addon-release.md | .aiw/worklogs/allice-gpu-addon-release.md | — | [ ] |
+| SP-10 | GPU Payload Add-on & Release Output | .aiw/plans/allice-gpu-addon-release.md | .aiw/worklogs/allice-gpu-addon-release.md | — | [x] |
 
 ## Execution Order
 1. SP-1 → SP-2 → {SP-3, SP-4, SP-5, SP-6} → SP-7 → SP-8
