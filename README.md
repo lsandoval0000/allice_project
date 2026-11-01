@@ -9,11 +9,12 @@ vision — all talking to the opencode-go subscription through one model gateway
 (`Allice_0.1.1_x64-setup.exe`, 159 829 324 B, sha256
 `2f55428e7dc0195bd294c6ec16a5774d5bf91d88a6a93ab69464a704dde4ce15`); measured 2026-10-31, the
 installer ran guided and `GET /health` reports `version:"0.1.1"`, while `v0.1.0` remains tagged on
-`b70fd93` and 0.1.1 carries no tag.** This README describes the tree as it is on
-2026-10-30, not the plan that produced it. Every behavioural claim below is traceable to a file in
-this repository (paths are cited inline) or to a dated measurement recorded in
-`.aiw/worklogs/allice-integration-polish.md`. Numbers that can drift (artifact hashes, gate counts,
-latency) are presented as measurements of a specific build, never as promises.
+`b70fd93`, and 0.1.1 is tagged `v0.1.1` on `a4911ef`, the commit that carries this README.**
+This README describes the tree as it is on 2026-10-30, not the plan that produced it. Every
+behavioural claim below is traceable to a file in this repository (paths are cited inline) or to a
+dated measurement recorded in `.aiw/worklogs/allice-integration-polish.md`. Numbers that can drift
+(artifact hashes, gate counts, latency) are presented as measurements of a specific build, never as
+promises.
 
 ## What ships
 
