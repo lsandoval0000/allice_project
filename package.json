@@ -21,9 +21,9 @@
     "tauri": "tauri"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.3",
+    "@biomejs/biome": "2.6.4",
     "@tauri-apps/cli": "2.12.4",
-    "@types/node": "26.6.5",
+    "@types/node": "26.6.6",
     "happy-dom": "^21.0.4",
     "typescript": "7.0.2",
     "vite": "8.3.5",
