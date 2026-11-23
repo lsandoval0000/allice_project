@@ -32,8 +32,8 @@
   "dependencies": {
     "@jannchie/pixi-live2d-display": "1.4.0",
     "@tauri-apps/api": "2.12.4",
-    "@tauri-apps/plugin-http": "2.8.3",
-    "@tauri-apps/plugin-store": "2.5.0",
+    "@tauri-apps/plugin-http": "2.9.0",
+    "@tauri-apps/plugin-store": "2.5.1",
     "pixi.js": "^8.22.0"
   }
 }
