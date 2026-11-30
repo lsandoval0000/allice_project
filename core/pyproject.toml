@@ -26,7 +26,7 @@ dependencies = [
     # *headless* wheel on purpose — nothing here draws a window, and the GUI build drags Qt on
     # Windows. Capped below 5: the documented API is the 4.x one (``VideoCapture``/``imencode``/
     # ``VideoWriter``), and ``>=4.10`` alone resolves to 5.0.0.93 today.
-    "opencv-python-headless>=4.10,<5",
+    "opencv-python-headless>=4.10,<6",
     "pydantic>=2.10",
     "pydantic-ai-slim[openai,anthropic]==2.61.0",
     # The SKILL.md front matter is YAML and the loader parses it with ``yaml.safe_load`` (SP-7).
