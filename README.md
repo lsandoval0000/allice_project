@@ -305,7 +305,11 @@ client by the DWM frame margins and leaves an 8 px rim around the webview that n
 covers — the OS move loop repaints that rim opaque, and it survives every style and composite fix
 (measured with `scripts/overlay-border-probe.ps1`: window rect 376x528 against webview content
 360x520). The overlay is built `shadow(false)`, so tao returns the true borderless result
-(client == window) and the rim does not exist to be painted.
+(client == window) and the rim does not exist to be painted. One ghost remained: tao rewrites
+both style words on every flag change and not every rewrite has a strip behind it, which is the
+"sometimes a title bar appears" band — the overlay's move watcher therefore doubles as a caption
+watchdog, reading the live style words every 50 ms tick and stripping whatever caption bits
+returned, so the band clears itself instead of waiting for the next drag.
 
 ### Memory
 
@@ -365,16 +369,21 @@ variant. Turning the switch off produces a refusal with a reason, not a silent f
 
 ### Tray and windows
 
-Menu, in order: **Open chat · Show chat (check item) · Listening (check item) · Show avatar ·
-Drag avatar (check item) · Settings · Quit** (`src-tauri/src/tray.rs`). The icon reflects the shell's own state —
+Menu, in order: **Show chat (check item) · Listening (check item) · Show avatar (check item) ·
+Drag avatar (check item) · Settings · Quit** (`src-tauri/src/tray.rs`) — one chat item, not two:
+"Open chat" was removed because it answered the same click with the same visible result half the
+time, and the tray icon's **left click** is what brings the chat window to the front
+(`TrayAction::OpenChat`, dispatched directly, no menu id). The icon reflects the shell's own state —
 idle, listening, thinking, speaking, confirmation-pending — and the camera variant outranks all of
 them while the camera is held, restoring the current shell state afterwards. **Show chat** treats a
 _minimized_ window as hidden (`IsWindowVisible` stays true while minimized, so the toggle and its
-poll both check `is_minimized`), **Drag avatar** reveals a hidden overlay and creates a missing one
-instead of arming invisibly, is a true toggle — its tick mirrors the armed state (a poll clears it
-when the eight-second window ends on its own), and a second click disarms it at once, waiting for
-the movement to go quiet so the cursor flags are never flipped mid-move — and **Listening** drops a
-second click while one toggle decision is in flight, so a double click cannot start two turns.
+poll both check `is_minimized`). **Show avatar** mirrors the real overlay window (a half-second
+poll; a window that does not exist yet reads as unchecked). **Drag avatar** reveals a hidden overlay
+and creates a missing one instead of arming invisibly, is a true toggle — its tick mirrors the
+armed state (a poll clears it when the eight-second window ends on its own), and a second click
+disarms it at once, waiting for the movement to go quiet so the cursor flags are never flipped
+mid-move. **Listening** drops a second click while one toggle decision is in flight, so a double
+click cannot start two turns.
 
 Window labels are contractual: `chat` (declared in `tauri.conf.json`), and `settings`, `overlay`,
 `confirm`, `wizard` created on demand. The Diagnostics tab's **Start Allice when I sign in** writes
