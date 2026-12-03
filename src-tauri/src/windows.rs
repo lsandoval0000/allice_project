@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
@@ -1069,6 +1072,19 @@ fn strip_overlay_frame(window: &WebviewWindow) {
         let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & !OVERLAY_EDGE_BITS;
         let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as isize);
+        // The style words only stop the *shell* from painting a frame. DWM renders the
+        // non-client area of top-level windows on its own (`DWMNCRP_ENABLED` by default),
+        // and that is the thin border a move loop resurfaces on this window — measured on the
+        // user's machine: the strip without this call leaves the border behind after a drag.
+        // Disabling the policy is the documented kill for that remnant; the WebView's client
+        // rendering is untouched.
+        let policy: i32 = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY as u32,
+            &policy as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
         // `SWP_FRAMECHANGED` is what makes the shell drop the old frame geometry instead of
         // repainting it; `SWP_NOACTIVATE` keeps the caret where the user left it.
         let _ = SetWindowPos(
@@ -1417,6 +1433,28 @@ mod tests {
         // Keeps WS_EX_LAYERED | WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_ACCEPTFILES |
         // WS_EX_TOPMOST — the four proven behaviours of node 3.3.
         assert_eq!(MEASURED_EX_STYLE & !OVERLAY_EDGE_BITS, 0x000C_0038);
+    }
+
+    /// The style words only stop the *shell* from painting a frame. DWM renders the non-client
+    /// area of top-level windows on its own (`DWMNCRP_ENABLED` by default), and on the user's
+    /// machine that is the thin border a move loop resurfaces and the style strip alone cannot
+    /// remove. The strip must disable the policy too.
+    #[test]
+    fn the_frame_strip_disables_dwm_non_client_rendering() {
+        let source = include_str!("windows.rs");
+        let strip = body_of(source, "fn strip_overlay_frame");
+        assert!(
+            strip.contains("DwmSetWindowAttribute"),
+            "the strip must tell DWM to stop painting the non-client frame"
+        );
+        assert!(
+            strip.contains(concat!("DWMWA_NCRENDERING_", "POLICY")),
+            "the attribute addressed must be the non-client rendering policy"
+        );
+        assert!(
+            strip.contains(concat!("DWMNCRP_", "DISABLED")),
+            "the policy value must be disabled"
+        );
     }
 
     /// The caret watcher only works if two constants agree with the stack: the tray-icon helper
