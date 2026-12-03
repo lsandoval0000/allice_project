@@ -295,8 +295,11 @@ synthesis gaps between sentences meter as 0.0 frames, so the mouth's input clock
 mid-turn, and one late frame holds its last target until the 250 ms silence deadline instead of
 easing shut. A drag of the window (its HTML drag region or the tray's **Drag avatar**) ends on
 movement going quiet: the frame the OS repaints during the move loop is stripped once on the main
-thread, and the tray's eight-second click-through restore waits for the drag to end rather than
-flipping the cursor flags mid-move.
+thread, the tray's eight-second click-through restore waits for the drag to end rather than
+flipping the cursor flags mid-move, and inside the webview the composite is re-presented
+(`composite-restore.ts`: pixi's transparent background, the raw GL clear colour and one forced
+render, on `Moved` settling and on a restored WebGL context) — the repair for the solid box a
+move loop can leave behind her while she keeps drawing.
 
 ### Memory
 

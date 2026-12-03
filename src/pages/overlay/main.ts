@@ -33,6 +33,7 @@ import "./styles.css";
 import { type BackendClient, backendClient } from "../../shared/api";
 import { createOverlayApp, type OverlayApp } from "./app";
 import { readAvatarConfig } from "./avatar-config";
+import { watchCompositeAfterDrag } from "./composite-restore";
 import { PARAM_IDS, type ParamId } from "./emotion";
 import { EmotionState } from "./emotion-state";
 import { describeError, renderFallback } from "./fallback";
@@ -268,6 +269,10 @@ export async function bootOverlay(): Promise<Overlay | null> {
   // scale change is the user dragging her across monitors, and it must not be undone.
   const stopScale = await watchScaleChanges(() => current.monitor);
 
+  // The drag's end, inside the webview: the composite re-present that repairs the solid box a
+  // move loop can leave behind her (see composite-restore.ts).
+  const stopComposite = await watchCompositeAfterDrag(app);
+
   // The overlay is its own webview with its own module graph, so this is its own client and its own
   // SSE connection: the chat window's stream is a different object in a different JS context, and a
   // mood must reach the face whether or not that window is open.
@@ -279,6 +284,7 @@ export async function bootOverlay(): Promise<Overlay | null> {
       stopEvents();
       stopConfig();
       stopScale();
+      stopComposite();
       backendClient.disconnect();
     },
     { once: true },
