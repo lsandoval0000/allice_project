@@ -231,6 +231,30 @@ pub fn watch_overlay_moves(app: &AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("allice-overlay-moves".to_owned())
         .spawn(move || loop {
+            // Caption watchdog: tao's `apply_diff` rewrites both style words on every flag
+            // change (`set_visible`, `set_ignore_cursor_events`, ... — the measured family
+            // this module's strip exists for), and not every rewrite has a strip behind it.
+            // That is the "sometimes the top border where the window's name is appears" the
+            // user measured — a caption that came back with no drag to settle it. Reading the
+            // style words is one cheap call, so every tick strips whatever frame bits
+            // returned, whichever path re-added them.
+            if let Some(window) = handle.get_webview_window(OVERLAY_LABEL) {
+                if let Ok(hwnd) = window.hwnd() {
+                    let style = unsafe { GetWindowLongPtrW(hwnd.0, GWL_STYLE) } as u32;
+                    if style & OVERLAY_FRAME_BITS != 0 {
+                        // The strip is idempotent and marshalled, so a tick that races the
+                        // queue only costs one redundant `SWP_FRAMECHANGED`.
+                        let app = handle.clone();
+                        if let Err(error) = handle.run_on_main_thread(move || {
+                            if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+                                strip_overlay_frame(&window);
+                            }
+                        }) {
+                            eprintln!("allice: could not schedule the caption strip: {error}");
+                        }
+                    }
+                }
+            }
             if OVERLAY_MOVE_STRIP_PENDING.load(Ordering::SeqCst) {
                 let now = monotonic_ms();
                 let moved_at = OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst);
@@ -1248,6 +1272,26 @@ mod tests {
         assert!(
             body.contains(concat!("strip_overlay_frame(&", "window)")),
             "a settled drag must strip the frame"
+        );
+    }
+
+    /// tao's `apply_diff` re-adds the caption bits on every flag rewrite, and not every
+    /// rewrite has a strip behind it — the user measured "sometimes the top border where
+    /// the window's name is appears", cleared by hand by re-arming "Drag avatar" (which is
+    /// literally this strip). The move watcher doubles as the caption watchdog: reading the
+    /// style words is one cheap call, so every tick strips whatever frame bits returned,
+    /// whichever path re-added them.
+    #[test]
+    fn the_move_watcher_strips_a_caption_that_came_back() {
+        let source = include_str!("windows.rs");
+        let body = body_of(source, "pub fn watch_overlay_moves");
+        assert!(
+            body.contains("GetWindowLongPtrW") && body.contains("GWL_STYLE"),
+            "the watcher must read the live style words every tick"
+        );
+        assert!(
+            body.contains("OVERLAY_FRAME_BITS"),
+            "the watcher must compare them against the caption mask"
         );
     }
 
