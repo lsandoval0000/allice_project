@@ -299,7 +299,13 @@ thread, the tray's eight-second click-through restore waits for the drag to end 
 flipping the cursor flags mid-move, and inside the webview the composite is re-presented
 (`composite-restore.ts`: pixi's transparent background, the raw GL clear colour and one forced
 render, on `Moved` settling and on a restored WebGL context) — the repair for the solid box a
-move loop can leave behind her while she keeps drawing.
+move loop can leave behind her while she keeps drawing. The last artifact layer was the overlay's
+own geometry: with Tauri's `shadow` flag on (its default), tao's `WM_NCCALCSIZE` insets the
+client by the DWM frame margins and leaves an 8 px rim around the webview that no repair layer
+covers — the OS move loop repaints that rim opaque, and it survives every style and composite fix
+(measured with `scripts/overlay-border-probe.ps1`: window rect 376x528 against webview content
+360x520). The overlay is built `shadow(false)`, so tao returns the true borderless result
+(client == window) and the rim does not exist to be painted.
 
 ### Memory
 

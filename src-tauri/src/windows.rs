@@ -865,6 +865,16 @@ fn create_or_focus_overlay(app: &AppHandle) -> tauri::Result<()> {
             .inner_size(width, height)
             .transparent(true)
             .decorations(false)
+            // The undecorated-shadow reserve is the drag border's surface. Tauri's `shadow`
+            // flag is on by default, and while it is set tao's `WM_NCCALCSIZE` handler insets
+            // the client by the DWM frame margins instead of returning the true borderless
+            // result — measured on the live window (probe: window rect 376x528 against webview
+            // content 360x520 at +8): an 8 px rim on the left/right/bottom that no Allice layer
+            // covers, which the OS move loop repaints opaque and which survives every style
+            // and composite repair. `shadow(false)` makes tao return `client == window`, so
+            // the rim ceases to exist. The shadow it gives up was around the whole invisible
+            // window rectangle anyway, never around her.
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -1408,6 +1418,25 @@ mod tests {
         assert!(
             source.contains(concat!(".focusable(", "false)")),
             "the overlay builder must be built with .focusable(false)"
+        );
+    }
+
+    /// The overlay must be built **without** the undecorated-shadow reserve. While tao's
+    /// `MARKER_UNDECORATED_SHADOW` is set (Tauri's `shadow` flag, on by default), tao's
+    /// `WM_NCCALCSIZE` handler insets the client rect by the DWM frame margins instead of
+    /// returning the true borderless result — measured on the live window with
+    /// `scripts/overlay-border-probe.ps1`: window rect 376x528 against webview content
+    /// 360x520 offset +8, an 8 px rim on the left/right/bottom that no Allice layer covers.
+    /// The OS move loop repaints that rim opaque, which is the drag border that survived
+    /// every style/composite fix. `shadow(false)` makes tao return `client == window`, so
+    /// the rim ceases to exist and the move loop has no surface left to paint.
+    #[test]
+    fn overlay_window_is_built_without_a_shadow_reserve() {
+        let source = include_str!("windows.rs");
+        assert!(
+            source.contains(concat!(".shadow(", "false)")),
+            "the overlay builder must disable the undecorated-shadow reserve: it is the \
+             surface the OS move loop paints as the drag border"
         );
     }
 
