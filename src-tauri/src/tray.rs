@@ -15,8 +15,9 @@
 //! icon's left click): one item owns visibility, the other owns focus.
 //!
 //! The two *avatar* items belong to the overlay window: "Show avatar" flips its visibility (it
-//! exists on demand, so the first use creates it), and "Drag avatar" lends the mouse to the
-//! click-through window for a few seconds so it can be moved.
+//! exists on demand, so the first use creates it), and "Drag avatar" is a *mode* the shell owns
+//! end to end — a check item whose tick mirrors the real armed state, lifted by the first click,
+//! ended by the timer or by a second click that disarms it.
 //!
 //! The tray **icon** reports what the shell is doing, in one place, because it is the only surface
 //! that is visible while the chat window is hidden. There are five states and one rule of
@@ -244,15 +245,23 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     // `init` runs; the poll owns the state from then on.
     let toggle_chat =
         CheckMenuItem::with_id(app, MENU_TOGGLE_CHAT, "Show chat", true, true, None::<&str>)?;
-    // Unchecked at build time: the first poll below sets the real state, and a hard-coded
-    // "checked" would claim a turn that is not running.
+    // Unchecked at build time: the poll below sets the real state, and a hard-coded
+    // "checked" would claim a drag window that is not armed.
     let listen = CheckMenuItem::with_id(app, MENU_LISTEN, "Listening", true, false, None::<&str>)?;
-    // Plain items, not check items: "Drag avatar" is a momentary mode that ends on its own, and
-    // "Show avatar" mirrors window visibility, which the user changes by other means too — a
-    // check mark would be a second state that can drift from the real one.
+    // "Show avatar" stays a plain item: it mirrors window visibility, which the user changes by
+    // other means too — a check mark would be a second state that can drift from the real one.
+    // "Drag avatar" is a check item because the shell owns that mode end to end: it arms here,
+    // and it ends here (the timer, or a second click), so a tick cannot drift.
     let toggle_avatar =
         MenuItem::with_id(app, MENU_TOGGLE_AVATAR, "Show avatar", true, None::<&str>)?;
-    let drag_avatar = MenuItem::with_id(app, MENU_DRAG_AVATAR, "Drag avatar", true, None::<&str>)?;
+    let drag_avatar = CheckMenuItem::with_id(
+        app,
+        MENU_DRAG_AVATAR,
+        "Drag avatar",
+        true,
+        false,
+        None::<&str>,
+    )?;
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
     // Order is a design decision, pinned by `menu_items_are_in_the_documented_order`:
@@ -305,6 +314,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     // second, and a swap when the device is taken or released.
     triggers::watch_camera(app);
     watch_chat_visibility(app, toggle_chat.clone());
+    watch_drag_state(app, drag_avatar.clone());
     Ok(())
 }
 
@@ -398,14 +408,41 @@ fn dispatch(app: &AppHandle, action: TrayAction) {
         // Never blocks the menu thread: the trigger reads and posts on its own worker.
         TrayAction::ToggleListen => triggers::toggle_listen(app),
         TrayAction::ToggleAvatar => report("show avatar", windows::toggle_overlay(app)),
-        // Returns at once; the eight-second restore runs on the drag worker.
-        TrayAction::DragAvatar => windows::begin_drag_mode(app),
+        // The tick mirrors the mode and the mode is armed only from here, so the decision
+        // reads the real state — not the menu mark, which the OS has already flipped.
+        TrayAction::DragAvatar => match drag_request(windows::drag_mode_active()) {
+            DragRequest::Arm => windows::begin_drag_mode(app),
+            DragRequest::Disarm => windows::end_drag_mode(app),
+        },
         TrayAction::ShowSettings => report("settings", windows::open_settings_window(app)),
         // Skips `CloseRequested`, so the hide-to-tray handler cannot swallow the exit.
         TrayAction::Quit => app.exit(0),
         TrayAction::Ignore => {}
     }
 }
+
+/// What a "Drag avatar" click means, decided from the real drag state.
+///
+/// Pure so the decision is testable without a running app: an armed mode disarms (the user
+/// ending the lift early), an idle one arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragRequest {
+    /// No drag mode is armed: start one.
+    Arm,
+    /// One is running: end it now.
+    Disarm,
+}
+
+fn drag_request(mode_active: bool) -> DragRequest {
+    if mode_active {
+        DragRequest::Disarm
+    } else {
+        DragRequest::Arm
+    }
+}
+
+/// How often the Drag-avatar tick is reconciled with the real drag mode.
+const DRAG_STATE_POLL: Duration = Duration::from_millis(500);
 
 fn report(action: &str, result: tauri::Result<()>) {
     if let Err(error) = result {
@@ -460,6 +497,41 @@ fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
         });
     if let Err(error) = spawned {
         eprintln!("allice: could not start the chat visibility poll: {error}");
+    }
+}
+
+/// How often the Drag-avatar tick is reconciled with the real drag mode. The mode ends on its
+/// own after the eight-second window, without any menu event, so the mark the OS left on the
+/// last click would stay on after the mode is gone. Same shape as [`watch_chat_visibility`],
+/// for the same reason: the poll owns the mark; the click only owns the mode.
+fn watch_drag_state(app: &AppHandle, item: CheckMenuItem<Wry>) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("allice-drag-state".to_owned())
+        .spawn(move || loop {
+            let armed = windows::drag_mode_active();
+            // Menu handles may only be touched on the main thread.
+            let item = item.clone();
+            if let Err(error) = handle.run_on_main_thread(move || {
+                // Skip when the mark already agrees: re-writing it every tick fights the OS's
+                // own click toggle for one paint, and the flicker reads as a broken menu.
+                match item.is_checked() {
+                    Ok(current) if current == armed => {}
+                    _ => {
+                        if let Err(error) = item.set_checked(armed) {
+                            eprintln!("allice: could not update the drag-avatar mark: {error}");
+                        }
+                    }
+                }
+            }) {
+                eprintln!(
+                    "allice: could not reach the main thread for the drag-avatar mark: {error}"
+                );
+            }
+            thread::sleep(DRAG_STATE_POLL);
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the drag state poll: {error}");
     }
 }
 
@@ -535,6 +607,41 @@ mod tests {
         );
         // ~1 s of tolerance in the acceptance, so a poll at most that slow is the contract.
         assert!(CHAT_VISIBILITY_POLL <= Duration::from_millis(1000));
+    }
+
+    /// "Drag avatar" must be a *check* item whose tick mirrors the real drag mode, and the
+    /// click must be a true toggle: arming when no drag mode is running, disarming when one
+    /// is. A plain item cannot show the mode, and an arm-only handler cannot end it.
+    #[test]
+    fn drag_avatar_is_a_check_item_toggled_from_the_real_state() {
+        let source = include_str!("tray.rs");
+        // `rustfmt` may wrap the builder call, so the assertion reads the whole statement
+        // rather than one contiguous literal.
+        let binding = source
+            .find("let drag_avatar")
+            .expect("the Drag avatar item is built in one place");
+        let statement = &source[binding..source.len().min(binding + 400)];
+        assert!(
+            statement.contains("CheckMenuItem::with_id") && statement.contains("MENU_DRAG_AVATAR"),
+            "Drag avatar must be built as a CheckMenuItem from MENU_DRAG_AVATAR"
+        );
+        assert!(
+            source.contains(concat!("watch_drag_state(app, ", "drag_avatar")),
+            "the Drag-avatar tick must be synced with the real drag mode"
+        );
+        assert!(
+            source.contains(concat!("windows::drag_mode_active", "()")),
+            "the arm/disarm decision must read the real drag state, not the menu mark"
+        );
+        // The mode ends on its own without a menu event; a tick slower than ~1 s would lie.
+        assert!(DRAG_STATE_POLL <= Duration::from_millis(1000));
+    }
+
+    /// The arm/disarm decision itself, pure: an armed mode disarms, an idle one arms.
+    #[test]
+    fn drag_avatar_clicks_arm_only_when_no_drag_mode_is_running() {
+        assert_eq!(drag_request(false), DragRequest::Arm);
+        assert_eq!(drag_request(true), DragRequest::Disarm);
     }
 
     /// The "Show chat" tick must not report a *minimized* window as shown: `IsWindowVisible`

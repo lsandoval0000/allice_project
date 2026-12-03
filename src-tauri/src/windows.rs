@@ -296,6 +296,18 @@ pub static WIZARD_PENDING: AtomicBool = AtomicBool::new(false);
 /// window instead of leaving two timers to fight over the flag — and because the newest worker
 /// always runs its restore, the overlay can never be left permanently clickable.
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Whether "Drag avatar" is armed right now (the overlay is clickable and a restore is due).
+///
+/// The tray menu's tick mirrors this and its arm/disarm decision reads it, because the menu
+/// cannot observe the cursor flag itself — and the OS flips a check item's mark before the
+/// menu event is delivered, so the mark is never evidence.
+static DRAG_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether "Drag avatar" is armed right now — the tray menu's tick and its arm/disarm
+/// decision both read this.
+pub fn drag_mode_active() -> bool {
+    DRAG_ARMED.load(Ordering::SeqCst)
+}
 
 /// Starts the caret watcher described by [`CARET_HOLDER`]. Call once, from `tray::init`.
 ///
@@ -753,6 +765,9 @@ pub fn begin_drag_mode(app: &AppHandle) {
         eprintln!("allice: could not make the overlay draggable: {error}");
         return;
     }
+    // Only a lift that succeeded armed anything: the earlier return paths leave the flag
+    // alone, so the tick and the disarm decision cannot claim a mode that never started.
+    DRAG_ARMED.store(true, Ordering::SeqCst);
     // The cursor flag is part of tao's style flag set, so lifting it rewrote both style words
     // and put the caption frame back. Drag mode is about to make the window visible and
     // clickable — exactly when a 1 px border would show up — so strip it again.
@@ -788,6 +803,44 @@ pub fn begin_drag_mode(app: &AppHandle) {
         // No worker will fire, and taking the token above released the previous one, so this
         // thread has to restore click-through itself or the overlay stays clickable forever.
         eprintln!("allice: could not start the overlay drag timer: {error}");
+        restore_click_through(app, generation);
+    }
+}
+
+/// Ends an armed "Drag avatar" mode now — the tray menu's second click, which disarms
+/// instead of restarting the eight-second window.
+///
+/// Takes a newer generation first, so the arming worker can no longer restore (its restore
+/// would fight this one over the flag), then restores click-through after the movement goes
+/// quiet — the same bounded wait [`begin_drag_mode`]'s worker uses, because the user may
+/// still be holding the window in the OS move loop when the menu click disarms it.
+pub fn end_drag_mode(app: &AppHandle) {
+    // A disarm click on an unarmed menu item is the OS flipping a tick with nothing behind it
+    // (the mode already ended on its own): the poll restores the mark, nothing else happens.
+    if !DRAG_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let generation = DRAG_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-overlay-drag-end".to_owned())
+        .spawn(move || {
+            // The window may still be in the OS move loop under the user's hand: restoring
+            // click-through mid-drag flips the cursor flags during the drag. Wait for the
+            // movement to go quiet first, bounded so a stuck move loop cannot keep the
+            // overlay clickable indefinitely.
+            let deadline = monotonic_ms() + DRAG_MOVE_GRACE_MS;
+            while !movement_settled(monotonic_ms(), OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst))
+                && monotonic_ms() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+            }
+            restore_click_through(&handle, generation);
+        });
+    if let Err(error) = spawned {
+        // No worker will fire, so this thread has to restore click-through itself or the
+        // overlay stays clickable until the next "Drag avatar" cycle.
+        eprintln!("allice: could not start the overlay disarm worker: {error}");
         restore_click_through(app, generation);
     }
 }
@@ -1051,6 +1104,9 @@ fn restore_click_through(app: &AppHandle, generation: u64) {
     }
     let Some(window) = app.get_webview_window(OVERLAY_LABEL) else {
         // The window is gone, so there is no cursor region left to restore. Not an error.
+        // The mode is over regardless, so the tick must not stay armed against a window that
+        // no longer exists.
+        DRAG_ARMED.store(false, Ordering::SeqCst);
         eprintln!("allice: drag mode ended after the overlay was closed; nothing to re-arm");
         return;
     };
@@ -1063,6 +1119,9 @@ fn restore_click_through(app: &AppHandle, generation: u64) {
         if DRAG_GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
+        // The mode ends here even if the flag write below fails: keeping "armed" on would leave
+        // the tick on with no worker left to end it, and re-arming is the user's retry.
+        DRAG_ARMED.store(false, Ordering::SeqCst);
         if let Err(error) = window.set_ignore_cursor_events(true) {
             eprintln!("allice: could not restore overlay click-through: {error}");
             return;
@@ -1253,6 +1312,60 @@ mod tests {
     #[test]
     fn drag_mode_lasts_eight_seconds() {
         assert_eq!(OVERLAY_DRAG_SECS, 8);
+    }
+
+    /// "Drag avatar" must be disarmable from the menu: the second click takes a newer
+    /// generation (so the arming worker can no longer restore) and restores click-through
+    /// once the movement goes quiet — the same bounded wait, because the user may still be
+    /// holding the window in the OS move loop.
+    #[test]
+    fn disarming_drag_mode_takes_the_token_and_waits_for_quiet() {
+        let source = include_str!("windows.rs");
+        let body = body_of(source, "pub fn end_drag_mode");
+        assert!(
+            body.contains(concat!("DRAG_ARMED.swap(", "false")),
+            "a disarm on an unarmed mode is a no-op, not a click-through write"
+        );
+        assert!(
+            body.contains(concat!("DRAG_GENERATION.fetch_", "add")),
+            "the disarm must invalidate the arming worker's token"
+        );
+        assert!(
+            body.contains(concat!("movement_settled(", "monotonic_ms()")),
+            "the disarm must not flip cursor flags mid-move"
+        );
+        assert!(
+            body.contains(concat!("restore_click_through(&", "handle, generation)")),
+            "the disarm must restore click-through"
+        );
+    }
+
+    /// `DRAG_ARMED` is the tick's source of truth: set only after the cursor lift succeeds,
+    /// cleared by whichever worker ends the mode — or the tray's tick would lie in one
+    /// direction or the other.
+    #[test]
+    fn the_armed_flag_is_set_after_the_lift_and_cleared_by_the_restore() {
+        let source = include_str!("windows.rs");
+        let begin = body_of(source, "pub fn begin_drag_mode");
+        let lift = begin
+            .find("set_ignore_cursor_events(")
+            .expect("the cursor lift exists");
+        let armed = begin
+            .find("DRAG_ARMED.store(")
+            .expect("the armed flag is set on arming");
+        assert!(
+            armed > lift,
+            "the armed flag must be set only after the cursor lift succeeds"
+        );
+        let restore = body_of(source, "fn restore_click_through");
+        assert!(
+            restore.contains(concat!("DRAG_ARMED.store(", "false")),
+            "the restore must clear the armed flag, or the tick never goes off"
+        );
+        assert!(
+            source.contains(concat!("pub fn drag_mode_", "active()")),
+            "the tray's tick and toggle decision read this published state"
+        );
     }
 
     /// The title is what the shell's taskbar/Alt-Tab entry reads. Without it the window keeps
