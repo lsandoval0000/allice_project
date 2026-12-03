@@ -292,8 +292,10 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     }
 
     // The caret watcher remembers the window the user last worked in; the avatar's tray actions
-    // need it because the tray menu itself moves the foreground onto its hidden window.
+    // need it because the tray menu itself moves the foreground onto its hidden window. The
+    // frame watcher owns the post-drag strip: a drag's frame artifact has no other owner.
     windows::watch_caret();
+    windows::watch_overlay_moves(app);
 
     builder.build(app)?;
     // The check marks mirror the real state, and the same poll puts the shell's own state on the
@@ -550,6 +552,14 @@ mod tests {
             body.contains(concat!("is_minimized", "()")),
             "the visibility poll must consider the minimized state"
         );
+    }
+
+    /// The overlay frame watcher (the post-drag strip) must start with the tray, or a drag's
+    /// frame artifact would never be cleaned up.
+    #[test]
+    fn the_overlay_frame_watcher_is_started_with_the_tray() {
+        let source = include_str!("tray.rs");
+        assert!(source.contains(concat!("windows::watch_overlay_", "moves(app)")));
     }
 
     #[test]

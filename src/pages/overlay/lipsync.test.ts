@@ -190,6 +190,27 @@ describe("LipSync", () => {
     expect(SILENCE_MS).toBe(250);
   });
 
+  it("holds the last target across one late frame instead of easing shut", () => {
+    const clock = fakeClock();
+    const mouth = newLipSync(clock);
+    mouth.update(0);
+
+    clock.set(10);
+    mouth.pushRms(0.5, 0);
+    clock.set(70);
+    const open = mouth.update(70);
+    expect(open).toBeGreaterThan(0.5);
+
+    // 150 ms of nothing — under the silence deadline, but well past one block. A late frame
+    // must not ease the jaw shut and back open mid-word: the target holds until the deadline.
+    clock.set(220);
+    const held = mouth.update(220);
+    expect(held).toBeGreaterThan(0.8);
+
+    clock.set(10 + SILENCE_MS + 1);
+    expect(mouth.update(clock.now())).toBe(0);
+  });
+
   it("closes on tts.end on the same frame, and does not reopen from stale input", () => {
     const clock = fakeClock();
     const mouth = newLipSync(clock);

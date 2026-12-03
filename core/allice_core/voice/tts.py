@@ -916,7 +916,7 @@ class SoundDeviceSink:
         self._emptied.set()
 
     def _callback(self, outdata: Any, frames: int, _time: Any, _status: Any) -> None:
-        """Fill one device block from the queue; meter what the block actually contains."""
+        """Fill one device block from the queue; meter every block, silence included."""
         flat = np.asarray(outdata, dtype=np.float32).reshape(-1)
         flat.fill(0.0)
         filled = 0
@@ -936,13 +936,19 @@ class SoundDeviceSink:
                     self._offset = 0
             if not self._pending:
                 self._emptied.set()
-        if filled:
-            played = flat[:filled]
-            on_level = self._on_level
-            if on_level is not None:
-                level = float(np.sqrt(np.mean(np.square(played, dtype=np.float32))))
-                with contextlib.suppress(Exception):  # a dead subscriber must not kill audio
-                    on_level(level)
+        on_level = self._on_level
+        if on_level is not None:
+            # A block with nothing queued is still a block the device *played*: silence is a real
+            # amplitude (0.0), not a missing frame. Publishing it keeps the meter's 20 Hz cadence
+            # through the synthesis gaps between sentences, so the avatar's mouth clock never
+            # stalls mid-turn — that is the published ``tts.rms`` contract.
+            level = (
+                float(np.sqrt(np.mean(np.square(flat[:filled], dtype=np.float32))))
+                if filled
+                else 0.0
+            )
+            with contextlib.suppress(Exception):  # a dead subscriber must not kill audio
+                on_level(level)
 
 
 # --------------------------------------------------------------------------- the player
@@ -1076,9 +1082,11 @@ class SpeechPlayer:
             # Called from the device callback thread: never touch asyncio state directly. The one
             # exception is the latency mark, which is exactly what has to be stamped *here* — the
             # instant the first non-silent block leaves the device, not when it was queued. The
-            # recorder is thread-safe for this reason.
+            # recorder is thread-safe for this reason. A silent block is still published as a 0.0
+            # frame, but it must not stamp: ``tts_first`` is defined as the first *spoken* audio
+            # (latency.py: a silent turn has no ``tts_first_ms`` and must not count as a zero).
             nonlocal first_block
-            if first_block:
+            if first_block and value > 0.0:
                 first_block = False
                 self._mark_latency(turn_id, "tts_first")
             loop.call_soon_threadsafe(levels.put_nowait, value)

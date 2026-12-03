@@ -290,6 +290,14 @@ parameter set for mood, lip sync and idle sway (`src/pages/overlay/`). The bundl
 VRM model, no roaming between monitors, and no idle fade (`src/pages/overlay/avatar-config.ts`), and
 her position is never persisted — only the monitor, scale and opacity are.
 
+Lip sync rides `tts.rms` at ~20 Hz, one frame per played 50 ms block — **silence included**: the
+synthesis gaps between sentences meter as 0.0 frames, so the mouth's input clock never stalls
+mid-turn, and one late frame holds its last target until the 250 ms silence deadline instead of
+easing shut. A drag of the window (its HTML drag region or the tray's **Drag avatar**) ends on
+movement going quiet: the frame the OS repaints during the move loop is stripped once on the main
+thread, and the tray's eight-second click-through restore waits for the drag to end rather than
+flipping the cursor flags mid-move.
+
 ### Memory
 
 On by default (`memory.enabled: true`). Storage is SQLite in `allice.db` plus `sqlite-vec` for

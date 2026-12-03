@@ -6,7 +6,8 @@
 //! created after them, one at a time.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::HWND;
@@ -167,6 +168,91 @@ const NON_USER_WINDOW_CLASSES: &[&str] = &[
 
 /// How long the tray's "Drag avatar" keeps the overlay clickable before click-through returns.
 const OVERLAY_DRAG_SECS: u64 = 8;
+
+/// How long the overlay must sit still before a drag counts as ended.
+const MOVE_QUIET_MS: u64 = 250;
+/// Longest the drag worker waits for a live drag to end before restoring click-through anyway.
+const DRAG_MOVE_GRACE_MS: u64 = 30_000;
+
+/// Milliseconds since process start when the overlay window last moved.
+///
+/// Two consumers read it: the drag worker refuses to restore click-through while movement is
+/// fresh (a restore mid-drag flips the cursor flags under the user's hand), and the frame
+/// watcher strips the non-client frame the OS repaints during a move loop once the movement
+/// goes quiet. Both are keyed on *movement*, because a drag has no "button up" the shell can
+/// observe — a click-through window never receives one, and the WebView's drag region goes
+/// straight to the OS move loop.
+static OVERLAY_MOVED_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether a movement still needs its post-drag frame strip.
+static OVERLAY_MOVE_STRIP_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Milliseconds since process start (the `Instant` the first caller captures).
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Records that the overlay window just moved (a drag in progress, or a programmatic move).
+///
+/// Called from the event loop thread by `main.rs`'s window-event handler.
+pub fn note_overlay_moved() {
+    OVERLAY_MOVED_AT_MS.store(monotonic_ms(), Ordering::SeqCst);
+    OVERLAY_MOVE_STRIP_PENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether the overlay has been still long enough that a drag counts as ended.
+///
+/// Pure so the one decision both drag consumers make is testable without a running app. A
+/// same-timestamp read is "just moved", not "settled".
+fn movement_settled(now_ms: u64, moved_at_ms: u64) -> bool {
+    now_ms.saturating_sub(moved_at_ms) >= MOVE_QUIET_MS
+}
+
+/// Strips the overlay frame after a drag ends.
+///
+/// tao rewrites both style words on every flag change and the OS repaints non-client edges
+/// during a move loop, so a drag can end with a 1 px frame and a shadow around the avatar that
+/// nothing else removes — the drag has no "button up" the shell could hook. This watcher owns
+/// that moment instead: when a movement has been recorded and then goes quiet, the strip runs
+/// once on the main thread. Idempotent and `SWP_NOACTIVATE`, so a strip on a programmatic move
+/// costs one style write.
+///
+/// One poll thread, started once with the tray (like [`watch_caret`]): a cheap flag check per
+/// tick, and the strip itself is marshalled to the main thread.
+pub fn watch_overlay_moves(app: &AppHandle) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-overlay-moves".to_owned())
+        .spawn(move || loop {
+            if OVERLAY_MOVE_STRIP_PENDING.load(Ordering::SeqCst) {
+                let now = monotonic_ms();
+                let moved_at = OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst);
+                if movement_settled(now, moved_at) {
+                    // Cleared before the strip runs: a move that begins while the strip is
+                    // queued re-arms the flag and gets its own turn.
+                    OVERLAY_MOVE_STRIP_PENDING.store(false, Ordering::SeqCst);
+                    let app = handle.clone();
+                    let task = handle.run_on_main_thread(move || {
+                        if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+                            strip_overlay_frame(&window);
+                        }
+                    });
+                    if let Err(error) = task {
+                        eprintln!("allice: could not schedule the overlay frame strip: {error}");
+                        OVERLAY_MOVE_STRIP_PENDING.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the overlay frame watcher: {error}");
+    }
+}
 
 /// Window-style bits that make the shell paint a non-client frame around the overlay.
 ///
@@ -686,6 +772,16 @@ pub fn begin_drag_mode(app: &AppHandle) {
         .name("allice-overlay-drag".to_owned())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(OVERLAY_DRAG_SECS));
+            // The window may still be in the OS move loop under the user's hand: restoring
+            // click-through mid-drag flips the cursor flags during the drag. Wait for the
+            // movement to go quiet first, bounded so a stuck move loop cannot keep the overlay
+            // clickable indefinitely.
+            let deadline = monotonic_ms() + DRAG_MOVE_GRACE_MS;
+            while !movement_settled(monotonic_ms(), OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst))
+                && monotonic_ms() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+            }
             restore_click_through(&handle, generation);
         });
     if let Err(error) = spawned {
@@ -1024,6 +1120,49 @@ mod tests {
         assert!(
             body.contains(concat!("open_overlay_window(", "app)")),
             "a missing overlay must be created, not silently ignored"
+        );
+    }
+
+    /// The eight-second restore must not fire while the user is still holding the window: the
+    /// OS move loop keeps the window under their hand, and restoring mid-drag flips the cursor
+    /// flags during the drag. The worker waits for the movement to go quiet first.
+    #[test]
+    fn the_drag_worker_waits_for_the_drag_to_end_before_restoring() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn begin_drag_mode")
+            .expect("begin_drag_mode exists");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the function body ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!(
+                "movement_settled(monotonic_ms(), ",
+                "OVERLAY_MOVED_AT_MS"
+            )),
+            "the restore must wait for the movement to go quiet"
+        );
+    }
+
+    /// After a drag ends (movement quiet), the frame the OS repaints during the move loop must
+    /// be stripped once, on the main thread.
+    #[test]
+    fn a_settled_movement_strips_the_frame_once_on_the_main_thread() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn watch_overlay_moves")
+            .expect("the watcher exists");
+        let end = start + source[start..].find("\n}\n").expect("the watcher ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("movement_settled(", "now, moved_at)")),
+            "the watcher must wait for the movement to go quiet"
+        );
+        assert!(
+            body.contains(concat!("strip_overlay_frame(&", "window)")),
+            "a settled drag must strip the frame"
         );
     }
 
