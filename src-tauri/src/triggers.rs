@@ -25,6 +25,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -163,18 +164,39 @@ pub fn trigger_cancel(app: &AppHandle) {
 ///
 /// The status read happens on its own worker thread, so the click path never blocks and the
 /// decision uses the loop's real state rather than a cached guess.
+///
+/// One decision at a time: the read-then-post is not atomic, so two overlapping toggles would
+/// both read the pre-turn state and both start a turn (the e2e runbook documents the double turn
+/// as a real failure). A second click while one decision is in flight is dropped, not queued —
+/// the first click's POST covers it.
 pub fn toggle_listen(app: &AppHandle) {
+    if LISTEN_TOGGLE_PENDING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let handle = app.clone();
-    spawn_named("allice-voice-toggle", move || {
-        let active = matches!(read_state(&handle), Some(state) if is_active(&state));
-        let trigger = if active {
-            trigger_cancel
-        } else {
-            trigger_listen
-        };
-        trigger(&handle);
-    });
+    let spawned = thread::Builder::new()
+        .name("allice-voice-toggle".to_owned())
+        .spawn(move || {
+            let active = matches!(read_state(&handle), Some(state) if is_active(&state));
+            let trigger = if active {
+                trigger_cancel
+            } else {
+                trigger_listen
+            };
+            trigger(&handle);
+            LISTEN_TOGGLE_PENDING.store(false, Ordering::SeqCst);
+        });
+    if let Err(error) = spawned {
+        // Nothing will clear the gate, so this click must — or one failed spawn would leave
+        // the tray's Listening item dead for the rest of the process.
+        LISTEN_TOGGLE_PENDING.store(false, Ordering::SeqCst);
+        eprintln!("allice: could not start the `allice-voice-toggle` worker: {error}");
+    }
 }
+
+/// Set while a tray *Listening* toggle is deciding (status read → POST), so a second rapid
+/// click cannot read the same pre-turn state and start a second turn.
+static LISTEN_TOGGLE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// `GET /voice/status` â†’ the conversational state (`None` while the sidecar is not reachable).
 pub fn read_state(app: &AppHandle) -> Option<String> {
@@ -816,6 +838,26 @@ mod tests {
     fn a_refused_connection_is_an_error_not_a_panic() {
         // Port 0 is never listening; the trigger path must report, not unwind.
         assert!(send_request(0, "POST", LISTEN_PATH).is_err());
+    }
+
+    /// Two rapid clicks on *Listening* must not both read the pre-turn state and start two
+    /// turns (the e2e runbook documents the double turn as a real failure): a second click
+    /// while one decision is in flight is dropped, not queued.
+    #[test]
+    fn a_second_listening_toggle_while_one_decides_is_dropped() {
+        let source = include_str!("triggers.rs");
+        let start = source
+            .find("pub fn toggle_listen")
+            .expect("toggle_listen exists");
+        let end = start + source[start..].find("\n}\n").expect("the toggle ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!(
+                "LISTEN_TOGGLE_PENDING.",
+                "swap(true, Ordering::SeqCst)"
+            )),
+            "the toggle must be gated so one decision covers rapid clicks"
+        );
     }
 
     #[test]

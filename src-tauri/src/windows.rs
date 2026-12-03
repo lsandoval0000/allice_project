@@ -253,12 +253,17 @@ pub fn show_chat(app: &AppHandle) -> tauri::Result<()> {
 /// focuses *inside* that window is the page's business: the composer is not autofocused today, and
 /// that predates this action.)
 ///
+/// A *minimized* window counts as not-shown here, not as shown: `is_visible()` is
+/// `IsWindowVisible`, which stays true while a window is minimized, so without the `is_minimized`
+/// guard a click meant to bring the window back would hide it instead — the tray desync this
+/// guard exists for.
+///
 /// The `target != own` guard on the hide path is not defensive noise: the remembered caret holder
 /// can be the chat window itself — the user was typing in it before reaching for the tray — and
 /// `SetForegroundWindow` on a window that was just hidden only logs an error.
 pub fn toggle_chat(app: &AppHandle) -> tauri::Result<()> {
     match app.get_webview_window(CHAT_LABEL) {
-        Some(window) if window.is_visible()? => {
+        Some(window) if window.is_visible()? && !window.is_minimized().unwrap_or(false) => {
             window.hide()?;
             // The tray menu leaves the caret on its own hidden window (see [`CARET_HOLDER`]), so
             // the foreground is handed back even though nothing was shown.
@@ -626,6 +631,12 @@ pub fn toggle_overlay(app: &AppHandle) -> tauri::Result<()> {
 /// Tray "Drag avatar": accepts the mouse for [`OVERLAY_DRAG_SECS`], then restores click-through
 /// whether or not the user ever dragged.
 ///
+/// The action must be visible, not a silent arming: a *hidden* overlay would accept the mouse
+/// for eight seconds with nothing on screen to drag, and a *missing* one would be a dead menu
+/// item. So a hidden window goes through [`reveal_overlay`] first — the same show path as
+/// "Show avatar" — and a missing window is created (asynchronously: creation cannot also arm
+/// drag mode, the next click does).
+///
 /// The restore runs on a named worker thread so the menu callback returns immediately, and it is
 /// unconditional: a click-through window may never see the mouse-up that a drag-driven timer
 /// would wait for.
@@ -635,9 +646,21 @@ pub fn toggle_overlay(app: &AppHandle) -> tauri::Result<()> {
 /// from anywhere else) and what keeps the frame strip behind it.
 pub fn begin_drag_mode(app: &AppHandle) {
     let Some(window) = app.get_webview_window(OVERLAY_LABEL) else {
-        eprintln!("allice: drag mode needs the overlay window; open it first");
+        // Nothing to drag yet: create the avatar instead of failing silently. Creation is
+        // asynchronous, so this click does not also arm drag mode — the next one does.
+        if let Err(error) = open_overlay_window(app) {
+            eprintln!("allice: drag mode could not create the overlay: {error}");
+        }
         return;
     };
+    if !window.is_visible().unwrap_or(false) {
+        // Arming a hidden window would be an invisible click-through lift: show it first, with
+        // the same caret restoration and frame strip "Show avatar"'s reveal path applies.
+        if let Err(error) = reveal_overlay(app, &window, caret_target()) {
+            eprintln!("allice: drag mode could not show the overlay: {error}");
+            return;
+        }
+    }
     if let Err(error) = window.set_ignore_cursor_events(false) {
         // Nothing was disturbed — no token was taken, so an earlier worker (if any) still owns
         // the restore and this call must not cancel a drag that is still running.
@@ -965,6 +988,43 @@ mod tests {
     fn window_labels_are_the_documented_ones() {
         assert_eq!(CHAT_LABEL, "chat");
         assert_eq!(SETTINGS_LABEL, "settings");
+    }
+
+    /// "Show chat" must not hide a *minimized* window: `IsWindowVisible` stays true while a
+    /// window is minimized, so the old guard answered "bring it back" with "put it away".
+    /// The reveal path (`show_chat`) unminimizes, shows and focuses, so the guard is the whole
+    /// fix — the needles are split so the assertion cannot match its own text.
+    #[test]
+    fn show_chat_does_not_hide_a_minimized_window() {
+        let source = include_str!("windows.rs");
+        assert!(
+            source.contains(concat!("is_visible()? && !", "window.is_minimized()")),
+            "the chat toggle's hide guard must exclude minimized windows"
+        );
+    }
+
+    /// "Drag avatar" must never arm invisibly: a hidden overlay has to be revealed and a
+    /// missing one created, or the menu item looks dead while it silently lifts click-through
+    /// for eight seconds with nothing on screen to drag.
+    #[test]
+    fn drag_mode_reveals_or_creates_the_overlay_before_arming() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn begin_drag_mode")
+            .expect("begin_drag_mode exists");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the function body ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("reveal_overlay(app, &", "window, caret_target())")),
+            "a hidden overlay must be revealed before drag mode arms"
+        );
+        assert!(
+            body.contains(concat!("open_overlay_window(", "app)")),
+            "a missing overlay must be created, not silently ignored"
+        );
     }
 
     /// The settings window must never be created at boot, only by `open_settings_window`.

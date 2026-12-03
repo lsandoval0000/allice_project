@@ -423,6 +423,8 @@ const CHAT_VISIBILITY_POLL: Duration = Duration::from_millis(500);
 /// the user closed the window with its own × (which hides it to the tray), so a hard-coded tick
 /// would lie. A missing window reads as *visible* — that is the state `tauri.conf.json` starts in,
 /// and reporting "hidden" for a window that has not been created yet would be the opposite lie.
+/// A *minimized* window reads as hidden, for the same reason the toggle treats it as not-shown:
+/// `is_visible()` is `IsWindowVisible`, which stays true while minimized.
 fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -430,13 +432,22 @@ fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
         .spawn(move || loop {
             let visible = handle
                 .get_webview_window(windows::CHAT_LABEL)
-                .and_then(|window| window.is_visible().ok())
+                .map(|window| {
+                    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+                })
                 .unwrap_or(true);
             // Menu handles may only be touched on the main thread.
             let item = item.clone();
             if let Err(error) = handle.run_on_main_thread(move || {
-                if let Err(error) = item.set_checked(visible) {
-                    eprintln!("allice: could not update the show-chat check mark: {error}");
+                // Skip when the mark already agrees: re-writing it every tick fights the OS's
+                // own click toggle for one paint, and the flicker reads as a broken menu.
+                match item.is_checked() {
+                    Ok(current) if current == visible => {}
+                    _ => {
+                        if let Err(error) = item.set_checked(visible) {
+                            eprintln!("allice: could not update the show-chat check mark: {error}");
+                        }
+                    }
                 }
             }) {
                 eprintln!(
@@ -522,6 +533,23 @@ mod tests {
         );
         // ~1 s of tolerance in the acceptance, so a poll at most that slow is the contract.
         assert!(CHAT_VISIBILITY_POLL <= Duration::from_millis(1000));
+    }
+
+    /// The "Show chat" tick must not report a *minimized* window as shown: `IsWindowVisible`
+    /// stays true while minimized, so a poll that ignores the minimized state keeps the check
+    /// mark on while the window sits in the taskbar — and the toggle then hides it.
+    #[test]
+    fn the_show_chat_tick_treats_a_minimized_window_as_hidden() {
+        let source = include_str!("tray.rs");
+        let start = source
+            .find("fn watch_chat_visibility")
+            .expect("the poll exists");
+        let end = start + source[start..].find("\n}\n").expect("the poll ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("is_minimized", "()")),
+            "the visibility poll must consider the minimized state"
+        );
     }
 
     #[test]

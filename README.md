@@ -351,7 +351,11 @@ variant. Turning the switch off produces a refusal with a reason, not a silent f
 Menu, in order: **Open chat · Show chat (check item) · Listening (check item) · Show avatar ·
 Drag avatar · Settings · Quit** (`src-tauri/src/tray.rs`). The icon reflects the shell's own state —
 idle, listening, thinking, speaking, confirmation-pending — and the camera variant outranks all of
-them while the camera is held, restoring the current shell state afterwards.
+them while the camera is held, restoring the current shell state afterwards. **Show chat** treats a
+_minimized_ window as hidden (`IsWindowVisible` stays true while minimized, so the toggle and its
+poll both check `is_minimized`), **Drag avatar** reveals a hidden overlay and creates a missing one
+instead of arming invisibly, and **Listening** drops a second click while one toggle decision is in
+flight, so a double click cannot start two turns.
 
 Window labels are contractual: `chat` (declared in `tauri.conf.json`), and `settings`, `overlay`,
 `confirm`, `wizard` created on demand. The Diagnostics tab's **Start Allice when I sign in** writes
