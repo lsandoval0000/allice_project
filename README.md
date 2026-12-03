@@ -167,15 +167,15 @@ Allice.exe (Tauri 2 shell, Rust)                    src-tauri/
 The rail is `TABS` in `src/pages/settings/shell.ts`; every tab is functional. All controls write
 immediately (no Save button) and roll back with an error toast when the write fails.
 
-| Tab             | What it does                                                                                                                                                                                                                                  |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Models**      | Three per-modality pickers (chat, vision, utility) over the active catalog, plus catalog sync and auto-sync. A stale selection stays visible and labelled.                                                                                    |
-| **Voice**       | Voice on/off, trigger mode, the push-to-talk binding, input/output device pickers, the Kokoro voice, **Prepare speech** (whisper + Kokoro download) and **Add GPU acceleration** (the CUDA payload).                                          |
-| **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                             |
-| **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                    |
-| **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                 |
-| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                   |
-| **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**. |
+| Tab             | What it does                                                                                                                                                                                                                                        |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Models**      | Three per-modality pickers (chat, vision, utility) over the active catalog, plus catalog sync and auto-sync. A stale selection stays visible and labelled.                                                                                          |
+| **Voice**       | Voice on/off, trigger mode, the push-to-talk binding, input/output device pickers, the Kokoro voice, **Prepare speech** (whisper + Kokoro download), **Redownload speech** (the same with `force`) and **Add GPU acceleration** (the CUDA payload). |
+| **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                                   |
+| **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                          |
+| **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                       |
+| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                         |
+| **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**.       |
 
 The footer shows the resolved `settings.json` path and whether it is writable, plus **Run setup
 again**.
@@ -262,7 +262,11 @@ The shell also emits two of its own events: `allice://sidecar-state`
   word** — the name is never a trigger, and no shipped string claims one.
 - **Weights:** **Prepare speech** posts `POST /voice/prefetch` with the `whisper` and `kokoro`
   families and writes them under `%APPDATA%\Allice\models`. Nothing downloads automatically at boot
-  or on a settings change.
+  or on a settings change. **Redownload speech** posts the same families with `force: true` — the
+  repair switch an installed app has, since it ships no uv and no Python for the CLI's `--force`.
+  A family the job has not reached yet reports `queued` (not `idle`), a zero-byte or truncated
+  weights file reads as missing rather than installed, and a forced rewrite is picked up by the
+  running voice loop through the assets signature (no relaunch needed for the speech side).
 - **GPU:** **Add GPU acceleration** installs the CUDA payload into
   `%APPDATA%\Allice\payload\cuda\<version>` and needs a relaunch. Without it, whisper runs
   `cpu/int8` and `/voice/status` says so — the detail is

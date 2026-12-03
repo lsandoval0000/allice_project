@@ -1,0 +1,38 @@
+# Feature: Fix lipsync stall, avatar drag artifact, tray menu bugs, model download state
+
+Branch: TBD — create `fixes/lipsync-drag-tray-downloads` from `main` (`6f1d956`) before the first source write.
+Delivery strategy: ask-on-risk (default).
+Test runner: `pnpm test` (frontend), `cargo test` (Rust shell, `src-tauri`), `uv run pytest` (Python core, `core/`).
+Gate constraint: Kaspersky AV exclusions must be confirmed by the user before any build/test run (unsigned PyInstaller outputs get deleted).
+
+## Specs
+
+Verbatim symptoms reported by the user (2026-12-03):
+
+- S1 (lipsync): "the lipsync stops at some point" — during speech the avatar's mouth animation stalls at some point instead of staying synced until the audio ends.
+- S2 (avatar drag): "when you move the avatar, it get bugged and the frame that appears when you are dragging the avatar stays when you finish moving the avatar" — the drag frame/outline artifact that appears while dragging the avatar must be removed when dragging ends.
+- S3 (tray menu): "some options from the submenu from the task bar icon does not work or are duplicated, also when you choose the hide/show options, it gets bugged" — every tray (taskbar icon) submenu option must work exactly once (no dead entries, no duplicates), and hide/show must toggle the window correctly without getting stuck.
+- S4 (downloads): "Downloads the whisper and Kokoro weights, with per-family state its not working right, also the options on the settings, when the app is already installed, and a redownload is required, is not working" — Whisper and Kokoro weight downloads must track per-family state correctly, and the settings redownload flow must work on an installed app.
+
+Assumption: all four are defect fixes against behavior the README already documents; no redesign requested. The IPC contracts (EVENT_NAMES, ALICE_PORT, window labels, settings key paths) are string contracts that must change on both sides in one commit if touched.
+
+## Tasks
+
+- T1 — Diagnose and fix lipsync stall (S1). Route: delegated exploration (avatar frontend), then inline fix. Status: exploring.
+- T2 — Diagnose and fix avatar drag frame artifact (S2). Route: delegated exploration (avatar frontend, same explorer as T1), then inline fix. Status: exploring.
+- T3 — Diagnose and fix tray submenu options: dead/duplicated entries + hide/show desync (S3). Route: delegated exploration (Rust shell), then inline fix. Status: exploring.
+- T4 — Diagnose and fix per-family Whisper/Kokoro download state + settings redownload on installed app (S4). Route: delegated exploration (core + settings UI), then inline fix. Status: fixed — RED→GREEN evidence in Log; committed.
+
+## Log
+
+- L1 (2026-12-03, user request verbatim): "- the lipsync stops at some point\n- when you move the avatar, it get bugged and the frame that appears when you are dragging the avatar stays when you finish moving the avatar\n- some options from the submenu from the task bar icon does not work or are duplicated, also when you choose the hide/show options, it gets bugged\n- Downloads the whisper and Kokoro weights, with per-family state its not working right, also the options on the settings, when the app is already installed, and a redownload is required, is not working"
+- L2 (2026-12-03): Baseline `6f1d956`, clean tree except untracked `.atl/`. No prior engram memory on these bugs. Three read-only explorers launched: (a) avatar frontend — S1 lipsync + S2 drag artifact; (b) Rust tray — S3; (c) core downloads + settings — S4. Fixes will run inline per task after handoffs; no writer trigger identified yet (units are small reads-to-fix, sequential).
+- L3 (2026-12-03, T4 fixed inline, branch `fixes/lipsync-drag-tray-downloads`): Explorer confirmed six root causes; all six fixed with RED→GREEN:
+  - (R1, primary) No force path: `POST /voice/prefetch` accepted only `families`, so a redownload on an installed app no-opped in milliseconds (the CLI's `--force` is unreachable — an installed Allice ships no uv/Python). Added `force` to `VoicePrefetchRequest` → `PrefetchJob.start` → `prefetch()`/`prefetch_kokoro()`, and a **Redownload speech** button in the Voice tab.
+  - (R2) "done" was existence-only: `is_prefetched`/`kokoro_is_prefetched` now require non-zero file size, so a truncated copy reads as missing and gets repaired.
+  - (R3) The card headline keyed off the job's process-memory state only: a reinstall with weights on disk said "not installed yet". `prefetchLine` now derives ready from the speech families (disk truth).
+  - (R4) Only `requested[0]` was marked running; the second family read "idle" → "not installed" while whisper downloaded. New `queued` state end to end: `PrefetchState` (prefetch_job.py, app.py literals), `voiceApi.ts` union, `STATE_WORDS` "waiting".
+  - (R6) `restartRequired` was set on any successful cuda run even when the payload predated the sidecar. Now only a payload that actually _lands_ sets it (`cuda_state()` check before install); a reinstall no longer demands a relaunch.
+  - (R5) `assets.signature` was path-only, so an in-place forced rewrite never re-triggered the model load (runtime.py's own docstring promised it would). Signature now includes per-file `name:size:mtime`.
+  - Evidence: RED 6 backend + 3 frontend failures observed pre-fix; GREEN `uv run pytest tests/voice` (353 passed), full core suite (1530 passed), `pnpm test` full suite pass, `tsc --noEmit` clean.
+  - Contract: internal REST/JSON + TS union changed on both sides in one commit (`idle|queued|running|done|error` + `force` field). No EVENT_NAMES / window-label / settings-key change. Docs updated (README Voice tab row + weights behaviour section).

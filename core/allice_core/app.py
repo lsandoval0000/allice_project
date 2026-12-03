@@ -471,23 +471,31 @@ class VoicePrefetchRequest(BaseModel):
     Optional, and the default is the speech pair — the 2 456 MB payload is never implied, so no
     multi-gigabyte transfer starts by accident and the wizard's "Prepare speech" step keeps
     meaning speech only. ``{"families": ["cuda"]}`` is the Voice tab's GPU control.
+
+    ``force`` is the repair switch an installed app has (it ships no uv, so the CLI's ``--force``
+    is not an option there): it re-downloads the speech families even when they read as
+    installed, which is the only way a broken or stale copy is replaced.
     """
 
     families: list[Literal["whisper", "kokoro", "cuda"]] | None = Field(default=None, max_length=3)
+
+    #: Re-download the requested speech families even when they read as installed.
+    force: bool = False
 
 
 class VoicePrefetchResponse(BaseModel):
     """``GET``/``POST /voice/prefetch``: the one job's state, per family, with a bounded detail.
 
     ``families`` always has all three keys, so the tab can draw every row without guessing; a
-    family the job has not touched reports what is on disk (``done`` = installed). ``jobId`` is the
+    family the job has not touched reports what is on disk (``done`` = installed), and ``queued``
+    is a family the job will download after the one in front of it. ``jobId`` is the
     same value for every POST while the job runs, which is what "a second POST returns the same
     job" means. ``restartRequired`` is set when the CUDA payload landed: its DLLs are registered at
     model load, so only a relaunch can use them.
     """
 
-    state: Literal["idle", "running", "done", "error"]
-    families: dict[str, Literal["idle", "running", "done", "error"]]
+    state: Literal["idle", "queued", "running", "done", "error"]
+    families: dict[str, Literal["idle", "queued", "running", "done", "error"]]
     detail: str | None
     restartRequired: bool
     jobId: str | None
@@ -1970,7 +1978,8 @@ def create_app(
     ) -> VoicePrefetchResponse:
         """Start one acquisition job; while it runs, a second POST returns the same job."""
         families = DEFAULT_FAMILIES if request is None or not request.families else request.families
-        return _prefetch_response(prefetch_job.start(families))
+        force = request is not None and request.force
+        return _prefetch_response(prefetch_job.start(families, force=force))
 
     # ------------------------------------------------------------------ memory
     #

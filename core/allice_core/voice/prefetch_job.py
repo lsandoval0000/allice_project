@@ -62,7 +62,9 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-PrefetchState: TypeAlias = Literal["idle", "running", "done", "error"]
+#: ``queued`` is a family the POST asked for whose download has not started yet — ``idle``
+#: would read as "not installed" in the tab while the job is merely waiting for its turn.
+PrefetchState: TypeAlias = Literal["idle", "queued", "running", "done", "error"]
 
 #: Every family the job knows, in the fixed order it runs them.
 FAMILIES: Final[tuple[str, ...]] = ("cuda", "whisper", "kokoro")
@@ -132,6 +134,7 @@ class PrefetchJob:
         self._started_at: float | None = None
         self._finished_at: float | None = None
         self._task: asyncio.Task[None] | None = None
+        self._force = False
 
     @property
     def running(self) -> bool:
@@ -161,8 +164,15 @@ class PrefetchJob:
             finished_at=self._finished_at,
         )
 
-    def start(self, families: Sequence[str] | None = None) -> PrefetchStatus:
+    def start(
+        self, families: Sequence[str] | None = None, *, force: bool = False
+    ) -> PrefetchStatus:
         """Start the job, or return the one already running (never called by anything automatic).
+
+        ``force`` is the repair switch an installed app has — the CLI's ``--force`` is not an
+        option there, because an installed Allice ships no uv and no Python. It re-downloads the
+        speech families even when they read as installed; the GPU payload is never force-fetched
+        (a 2 474 MB repair is not something a settings button should imply).
 
         Must be called with a running event loop (it creates the worker task); the FastAPI handler
         is that caller.
@@ -171,6 +181,7 @@ class PrefetchJob:
             logger.info("prefetch: job %s is already running; returning it", self._job_id)
             return self.status()
         requested = normalise_families(families)
+        self._force = force
         self._job_id = uuid.uuid4().hex
         self._state = "running"
         self._detail = f"running: {', '.join(requested)}"
@@ -178,9 +189,12 @@ class PrefetchJob:
         # ("the payload landed but the DLLs were registered before it"), so a later whisper-only
         # run must not clear it — only a relaunch does.
         self._families = {name: FamilyStatus() for name in FAMILIES}
-        # The first family is marked here, not in the worker: the POST's own body must already say
-        # what the job is doing, and the task cannot run before the handler returns.
-        self._families[requested[0]] = FamilyStatus("running")
+        # The families are marked here, not in the worker: the POST's own body must already say
+        # what the job is doing, and the task cannot run before the handler returns. Everything
+        # after the first is "queued" — "idle" would read as "not installed" in the tab while the
+        # job is simply waiting for the family in front of it.
+        for position, name in enumerate(requested):
+            self._families[name] = FamilyStatus("running" if position == 0 else "queued")
         self._started_at = self._clock()
         self._finished_at = None
         self._task = asyncio.get_running_loop().create_task(self._run(requested))
@@ -194,6 +208,10 @@ class PrefetchJob:
             if name not in families:
                 continue
             self._families[name] = FamilyStatus("running")
+            # A payload that was already complete before this job needs no relaunch: its DLLs
+            # were registered with it at model load, so only a payload that *lands* now sets the
+            # restart flag — a reinstall must not claim a relaunch is pending.
+            landed_payload = name == GPU_FAMILY and cuda_state().state != "done"
             try:
                 detail = await asyncio.to_thread(self._install, name)
             except Exception as exc:
@@ -202,15 +220,17 @@ class PrefetchJob:
                 errors.append(f"{name}: {message}")
                 logger.warning("prefetch: %s failed: %s", name, message)
                 continue
-            if name == GPU_FAMILY:
+            if landed_payload:
                 # The DLLs are registered once, at model load: a payload that lands while the
                 # sidecar runs cannot take effect, and nothing restarts the sidecar by itself.
                 self._restart_required = True
-                self._families[name] = FamilyStatus("done", GPU_RESTART_DETAIL)
-                self._detail = GPU_RESTART_DETAIL
-            else:
-                self._families[name] = FamilyStatus("done", _bounded(detail))
-                self._detail = _bounded(detail)
+            family_detail = (
+                GPU_RESTART_DETAIL
+                if name == GPU_FAMILY and self._restart_required
+                else _bounded(detail)
+            )
+            self._families[name] = FamilyStatus("done", family_detail)
+            self._detail = family_detail
         self._finished_at = self._clock()
         if errors:
             self._state = "error"
@@ -230,9 +250,9 @@ class PrefetchJob:
             destination = install_cuda(progress=self._on_cuda_progress)
             return f"cuda runtime installed in {destination}"
         if name == "whisper":
-            target = prefetch(DEFAULT_STT_MODEL_SIZE)
+            target = prefetch(DEFAULT_STT_MODEL_SIZE, force=self._force)
             return f"whisper weights in {target}"
-        target = prefetch_kokoro()
+        target = prefetch_kokoro(force=self._force)
         return f"kokoro graph and voices in {target}"
 
     def _on_cuda_progress(self, event: PayloadProgress) -> None:

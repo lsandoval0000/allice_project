@@ -422,8 +422,11 @@ export const CUDA_PAYLOAD_MB = 2474;
 /** One acquisition family, exactly as `POST /voice/prefetch` accepts them. */
 export type PrefetchFamily = "whisper" | "kokoro" | "cuda";
 
-/** One family's state; `idle`/`done` are also reported from disk, not only from this process. */
-export type PrefetchState = "idle" | "running" | "done" | "error";
+/**
+ * One family's state; `idle`/`done` are also reported from disk, not only from this process.
+ * `queued` is a family the job will download after the one in front of it — not "not installed".
+ */
+export type PrefetchState = "idle" | "queued" | "running" | "done" | "error";
 
 /** `GET /voice/prefetch`: the one job's state, per family, with a bounded detail. */
 export interface PrefetchStatus {
@@ -447,7 +450,9 @@ export function gpuControlLabel(): string {
 }
 
 function prefetchStateOf(value: unknown): PrefetchState {
-  return value === "running" || value === "done" || value === "error" ? value : "idle";
+  return value === "queued" || value === "running" || value === "done" || value === "error"
+    ? value
+    : "idle";
 }
 
 /** Validates `GET /voice/prefetch`; `null` when the payload is unusable. */
@@ -491,10 +496,14 @@ export type PrefetchStartResult =
  * This is the only thing in the app that starts a download: nothing calls it at boot, on a
  * settings change or after a voice failure. A second POST while a job runs is not an error — the
  * sidecar answers with the same job (`jobId`), which is what makes the button safe to click twice.
+ *
+ * With `force`, the speech families are re-downloaded even when they already read as ready — an
+ * installed app has no CLI, so this is the only repair switch it has.
  */
 export async function startPrefetch(
   families: readonly PrefetchFamily[],
   deps: PrefetchStartDeps = {},
+  force = false,
 ): Promise<PrefetchStartResult> {
   const discover = deps.discoverPort ?? defaultDiscoverPort;
   const post =
@@ -510,7 +519,7 @@ export async function startPrefetch(
     return { ok: false, detail: "the audio engine is not running yet" };
   }
   try {
-    const response = await post(`http://127.0.0.1:${port}/voice/prefetch`, { families });
+    const response = await post(`http://127.0.0.1:${port}/voice/prefetch`, { families, force });
     if (!response.ok) {
       return { ok: false, detail: `the download was refused (HTTP ${response.status})` };
     }

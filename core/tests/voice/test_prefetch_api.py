@@ -21,13 +21,20 @@ from httpx import ASGITransport, AsyncClient
 from allice_core import paths
 from allice_core.app import create_app
 from allice_core.config import Settings
-from allice_core.voice.payload import PAYLOAD_SOURCE_ENV, PAYLOAD_VERSION, cuda_destination
+from allice_core.voice.payload import (
+    PAYLOAD_SOURCE_ENV,
+    PAYLOAD_VERSION,
+    CudaState,
+    cuda_destination,
+)
+from allice_core.voice.prefetch import KOKORO_FILES, is_prefetched, kokoro_is_prefetched
 from allice_core.voice.prefetch_job import (
     DEFAULT_FAMILIES,
     FAMILIES,
     GPU_RESTART_DETAIL,
     PrefetchJob,
 )
+from allice_core.voice.stt import REQUIRED_WEIGHT_FILES
 
 FAKE_FILES: dict[str, bytes] = {
     "nvidia/cublas/bin/cublas64_12.dll": b"fake cublas",
@@ -151,7 +158,7 @@ async def test_prepare_speech_runs_whisper_and_kokoro_and_never_the_payload(
 
     assert started.status_code == 200
     assert started.json()["state"] == "running"
-    assert started.json()["families"] == {"whisper": "running", "kokoro": "idle", "cuda": "idle"}
+    assert started.json()["families"] == {"whisper": "running", "kokoro": "queued", "cuda": "idle"}
     assert ran == ["whisper", "kokoro"], "the payload is never implied by the default"
     assert body["state"] == "done"
     assert body["families"] == {"whisper": "done", "kokoro": "done", "cuda": "idle"}
@@ -207,6 +214,107 @@ async def test_a_post_after_the_job_finished_starts_a_new_one(
         await _settle(client)
 
     assert first["jobId"] != second["jobId"], "a repair run is a new job"
+
+
+# --------------------------------------------------------------------------- redownload (repair)
+
+
+async def test_force_is_forwarded_to_the_speech_downloaders(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An installed app has no CLI ``--force``: the POST body is the only repair switch."""
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def whisper(*args: object, **kwargs: object) -> Path:
+        calls.append(("whisper", kwargs))
+        return tmp_path / "whisper"
+
+    def kokoro(*args: object, **kwargs: object) -> Path:
+        calls.append(("kokoro", kwargs))
+        return tmp_path / "kokoro"
+
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", whisper)
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch_kokoro", kokoro)
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"force": True})
+        await _settle(client)
+        await client.post("/voice/prefetch", json={})
+        await _settle(client)
+
+    assert calls == [
+        ("whisper", {"force": True}),
+        ("kokoro", {"force": True}),
+        ("whisper", {"force": False}),
+        ("kokoro", {"force": False}),
+    ], "a plain POST must never re-download what is already there"
+
+
+async def test_the_second_requested_family_is_queued_while_the_first_downloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """While whisper runs, kokoro is *waiting*, not "not installed"."""
+    gate = threading.Event()
+
+    def slow(*args: object, **kwargs: object) -> Path:
+        assert gate.wait(5.0), "the test never released the worker"
+        return tmp_path
+
+    monkeypatch.setattr("allice_core.voice.prefetch_job.prefetch", slow)
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.prefetch_kokoro", lambda *a, **k: tmp_path
+    )
+
+    async with _client() as client:
+        started = (await client.post("/voice/prefetch")).json()
+        gate.set()
+        finished = await _settle(client)
+
+    assert started["families"] == {"whisper": "running", "kokoro": "queued", "cuda": "idle"}
+    assert finished["families"] == {"whisper": "done", "kokoro": "done", "cuda": "idle"}
+
+
+async def test_an_already_installed_payload_does_not_demand_a_restart(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A payload complete before the sidecar started is already usable: no relaunch needed."""
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.cuda_state", lambda: CudaState("done", "installed")
+    )
+    monkeypatch.setattr(
+        "allice_core.voice.prefetch_job.install_cuda",
+        _recorder([], "cuda", tmp_path / "cuda"),
+    )
+
+    async with _client() as client:
+        await client.post("/voice/prefetch", json={"families": ["cuda"]})
+        body = await _settle(client)
+
+    assert body["state"] == "done"
+    assert body["families"]["cuda"] == "done"
+    assert body["restartRequired"] is False, "nothing landed while the sidecar runs"
+    assert GPU_RESTART_DETAIL not in (body["detail"] or "")
+
+
+def test_a_zero_byte_weight_file_reads_as_missing(tmp_path: Path) -> None:
+    """``done`` must mean usable: a truncated file is a repair case, not an installed one."""
+    for name in REQUIRED_WEIGHT_FILES:
+        (tmp_path / name).write_bytes(b"weights")
+    assert is_prefetched(tmp_path)
+
+    (tmp_path / "model.bin").write_bytes(b"")
+
+    assert not is_prefetched(tmp_path), "a truncated weights file must not read as installed"
+
+
+def test_a_zero_byte_kokoro_file_reads_as_missing(tmp_path: Path) -> None:
+    for name in KOKORO_FILES:
+        (tmp_path / name).write_bytes(b"weights")
+    assert kokoro_is_prefetched(tmp_path)
+
+    (tmp_path / KOKORO_FILES[0]).write_bytes(b"")
+
+    assert not kokoro_is_prefetched(tmp_path)
 
 
 async def test_one_failing_family_does_not_cancel_the_others(
