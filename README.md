@@ -86,7 +86,7 @@ survive a reinstall, and a reinstalled app reads `cuda:"done"` instead of downlo
 | ----------- | ----------------------- | ---------------------------------------------- |
 | Windows     | 10 Pro 22H2 (19045)     | 10 or 11                                       |
 | WebView2    | 155.0.4283.62           | Ships with Windows 11; install on Windows 10   |
-| Node + pnpm | v24.18.1, pnpm 11.22.0  | pnpm is the only package manager used          |
+| Node + pnpm | v24.18.1, pnpm 12.4.2  | pnpm is the only package manager used          |
 | Rust        | 1.98.1 stable, MSVC     | Needs VS Build Tools 2022 (MSVC + Windows SDK) |
 | uv          | 0.13.1, CPython 3.13.16 | `core/.python-version` pins 3.13               |
 
@@ -126,6 +126,41 @@ $env:ALLICE_OPEN_CODE_SUBSCRIPTION_KEY = "..."   # then launch Allice
 
 Without it the app still starts and connects: the header shows a notice, each send produces an error
 bubble instead of a reply, and `/diagnostics` reports the endpoint state.
+
+## Cutting a release
+
+The shipped path is automated: push a `v<version>` tag and `.github/workflows/release.yml` builds and
+publishes it. A merge to `main` publishes nothing — `release/` is git-ignored, so no shippable file
+exists until CI builds one.
+
+```bash
+git tag -a v0.1.1 -m "Allice 0.1.1"   # the version the three manifests already carry
+git push origin v0.1.1
+```
+
+1. **Duplicate-release refusal, before any build.** One `gh api …/releases/tags/<tag>` call: only a
+   parsed `HTTP 404` continues. `200` — or any status that cannot be parsed — stops the run, because
+   a second publish would silently replace the bytes people already downloaded. Recovery after a
+   publish that failed mid-upload is manual: `gh release delete <tag> --cleanup-tag`, then re-run.
+2. **Version guard.** The tag's version must equal `src-tauri/tauri.conf.json`, `package.json` and
+   `core/pyproject.toml`; `src-tauri/Cargo.toml` is not read by this check.
+3. **Build** (`windows-latest`, Node 24 + pnpm 12, Rust stable, Python 3.13 + uv):
+   `pnpm install --frozen-lockfile`, `pnpm sidecar:build`, `pnpm tauri build` — the first two steps of
+   `pnpm bundle`, without `release:stage` (that step needs the payload manifest, which CI never has).
+4. **Package.** The bundler's `Allice_<version>_x64-setup.exe`, resolved by name from
+   `src-tauri/target/release/bundle/nsis/` (never globbed), its lowercase SHA-256 in `SHA256SUMS.txt`,
+   and the same exe zipped — all in the runner's temp dir, uploaded as a 7-day workflow artifact so a
+   failed publish does not discard the build.
+5. **Publish.** A GitHub Release `<productName> <version>` carrying the exe, the zip and
+   `SHA256SUMS.txt`, with the SHA-256 in its body. Every action is pinned to a full commit SHA.
+
+The GPU payload is **not** part of a Release: it is 2.47 GB that `makensis` cannot carry, so
+`pnpm payload:build` never runs in CI. With no `payload/` folder beside the setup the finish page
+reports GPU acceleration unavailable, and the installed app fetches the payload later
+(Settings > Voice).
+
+`docs/release-checklist.md` is the manual checklist that preceded this workflow, with the 0.1.0 run's
+evidence; the workflow does not run the gates it describes.
 
 ## The three processes
 
@@ -436,9 +471,10 @@ measurement, not a guarantee).
 | Offline journey     | `cd core && uv run pytest -q -m e2e`                             | one process, no network, no window                                     |
 
 `addopts` excludes `gpu`, `embedding`, `live`, `notepad` and `e2e` (`core/pyproject.toml`), so the
-default Python gate needs neither a GPU, the weights, a desktop session nor a network. There is **no
-CI**: every number above came from a person or an agent running the command, and the transcript is
-the evidence.
+default Python gate needs neither a GPU, the weights, a desktop session nor a network. The only
+workflow, `.github/workflows/release.yml`, builds and publishes a tagged installer and runs no gates:
+every number above came from a person or an agent running the command, and the transcript is the
+evidence.
 
 ## Known limitations
 
@@ -460,8 +496,9 @@ ship.
   before reaching the third application.
 - **No wake word.** Entry is push-to-talk, the tray item, or open-mic VAD — by design, but worth
   repeating because it is the most common assumption about this kind of app.
-- **No CI.** `.github/` holds `dependabot.yml`, `SECURITY.md` and `CODEOWNERS` only; no workflow
-  exists, so a green Dependabot PR means nothing until someone runs the gate and pastes it.
+- **CI builds installers but runs no gates.** `.github/workflows/release.yml` publishes a tagged
+  release and runs no test or lint, so a green Dependabot PR still means nothing until someone runs
+  the gate and pastes it.
 - **One moderate dependency advisory is still unnamed.** It is not identifiable from the tree — no
   manifest, lockfile or worklog names it. The repository owner must read the Security tab; see
   `.aiw/research/dependency-alerts-2026-10.md`.

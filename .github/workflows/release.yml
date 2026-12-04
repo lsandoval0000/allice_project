@@ -1,0 +1,288 @@
+# Builds the Windows installer and publishes it as a GitHub Release.
+#
+# Why a tag, not every merge to main: `release/` is git-ignored (a derived folder, see
+# scripts/stage-release.ps1), so nothing shippable exists in the repository to zip on a merge.
+# CI has to build the sidecar and the NSIS bundle first, which is why this workflow only runs on a
+# pushed `v*` tag: the tag *is* the version a person downloads, and the version guard below keeps
+# it honest.
+#
+# What the Release carries: the NSIS setup exe (`<productName>_<version>_x64-setup.exe`, both taken
+# from tauri.conf.json by the guard step), a zip of that same exe, and `SHA256SUMS.txt`. **Not** the
+# GPU payload: it is 2.47 GB of CUDA wheels that `makensis` cannot carry (see the header of
+# core/allice-core.spec), so `pnpm payload:build` is deliberately never run here. Nothing downloads
+# it during setup either: with no `payload/` folder beside the setup the finish page reports GPU
+# acceleration unavailable, and the *installed* app fetches the payload later (Settings > Voice).
+#
+# `pnpm release:stage` is not run either: it requires core/dist-payload/<version>/manifest.json
+# and would fail by name without it. The setup comes straight from the bundler.
+#
+# Every `uses:` is pinned to a full 40-hex commit SHA (with the readable ref in a trailing comment):
+# a tag or branch is mutable, and a re-pointed ref between review and run is exactly the supply-chain
+# hole this workflow must not have.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# Needed to create the Release and upload its assets.
+permissions:
+  contents: write
+
+# One release per tag, never cancelled midway: a killed run would leave a half-built installer and
+# a partially uploaded Release behind.
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-installer:
+    name: Build and publish the Windows installer
+    runs-on: windows-latest
+    # Rust + PyInstaller + NSIS on a cold cache: measured locally at well over half an hour.
+    timeout-minutes: 90
+
+    steps:
+      # No step after this one needs the git credential, so it is not persisted into .git/config.
+      - name: Check out the tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # A rebuilt tag would silently replace the bytes people already downloaded, so this refuses.
+      # It runs first, before the ~1 h build: there is no point building an installer that must not
+      # be published, and a duplicate tag is the cheapest thing to detect.
+      #
+      # Fail closed: only a parsed HTTP 404 means "no release yet". A transient API error, a
+      # secondary rate limit or a dead network is *unknown*, never absence — publish would then
+      # replace the live assets without a word. `$ErrorActionPreference` is deliberately left at its
+      # default for the mirror-image reason: a native command that writes to stderr must not
+      # terminate the script before the status is parsed. `$LASTEXITCODE` and the parsed status
+      # decide, nothing else.
+      #
+      # Known recurrence: if the publish step fails mid-upload, a *partial* Release exists. A re-run
+      # then aborts here — correctly, because those assets are not this build. Recovery is manual on
+      # purpose: `gh release delete <tag> --cleanup-tag`, then re-run. Deleting a Release is never
+      # automated; refusing is the contract.
+      #
+      # Tag and repository arrive through the environment, never as an inline `${{ … }}`: inside
+      # script text `${` is brace-expansion to a parser that sees the file unsubstituted ("Use
+      # `${` instead of `$` in variable names"), so the body would not parse on its own.
+      - name: Refuse to overwrite an existing release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:TAG
+          # --include keeps the status line, --silent drops the JSON body: the status is the answer.
+          $response = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --include --silent 2>$null
+          $http = $response | Select-String -Pattern '^HTTP/\S+\s+(\d{3})' | Select-Object -First 1
+          if ($null -eq $http) {
+            throw "could not check for an existing release for '$tag': gh api returned no HTTP status (exit $LASTEXITCODE) - refusing to publish rather than guessing"
+          }
+          $status = [int]$http.Matches[0].Groups[1].Value
+          if ($status -eq 200) {
+            throw "a GitHub Release for '$tag' already exists. Delete it first if this tag is meant to be re-released: gh release delete '$tag' --cleanup-tag"
+          }
+          if ($status -ne 404) {
+            throw "could not check for an existing release for '$tag': HTTP $status - refusing to publish rather than guessing"
+          }
+          Write-Output "no existing release for '$tag' (HTTP 404, confirmed), continuing"
+
+      # The tripwire: the tag is what a person reads on the Release page, so it must be the version
+      # every manifest carries. Resolved once here and passed on as outputs, so no later step
+      # re-derives (or re-guesses) the setup filename.
+      #
+      # Every throw below is a single line on purpose: PowerShell does not continue an expression
+      # across a newline placed *before* a binary operator, and the parse error would abort the
+      # whole step (nothing would ever be published). `>> $env:GITHUB_OUTPUT` assumes `shell: pwsh`
+      # (PowerShell 7 appends UTF-8; Windows PowerShell 5.1 writes UTF-16 and the runner could not
+      # read the outputs), so every step that writes an output declares it.
+      - name: Verify the tag matches the app version
+        id: version
+        shell: pwsh
+        # Tag arrives via `TAG` (below) so no GitHub context lands inside the script text; it stays valid PowerShell.
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "tag '$tag' is not a release tag of the form vMAJOR.MINOR.PATCH"
+          }
+          $version = $Matches[1]
+
+          # A version bump that misses one manifest ships an installer whose name contradicts the app
+          # inside it, so all three that carry the version are compared here: the two JSON files are
+          # parsed, and `core/pyproject.toml` is TOML, so its one `version = "..."` line is read by
+          # pattern rather than pulled in by a parser.
+          $conf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
+          $toml = Get-Content -LiteralPath 'core/pyproject.toml' -Raw
+          $pyVersion = [regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+
+          $mismatches = @()
+          if ($version -ne $conf.version) { $mismatches += "src-tauri/tauri.conf.json says $($conf.version)" }
+          if ($version -ne $pkg.version) { $mismatches += "package.json says $($pkg.version)" }
+          if ($version -ne $pyVersion) { $mismatches += "core/pyproject.toml says '$pyVersion'" }
+          if ($mismatches.Count -gt 0) {
+            throw "tag '$tag' says $version but $($mismatches -join '; '); bump the version in src-tauri/tauri.conf.json, package.json and core/pyproject.toml first"
+          }
+
+          # The bundler names the artifact from productName + version + arch. Both come from the
+          # file just parsed, never from a literal: a rename in tauri.conf.json moves the installer
+          # and this path together, and the resolved name is used instead of a glob so a stale or
+          # renamed file cannot slip into the zip.
+          $setupName = '{0}_{1}_x64-setup.exe' -f $conf.productName, $version
+
+          Write-Output "releasing $($conf.productName) $version"
+          Write-Output "expected installer: $setupName"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "product_name=$($conf.productName)" >> $env:GITHUB_OUTPUT
+          "setup_name=$setupName" >> $env:GITHUB_OUTPUT
+
+      # pnpm 12 is the tool that wrote pnpm-lock.yaml (README "Run it from source" records 12.4.2);
+      # the major is pinned rather than the exact patch so a run does not die on an unpublished
+      # version.
+      - name: Install pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - name: Install Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # The toolchain is declared as `toolchain: stable` rather than inferred from the ref: the action
+      # is pinned to a commit SHA, and a SHA cannot name a toolchain, so the input has to carry it.
+      # Re-pointing the pin at another commit then cannot change what the installer is built with.
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable branch head
+        with:
+          toolchain: stable
+
+      # Cache src-tauri/target across runs; a cold Rust + Tauri build dominates the job.
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri -> target
+          key: release-nsis
+
+      # core/.python-version pins 3.13 and core/pyproject.toml requires >=3.13,<3.14: PyInstaller
+      # freezes the sidecar on exactly that interpreter, so CI installs exactly that interpreter.
+      - name: Install Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+
+      # scripts/build-sidecar.ps1 runs `uv run pyinstaller allice-core.spec` from core/ and fails
+      # by name when uv is missing, so uv itself is a build prerequisite. The local snapshot
+      # records uv 0.13.1; CI tracks the latest release of that tool instead of pinning a patch
+      # that may not be published yet.
+      - name: Install uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: core/uv.lock
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Freezes the onedir sidecar tree the bundler copies into $RESOURCE/sidecar/. The script
+      # verifies the files the voice/automation stack loads at run time and asserts the CUDA
+      # payload absent, so a broken freeze fails here instead of shipping inside the installer.
+      - name: Freeze the Python sidecar
+        env:
+          UV_PYTHON: '3.13'
+        run: pnpm sidecar:build
+
+      # `pnpm tauri build` runs beforeBuildCommand (`pnpm build` = typecheck + vite) itself, then
+      # bundles the only target tauri.conf.json declares (`bundle.targets: ["nsis"]`). Tauri
+      # downloads and drives NSIS on the runner; WebView2 is embedded through
+      # `webviewInstallMode: embedBootstrapper`, so no separate WebView2 step is needed.
+      - name: Build the NSIS installer
+        run: pnpm tauri build
+
+      # Packaging happens in the runner's temp dir, never in the checkout: the repository has no
+      # business holding build output, and `release/` is git-ignored anyway.
+      - name: Package the installer
+        id: package
+        shell: pwsh
+        env:
+          PRODUCT_NAME: ${{ steps.version.outputs.product_name }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          SETUP_NAME: ${{ steps.version.outputs.setup_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = Join-Path 'src-tauri/target/release/bundle/nsis' $env:SETUP_NAME
+          if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
+            throw "the bundler did not produce $env:SETUP_NAME in src-tauri/target/release/bundle/nsis - check the version guard and the 'Build the NSIS installer' output above"
+          }
+
+          $assets = Join-Path $env:RUNNER_TEMP 'release-assets'
+          New-Item -ItemType Directory -Path $assets -Force | Out-Null
+
+          $zipName = '{0}_{1}_x64-setup.zip' -f $env:PRODUCT_NAME, $env:APP_VERSION
+          $zip = Join-Path $assets $zipName
+          Compress-Archive -Path $setup -DestinationPath $zip -CompressionLevel Optimal -Force
+
+          $sha = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = Join-Path $assets 'SHA256SUMS.txt'
+          "$sha  $env:SETUP_NAME" | Set-Content -LiteralPath $sums -Encoding utf8NoBOM
+
+          Write-Output "setup:  $env:SETUP_NAME"
+          Write-Output "sha256: $sha"
+          Write-Output "zip:    $zip"
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "sums=$sums" >> $env:GITHUB_OUTPUT
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+
+      # Keeps a finished build when the publish step fails (bad token, rate limit, partial upload): the
+      # runner's temp dir dies with the job, and a re-run should not need another hour of Rust.
+      - name: Keep the packaged assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: allice-${{ steps.version.outputs.version }}-x64
+          path: ${{ runner.temp }}/release-assets
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish the GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          # No generate_release_notes: GitHub ignores it whenever an explicit body is supplied, and
+          # the body below is what documents the installer/payload split.
+          name: ${{ steps.version.outputs.product_name }} ${{ steps.version.outputs.version }}
+          fail_on_unmatched_files: true
+          # SHA256 is in the body as well as in SHA256SUMS.txt: a person can check the setup they
+          # just downloaded without unpacking anything.
+          body: |
+            Windows x64 installer for ${{ steps.version.outputs.product_name }} ${{ steps.version.outputs.version }}.
+
+            - `${{ steps.version.outputs.setup_name }}` — the installer.
+            - `${{ steps.package.outputs.zip_name }}` — the same installer, zipped.
+            - `SHA256SUMS.txt` — checksum of the installer.
+
+            SHA256 of the installer:
+
+            ```
+            ${{ steps.package.outputs.sha256 }}  ${{ steps.version.outputs.setup_name }}
+            ```
+
+            The GPU payload (~2.47 GB of CUDA libraries) is not part of this download and is not
+            fetched by the setup: with no `payload/` folder beside the setup the finish page reports
+            GPU acceleration unavailable. The installed app can install the payload later
+            (Settings > Voice); until then voice runs on the CPU with a `(CPU fallback: degraded)`
+            detail.
+          files: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.setup }}
+            ${{ steps.package.outputs.sums }}

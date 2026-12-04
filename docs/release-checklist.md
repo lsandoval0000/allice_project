@@ -1,4 +1,43 @@
-# Release checklist — `Allice` 0.1.0 (first release)
+# Release checklist — `Allice`
+
+- **Current version (live tree):** `0.1.1` — carried by `package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/tauri.conf.json` and `core/pyproject.toml`, tagged `v0.1.1` on `a4911ef`. Cutting a
+  release is a tag push today (§0).
+- **Executed run recorded below:** `0.1.0`, the first release (2026-10-30). Its numbers, artifacts and
+  evidence are that run's, kept as measured.
+
+## 0. Automated release — pushing a `v*` tag
+
+`.github/workflows/release.yml` (GitHub Actions, `windows-latest`) replaces the manual build-and-stage
+half of this checklist for 0.1.1 and later. A merge to `main` publishes nothing.
+
+1. **Duplicate-release refusal first** — `gh api …/releases/tags/<tag>`: only a parsed `HTTP 404`
+   continues; `200`, an unparsed response or any other status stops the run *before* the ~1 h build,
+   because a second publish would silently replace the bytes people already downloaded. Recovery from
+   a Release left partially uploaded by a failed publish is manual: `gh release delete <tag>
+   --cleanup-tag`, then re-run.
+2. **Version guard** — the automated form of §1: the tag's version must equal
+   `src-tauri/tauri.conf.json`, `package.json` and `core/pyproject.toml` (`src-tauri/Cargo.toml` is
+   not read by this check).
+3. **Build** — `pnpm install --frozen-lockfile` → `pnpm sidecar:build` → `pnpm tauri build`: §4's two
+   commands without `release:stage`, which needs `core/dist-payload/<version>/manifest.json` and is
+   therefore never run in CI.
+4. **Package** — the bundler's `Allice_<version>_x64-setup.exe`, resolved by name from
+   `src-tauri/target/release/bundle/nsis/` (never globbed), its lowercase SHA-256 in `SHA256SUMS.txt`,
+   and the same exe zipped; the three files are also uploaded as a 7-day workflow artifact so a failed
+   publish does not discard the build.
+5. **Publish** — a GitHub Release `<productName> <version>` with the exe, the zip and `SHA256SUMS.txt`,
+   the SHA-256 in the body, every action pinned to a full commit SHA. The GPU payload is **not**
+   attached: `makensis` cannot carry it, and with no `payload/` folder beside the setup the finish page
+   offers no GPU step — the installed app fetches it later.
+
+What stays manual, and is what the record below covers: §2 (dependency pass), §3 (gates), §5–§8 (the
+install / chat / voice / diagnostics walk on the installed build) and §10 (cleanup). The workflow
+publishes an installer; it runs no tests.
+
+---
+
+## The executed 0.1.0 run (first release)
 
 Owner: tester (SP-8 node 6.3). This file **is** the artefact: it is the checklist that was executed,
 with the evidence for every step pasted into its own slot. Every number below was produced by this
@@ -6,7 +45,8 @@ run on the final tree at `D:\Desarrollo\Repos\allice_project` on 2026-10-30, loc
 Pacific (UTC−5). Where a step is not green, it says so and the ship line is answered accordingly.
 
 - **Release version:** `0.1.0` — the first release; the product already carries it, so this run
-  **verified** the three manifests agree and did not bump anything (the brief's version decision).
+  **verified** the three manifests agree and did not bump anything (the brief's version decision). The
+  live tree is `0.1.1` today; see §0.
 - **Operator:** SP-8 node 6.3 tester agent (DeepSeek V4.1 Flash), unattended session.
 - **Machine:** Windows 10 Pro 10.0.19045 · Ryzen 5 3400G / RTX 3060 · mic `MME::Microphone (2- GENERAL WEBCAM)`.
 - **Working tree:** `main` at `0d37bee` **plus the uncommitted SP-8 branch** (107 changed entries, 75
@@ -31,6 +71,19 @@ src-tauri/tauri.conf.json:4  "version": "0.1.0"
 - `/health` from the installed sidecar reports `"version": "0.1.0"`; the Diagnostics page draws
   `allice-core 0.1.0 · pid 9168 · port 50196` (step 8).
 
+**The live tree today (`0.1.1`)** — the same consistency check, plus the file the automated guard in §0
+also reads:
+
+```text
+package.json:3               "version": "0.1.1"
+src-tauri/Cargo.toml:3       version = "0.1.1"
+src-tauri/tauri.conf.json:4  "version": "0.1.1"
+core/pyproject.toml:3        version = "0.1.1"
+```
+
+All four agree, and `v0.1.1` is tagged on `a4911ef`. The workflow's guard compares the first, third and
+fourth of these (`Cargo.toml` is not read); this manual step stays the only place all four are listed.
+
 ## 2. Dependency pass closed (branch 7) — PASS, by record
 
 Quoted from `.aiw/research/dependency-map-2026-10.md` and
@@ -40,7 +93,7 @@ Quoted from `.aiw/research/dependency-map-2026-10.md` and
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Counts (map §1)                      | `uv.lock` **119** `[[package]]` blocks (117 names, 108 installed), `Cargo.lock` **508** crates, `package.json` **5 runtime + 7 dev**, `pnpm-lock.yaml` 129 entries, `core/.python-version` **3.13**                                                                                                                                                                                                                                                                   |
 | Do-not-bump list (map §9)            | `@jannchie/pixi-live2d-display` 1.4.0, `pixi.js` 8.22.0, the `tauri` 2.x family, `windows-sys` 0.61.2, `onnxruntime-gpu` 1.26.0 (`<1.27`), the cu12 pair, `pydantic-ai-slim ==2.61.0`, the `exclude-dependencies` guard, Python 3.13 — all unchanged                                                                                                                                                                                                                  |
-| Net armed, still **no CI** (map §14) | `.github/dependabot.yml` (3 `updates:` entries: npm `/`, cargo `/src-tauri`, uv `/core`), `SECURITY.md`, `CODEOWNERS`; `.github/workflows/` **does not exist** (`Test-Path` → False), so every bump's evidence is a pasted transcript, never a PR check                                                                                                                                                                                                               |
+| Net armed, still **no test CI** (map §14) | `.github/dependabot.yml` (3 `updates:` entries: npm `/`, cargo `/src-tauri`, uv `/core`), `SECURITY.md`, `CODEOWNERS`; `.github/workflows/` **did not exist** when this was measured (`Test-Path` → False), so every bump's evidence is a pasted transcript, never a PR check — **still true after §0**: `.github/workflows/release.yml` exists now, but it runs no test or lint, only a tagged build and publish                                                                                                                                                                                                               |
 | Batches landed (map §15/§16)         | `a8875fa` cargo leaves, `e663449` cargo runtime, `6aee636` uv dev, `e69169c` uv runtime, `0d37bee` uv native; §15 records batches 1–2 **held** at the 7-day release-age window and the `tauri` 2.x lockstep, §16 records the four `uv` commits and the native hold table                                                                                                                                                                                              |
 | Alerts (alerts §6, sign-off)         | **28 rows**: **1 open** (the GitHub moderate advisory, not identifiable from the tree), **5 unreachable** (`glib` 0.18.5 moderate; `proc-macro-error`, `zbus_names`, `zvariant`, `zvariant_derive` unmaintained — all cross-platform-only, `cargo tree -i` prints nothing for the host target), **5 held** (`@biomejs/biome` 2.6.4, `@types/node` 26.6.6, `tauri-plugin-single-instance` 2.5.5, `rustix`, `wasm-bindgen-futures`, each with its gate), **17 patched** |
 
