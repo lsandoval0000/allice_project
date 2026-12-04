@@ -700,6 +700,20 @@ def test_the_models_signature_is_stable_while_nothing_changes(tmp_path: Path) ->
     assert first.stt == stt
 
 
+def test_the_assets_signature_follows_an_in_place_repair(tmp_path: Path) -> None:
+    """A redownload rewrites the same paths: the signature must notice, or loads never retry."""
+    weights = tmp_path / "models" / STT_DIRNAME / "medium"
+    weights.mkdir(parents=True)
+    (weights / "model.bin").write_bytes(b"old weights")
+    # The signature is computed lazily from the paths, so capture it *before* the rewrite.
+    before = VoiceAssets(vad=None, missing=(), stt=weights).signature
+
+    (weights / "model.bin").write_bytes(b"new weights, redownloaded")
+
+    after = VoiceAssets(vad=None, missing=(), stt=weights).signature
+    assert before != after, "an in-place repair must re-trigger the model load"
+
+
 # --------------------------------------------------------------------------- transcribe policy
 
 

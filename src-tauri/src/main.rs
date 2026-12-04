@@ -158,6 +158,12 @@ fn main() {
 /// `api.prevent_close()` keeps the window alive, so the app never reaches the "all windows
 /// closed" exit path. Quitting goes through the tray's Quit item (`AppHandle::exit`).
 fn on_window_event(window: &Window, event: &WindowEvent) {
+    // The overlay's drag has no "button up" the shell can observe, so movement is the drag
+    // signal: the drag worker and the frame watcher both read it.
+    if matches!(event, WindowEvent::Moved(_)) && window.label() == windows::OVERLAY_LABEL {
+        windows::note_overlay_moved();
+        return;
+    }
     let WindowEvent::CloseRequested { api, .. } = event else {
         return;
     };
@@ -303,5 +309,26 @@ mod tests {
         );
         // The chat's own hide-to-tray branch is below it and unchanged.
         assert!(rest.contains("api.prevent_close()"));
+    }
+
+    /// The overlay's drag has no "button up" the shell can observe — a click-through window never
+    /// receives one, and the WebView's drag region goes straight to the OS move loop — so window
+    /// movement is the drag signal: `Moved` on the overlay must reach the drag worker and the
+    /// frame watcher (`windows::note_overlay_moved`).
+    #[test]
+    fn overlay_movement_reaches_the_drag_and_frame_watchers() {
+        let source = include_str!("main.rs");
+        let moved = source
+            .find(concat!("WindowEvent::", "Moved(_)"))
+            .expect("on_window_event must observe overlay movement");
+        let rest = &source[moved..];
+        assert!(
+            rest.contains(concat!("windows::note_overlay_", "moved()")),
+            "movement must be recorded for the drag worker and the frame watcher"
+        );
+        assert!(
+            rest.contains(concat!("window.label() == windows::", "OVERLAY_LABEL")),
+            "only the overlay's movement is the drag signal"
+        );
     }
 }

@@ -167,15 +167,15 @@ Allice.exe (Tauri 2 shell, Rust)                    src-tauri/
 The rail is `TABS` in `src/pages/settings/shell.ts`; every tab is functional. All controls write
 immediately (no Save button) and roll back with an error toast when the write fails.
 
-| Tab             | What it does                                                                                                                                                                                                                                  |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Models**      | Three per-modality pickers (chat, vision, utility) over the active catalog, plus catalog sync and auto-sync. A stale selection stays visible and labelled.                                                                                    |
-| **Voice**       | Voice on/off, trigger mode, the push-to-talk binding, input/output device pickers, the Kokoro voice, **Prepare speech** (whisper + Kokoro download) and **Add GPU acceleration** (the CUDA payload).                                          |
-| **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                             |
-| **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                    |
-| **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                 |
-| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                   |
-| **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**. |
+| Tab             | What it does                                                                                                                                                                                                                                        |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Models**      | Three per-modality pickers (chat, vision, utility) over the active catalog, plus catalog sync and auto-sync. A stale selection stays visible and labelled.                                                                                          |
+| **Voice**       | Voice on/off, trigger mode, the push-to-talk binding, input/output device pickers, the Kokoro voice, **Prepare speech** (whisper + Kokoro download), **Redownload speech** (the same with `force`) and **Add GPU acceleration** (the CUDA payload). |
+| **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                                   |
+| **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                          |
+| **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                       |
+| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                         |
+| **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**.       |
 
 The footer shows the resolved `settings.json` path and whether it is writable, plus **Run setup
 again**.
@@ -262,7 +262,11 @@ The shell also emits two of its own events: `allice://sidecar-state`
   word** — the name is never a trigger, and no shipped string claims one.
 - **Weights:** **Prepare speech** posts `POST /voice/prefetch` with the `whisper` and `kokoro`
   families and writes them under `%APPDATA%\Allice\models`. Nothing downloads automatically at boot
-  or on a settings change.
+  or on a settings change. **Redownload speech** posts the same families with `force: true` — the
+  repair switch an installed app has, since it ships no uv and no Python for the CLI's `--force`.
+  A family the job has not reached yet reports `queued` (not `idle`), a zero-byte or truncated
+  weights file reads as missing rather than installed, and a forced rewrite is picked up by the
+  running voice loop through the assets signature (no relaunch needed for the speech side).
 - **GPU:** **Add GPU acceleration** installs the CUDA payload into
   `%APPDATA%\Allice\payload\cuda\<version>` and needs a relaunch. Without it, whisper runs
   `cpu/int8` and `/voice/status` says so — the detail is
@@ -285,6 +289,27 @@ parameter set for mood, lip sync and idle sway (`src/pages/overlay/`). The bundl
 (`src/pages/overlay/monitor-placement.ts`); the monitor is chosen in Settings → Avatar. There is no
 VRM model, no roaming between monitors, and no idle fade (`src/pages/overlay/avatar-config.ts`), and
 her position is never persisted — only the monitor, scale and opacity are.
+
+Lip sync rides `tts.rms` at ~20 Hz, one frame per played 50 ms block — **silence included**: the
+synthesis gaps between sentences meter as 0.0 frames, so the mouth's input clock never stalls
+mid-turn, and one late frame holds its last target until the 250 ms silence deadline instead of
+easing shut. A drag of the window (its HTML drag region or the tray's **Drag avatar**) ends on
+movement going quiet: the frame the OS repaints during the move loop is stripped once on the main
+thread, the tray's eight-second click-through restore waits for the drag to end rather than
+flipping the cursor flags mid-move, and inside the webview the composite is re-presented
+(`composite-restore.ts`: pixi's transparent background, the raw GL clear colour and one forced
+render, on `Moved` settling and on a restored WebGL context) — the repair for the solid box a
+move loop can leave behind her while she keeps drawing. The last artifact layer was the overlay's
+own geometry: with Tauri's `shadow` flag on (its default), tao's `WM_NCCALCSIZE` insets the
+client by the DWM frame margins and leaves an 8 px rim around the webview that no repair layer
+covers — the OS move loop repaints that rim opaque, and it survives every style and composite fix
+(measured with `scripts/overlay-border-probe.ps1`: window rect 376x528 against webview content
+360x520). The overlay is built `shadow(false)`, so tao returns the true borderless result
+(client == window) and the rim does not exist to be painted. One ghost remained: tao rewrites
+both style words on every flag change and not every rewrite has a strip behind it, which is the
+"sometimes a title bar appears" band — the overlay's move watcher therefore doubles as a caption
+watchdog, reading the live style words every 50 ms tick and stripping whatever caption bits
+returned, so the band clears itself instead of waiting for the next drag.
 
 ### Memory
 
@@ -344,10 +369,21 @@ variant. Turning the switch off produces a refusal with a reason, not a silent f
 
 ### Tray and windows
 
-Menu, in order: **Open chat · Show chat (check item) · Listening (check item) · Show avatar ·
-Drag avatar · Settings · Quit** (`src-tauri/src/tray.rs`). The icon reflects the shell's own state —
+Menu, in order: **Show chat (check item) · Listening (check item) · Show avatar (check item) ·
+Drag avatar (check item) · Settings · Quit** (`src-tauri/src/tray.rs`) — one chat item, not two:
+"Open chat" was removed because it answered the same click with the same visible result half the
+time, and the tray icon's **left click** is what brings the chat window to the front
+(`TrayAction::OpenChat`, dispatched directly, no menu id). The icon reflects the shell's own state —
 idle, listening, thinking, speaking, confirmation-pending — and the camera variant outranks all of
-them while the camera is held, restoring the current shell state afterwards.
+them while the camera is held, restoring the current shell state afterwards. **Show chat** treats a
+_minimized_ window as hidden (`IsWindowVisible` stays true while minimized, so the toggle and its
+poll both check `is_minimized`). **Show avatar** mirrors the real overlay window (a half-second
+poll; a window that does not exist yet reads as unchecked). **Drag avatar** reveals a hidden overlay
+and creates a missing one instead of arming invisibly, is a true toggle — its tick mirrors the
+armed state (a poll clears it when the eight-second window ends on its own), and a second click
+disarms it at once, waiting for the movement to go quiet so the cursor flags are never flipped
+mid-move. **Listening** drops a second click while one toggle decision is in flight, so a double
+click cannot start two turns.
 
 Window labels are contractual: `chat` (declared in `tauri.conf.json`), and `settings`, `overlay`,
 `confirm`, `wizard` created on demand. The Diagnostics tab's **Start Allice when I sign in** writes

@@ -8,15 +8,18 @@
 //! check mark whose state follows `GET /voice/status` once per second — the menu cannot know the
 //! loop's state on its own, and guessing would make the tick lie.
 //!
-//! The *Show chat* item is the chat window's visibility switch. It is a check item whose state is
-//! polled from the real window every half second — the same mechanism, for the same reason, as
-//! *Listening*: closing the window with its own × hides it to the tray without telling the menu,
-//! so a hard-coded tick would lie. "Open chat" stays the bring-to-front action (and the tray
-//! icon's left click): one item owns visibility, the other owns focus.
+//! The *Show chat* item is the chat window's visibility switch, and the menu's **only** chat
+//! item: "Open chat" was removed as a menu entry because the two answered the same click with
+//! the same visible result half the time. The tick is polled from the real window every half
+//! second — the same mechanism, for the same reason, as *Listening*: closing the window with
+//! its own × hides it to the tray without telling the menu, so a hard-coded tick would lie.
+//! Bringing the chat to **front** is the tray icon's left click (`TrayAction::OpenChat`,
+//! dispatched directly, never through the menu id routing).
 //!
-//! The two *avatar* items belong to the overlay window: "Show avatar" flips its visibility (it
-//! exists on demand, so the first use creates it), and "Drag avatar" lends the mouse to the
-//! click-through window for a few seconds so it can be moved.
+//! The two *avatar* items are both check items owned by the same polling discipline: "Show
+//! avatar" mirrors the overlay's real visibility (the window exists on demand, so the first
+//! use creates it), and "Drag avatar" is a *mode* the shell owns end to end — lifted by the
+//! first click, ended by the timer or by a second click that disarms it.
 //!
 //! The tray **icon** reports what the shell is doing, in one place, because it is the only surface
 //! that is visible while the chat window is hidden. There are five states and one rule of
@@ -188,7 +191,10 @@ impl Default for IconState {
 static ICONS: Mutex<IconState> = Mutex::new(IconState::BUILT);
 
 /// Menu item ids. Doubles as the routing table for [`action_for_menu_id`].
-pub const MENU_OPEN_CHAT: &str = "open_chat";
+///
+/// `open_chat` is gone as an id: the menu keeps one chat item ("Show chat"), and bringing
+/// the chat to front is the tray icon's left click, which dispatches [`TrayAction::OpenChat`]
+/// directly and never goes through the id routing.
 pub const MENU_TOGGLE_CHAT: &str = "toggle_chat";
 pub const MENU_LISTEN: &str = "listen";
 pub const MENU_TOGGLE_AVATAR: &str = "toggle_avatar";
@@ -223,7 +229,6 @@ pub enum TrayAction {
 /// Maps a menu event id to the action it triggers.
 pub fn action_for_menu_id(id: &str) -> TrayAction {
     match id {
-        MENU_OPEN_CHAT => TrayAction::OpenChat,
         MENU_TOGGLE_CHAT => TrayAction::ToggleChat,
         MENU_LISTEN => TrayAction::ToggleListen,
         MENU_TOGGLE_AVATAR => TrayAction::ToggleAvatar,
@@ -239,28 +244,44 @@ pub fn action_for_menu_id(id: &str) -> TrayAction {
 /// The returned handle is dropped on purpose: `TrayIconBuilder::build` registers a clone in
 /// the app's resource table, which keeps the icon alive for the process lifetime.
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
-    let open_chat = MenuItem::with_id(app, MENU_OPEN_CHAT, "Open chat", true, None::<&str>)?;
     // Checked at build time because the chat window declared in `tauri.conf.json` is visible when
     // `init` runs; the poll owns the state from then on.
     let toggle_chat =
         CheckMenuItem::with_id(app, MENU_TOGGLE_CHAT, "Show chat", true, true, None::<&str>)?;
-    // Unchecked at build time: the first poll below sets the real state, and a hard-coded
-    // "checked" would claim a turn that is not running.
+    // Unchecked at build time: the poll below sets the real state, and a hard-coded
+    // "checked" would claim a drag window that is not armed.
     let listen = CheckMenuItem::with_id(app, MENU_LISTEN, "Listening", true, false, None::<&str>)?;
-    // Plain items, not check items: "Drag avatar" is a momentary mode that ends on its own, and
-    // "Show avatar" mirrors window visibility, which the user changes by other means too — a
-    // check mark would be a second state that can drift from the real one.
-    let toggle_avatar =
-        MenuItem::with_id(app, MENU_TOGGLE_AVATAR, "Show avatar", true, None::<&str>)?;
-    let drag_avatar = MenuItem::with_id(app, MENU_DRAG_AVATAR, "Drag avatar", true, None::<&str>)?;
+    // Unchecked at build time: the overlay does not exist yet, so the truth is "not shown".
+    // The tick mirrors the real window via the poll below — the same mechanism as "Show
+    // chat", for the same reason: the overlay is created on demand, so the mark is read
+    // from the window, never remembered.
+    let toggle_avatar = CheckMenuItem::with_id(
+        app,
+        MENU_TOGGLE_AVATAR,
+        "Show avatar",
+        true,
+        false,
+        None::<&str>,
+    )?;
+    let drag_avatar = CheckMenuItem::with_id(
+        app,
+        MENU_DRAG_AVATAR,
+        "Drag avatar",
+        true,
+        false,
+        None::<&str>,
+    )?;
     let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, MENU_QUIT, "Quit", true, None::<&str>)?;
+    // One chat item, not two: "Open chat" and "Show chat" answered the same click with the
+    // same visible result half the time, which read as a duplicate entry. The menu's chat
+    // surface is "Show chat", the visibility switch; bringing the chat to front is the tray
+    // icon's left click (`TrayAction::OpenChat`, which no longer has a menu id).
     // Order is a design decision, pinned by `menu_items_are_in_the_documented_order`:
-    // Open chat · Show chat · Listening · Show avatar · Drag avatar · Settings · Quit.
+    // Show chat · Listening · Show avatar · Drag avatar · Settings · Quit.
     let menu = Menu::with_items(
         app,
         &[
-            &open_chat,
             &toggle_chat,
             &listen,
             &toggle_avatar,
@@ -292,8 +313,10 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     }
 
     // The caret watcher remembers the window the user last worked in; the avatar's tray actions
-    // need it because the tray menu itself moves the foreground onto its hidden window.
+    // need it because the tray menu itself moves the foreground onto its hidden window. The
+    // frame watcher owns the post-drag strip: a drag's frame artifact has no other owner.
     windows::watch_caret();
+    windows::watch_overlay_moves(app);
 
     builder.build(app)?;
     // The check marks mirror the real state, and the same poll puts the shell's own state on the
@@ -303,6 +326,8 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     // second, and a swap when the device is taken or released.
     triggers::watch_camera(app);
     watch_chat_visibility(app, toggle_chat.clone());
+    watch_drag_state(app, drag_avatar.clone());
+    watch_avatar_visibility(app, toggle_avatar.clone());
     Ok(())
 }
 
@@ -396,14 +421,44 @@ fn dispatch(app: &AppHandle, action: TrayAction) {
         // Never blocks the menu thread: the trigger reads and posts on its own worker.
         TrayAction::ToggleListen => triggers::toggle_listen(app),
         TrayAction::ToggleAvatar => report("show avatar", windows::toggle_overlay(app)),
-        // Returns at once; the eight-second restore runs on the drag worker.
-        TrayAction::DragAvatar => windows::begin_drag_mode(app),
+        // The tick mirrors the mode and the mode is armed only from here, so the decision
+        // reads the real state — not the menu mark, which the OS has already flipped.
+        TrayAction::DragAvatar => match drag_request(windows::drag_mode_active()) {
+            DragRequest::Arm => windows::begin_drag_mode(app),
+            DragRequest::Disarm => windows::end_drag_mode(app),
+        },
         TrayAction::ShowSettings => report("settings", windows::open_settings_window(app)),
         // Skips `CloseRequested`, so the hide-to-tray handler cannot swallow the exit.
         TrayAction::Quit => app.exit(0),
         TrayAction::Ignore => {}
     }
 }
+
+/// What a "Drag avatar" click means, decided from the real drag state.
+///
+/// Pure so the decision is testable without a running app: an armed mode disarms (the user
+/// ending the lift early), an idle one arms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragRequest {
+    /// No drag mode is armed: start one.
+    Arm,
+    /// One is running: end it now.
+    Disarm,
+}
+
+fn drag_request(mode_active: bool) -> DragRequest {
+    if mode_active {
+        DragRequest::Disarm
+    } else {
+        DragRequest::Arm
+    }
+}
+
+/// How often the Drag-avatar tick is reconciled with the real drag mode.
+const DRAG_STATE_POLL: Duration = Duration::from_millis(500);
+
+/// How often the Show-avatar tick is reconciled with the real overlay window.
+const AVATAR_VISIBILITY_POLL: Duration = Duration::from_millis(500);
 
 fn report(action: &str, result: tauri::Result<()>) {
     if let Err(error) = result {
@@ -423,6 +478,8 @@ const CHAT_VISIBILITY_POLL: Duration = Duration::from_millis(500);
 /// the user closed the window with its own × (which hides it to the tray), so a hard-coded tick
 /// would lie. A missing window reads as *visible* — that is the state `tauri.conf.json` starts in,
 /// and reporting "hidden" for a window that has not been created yet would be the opposite lie.
+/// A *minimized* window reads as hidden, for the same reason the toggle treats it as not-shown:
+/// `is_visible()` is `IsWindowVisible`, which stays true while minimized.
 fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -430,13 +487,22 @@ fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
         .spawn(move || loop {
             let visible = handle
                 .get_webview_window(windows::CHAT_LABEL)
-                .and_then(|window| window.is_visible().ok())
+                .map(|window| {
+                    window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+                })
                 .unwrap_or(true);
             // Menu handles may only be touched on the main thread.
             let item = item.clone();
             if let Err(error) = handle.run_on_main_thread(move || {
-                if let Err(error) = item.set_checked(visible) {
-                    eprintln!("allice: could not update the show-chat check mark: {error}");
+                // Skip when the mark already agrees: re-writing it every tick fights the OS's
+                // own click toggle for one paint, and the flicker reads as a broken menu.
+                match item.is_checked() {
+                    Ok(current) if current == visible => {}
+                    _ => {
+                        if let Err(error) = item.set_checked(visible) {
+                            eprintln!("allice: could not update the show-chat check mark: {error}");
+                        }
+                    }
                 }
             }) {
                 eprintln!(
@@ -450,13 +516,85 @@ fn watch_chat_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
     }
 }
 
+/// How often the Drag-avatar tick is reconciled with the real drag mode. The mode ends on its
+/// own after the eight-second window, without any menu event, so the mark the OS left on the
+/// last click would stay on after the mode is gone. Same shape as [`watch_chat_visibility`],
+/// for the same reason: the poll owns the mark; the click only owns the mode.
+fn watch_drag_state(app: &AppHandle, item: CheckMenuItem<Wry>) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("allice-drag-state".to_owned())
+        .spawn(move || loop {
+            let armed = windows::drag_mode_active();
+            // Menu handles may only be touched on the main thread.
+            let item = item.clone();
+            if let Err(error) = handle.run_on_main_thread(move || {
+                // Skip when the mark already agrees: re-writing it every tick fights the OS's
+                // own click toggle for one paint, and the flicker reads as a broken menu.
+                match item.is_checked() {
+                    Ok(current) if current == armed => {}
+                    _ => {
+                        if let Err(error) = item.set_checked(armed) {
+                            eprintln!("allice: could not update the drag-avatar mark: {error}");
+                        }
+                    }
+                }
+            }) {
+                eprintln!(
+                    "allice: could not reach the main thread for the drag-avatar mark: {error}"
+                );
+            }
+            thread::sleep(DRAG_STATE_POLL);
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the drag state poll: {error}");
+    }
+}
+
+/// Keeps the "Show avatar" tick on the real overlay window: the overlay is created on demand
+/// and hidden by its own paths (the toggle, the settings, a future close), none of which tell
+/// the menu. Same shape as [`watch_chat_visibility`], for the same reason: a window that is
+/// not running yet reads as unchecked, never as a remembered guess.
+fn watch_avatar_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
+    let handle = app.clone();
+    let spawned = thread::Builder::new()
+        .name("allice-avatar-visibility".to_owned())
+        .spawn(move || loop {
+            let visible = handle
+                .get_webview_window(windows::OVERLAY_LABEL)
+                .map(|window| window.is_visible().unwrap_or(false))
+                .unwrap_or(false);
+            // Menu handles may only be touched on the main thread.
+            let item = item.clone();
+            if let Err(error) = handle.run_on_main_thread(move || {
+                // Skip when the mark already agrees: re-writing it every tick fights the OS's
+                // own click toggle for one paint, and the flicker reads as a broken menu.
+                match item.is_checked() {
+                    Ok(current) if current == visible => {}
+                    _ => {
+                        if let Err(error) = item.set_checked(visible) {
+                            eprintln!("allice: could not update the show-avatar mark: {error}");
+                        }
+                    }
+                }
+            }) {
+                eprintln!(
+                    "allice: could not reach the main thread for the show-avatar mark: {error}"
+                );
+            }
+            thread::sleep(AVATAR_VISIBILITY_POLL);
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the avatar visibility poll: {error}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn menu_ids_route_to_their_actions() {
-        assert_eq!(action_for_menu_id(MENU_OPEN_CHAT), TrayAction::OpenChat);
         assert_eq!(action_for_menu_id(MENU_TOGGLE_CHAT), TrayAction::ToggleChat);
         assert_eq!(action_for_menu_id(MENU_LISTEN), TrayAction::ToggleListen);
         assert_eq!(
@@ -487,7 +625,6 @@ mod tests {
         let literal = &source[start..end];
 
         let expected = [
-            "&open_chat",
             "&toggle_chat",
             "&listen",
             "&toggle_avatar",
@@ -522,6 +659,108 @@ mod tests {
         );
         // ~1 s of tolerance in the acceptance, so a poll at most that slow is the contract.
         assert!(CHAT_VISIBILITY_POLL <= Duration::from_millis(1000));
+    }
+
+    /// "Drag avatar" must be a *check* item whose tick mirrors the real drag mode, and the
+    /// click must be a true toggle: arming when no drag mode is running, disarming when one
+    /// is. A plain item cannot show the mode, and an arm-only handler cannot end it.
+    #[test]
+    fn drag_avatar_is_a_check_item_toggled_from_the_real_state() {
+        let source = include_str!("tray.rs");
+        // `rustfmt` may wrap the builder call, so the assertion reads the whole statement
+        // rather than one contiguous literal.
+        let binding = source
+            .find("let drag_avatar")
+            .expect("the Drag avatar item is built in one place");
+        let statement = &source[binding..source.len().min(binding + 400)];
+        assert!(
+            statement.contains("CheckMenuItem::with_id") && statement.contains("MENU_DRAG_AVATAR"),
+            "Drag avatar must be built as a CheckMenuItem from MENU_DRAG_AVATAR"
+        );
+        assert!(
+            source.contains(concat!("watch_drag_state(app, ", "drag_avatar")),
+            "the Drag-avatar tick must be synced with the real drag mode"
+        );
+        assert!(
+            source.contains(concat!("windows::drag_mode_active", "()")),
+            "the arm/disarm decision must read the real drag state, not the menu mark"
+        );
+        // The mode ends on its own without a menu event; a tick slower than ~1 s would lie.
+        assert!(DRAG_STATE_POLL <= Duration::from_millis(1000));
+    }
+
+    /// The arm/disarm decision itself, pure: an armed mode disarms, an idle one arms.
+    #[test]
+    fn drag_avatar_clicks_arm_only_when_no_drag_mode_is_running() {
+        assert_eq!(drag_request(false), DragRequest::Arm);
+        assert_eq!(drag_request(true), DragRequest::Disarm);
+    }
+
+    /// One item per behaviour: "Open chat" and "Show chat" answered the same menu click
+    /// with the same visible result half the time, which reads as a duplicated entry. The
+    /// menu keeps one chat item — "Show chat", the visibility switch — and bringing the
+    /// chat to front stays the tray icon's left click.
+    #[test]
+    fn open_chat_is_not_a_menu_item() {
+        let source = include_str!("tray.rs");
+        assert!(
+            !source.contains(concat!("MenuItem::with_id(app, MENU_OPEN_", "CHAT")),
+            "Open chat must not be built as a menu item; the tray icon's left click owns it"
+        );
+        assert!(
+            source.contains(concat!("TrayAction::", "OpenChat")),
+            "the OpenChat action must stay routed for the tray icon's left click"
+        );
+    }
+
+    /// "Show avatar" must be a *check* item whose tick mirrors the real overlay visibility —
+    /// the same mechanism as Show chat and Listening, for the same reason: the overlay is
+    /// created on demand, so a plain item cannot tell the user whether the avatar is up.
+    #[test]
+    fn show_avatar_is_a_check_item_mirroring_the_overlay() {
+        let source = include_str!("tray.rs");
+        // `rustfmt` may wrap the builder call, so the assertion reads the whole statement.
+        let binding = source
+            .find("let toggle_avatar")
+            .expect("the Show avatar item is built in one place");
+        let statement = &source[binding..source.len().min(binding + 400)];
+        assert!(
+            statement.contains("CheckMenuItem::with_id")
+                && statement.contains("MENU_TOGGLE_AVATAR"),
+            "Show avatar must be built as a CheckMenuItem from MENU_TOGGLE_AVATAR"
+        );
+        assert!(
+            source.contains(concat!("watch_avatar_visibility(app, ", "toggle_avatar")),
+            "the Show-avatar tick must be polled from the real overlay window"
+        );
+        // The overlay can be shown by the settings and hidden by other means; a tick slower
+        // than ~1 s would lie.
+        assert!(AVATAR_VISIBILITY_POLL <= Duration::from_millis(1000));
+    }
+
+    /// The "Show chat" tick must not report a *minimized* window as shown: `IsWindowVisible`
+    /// stays true while minimized, so a poll that ignores the minimized state keeps the check
+    /// mark on while the window sits in the taskbar — and the toggle then hides it.
+    #[test]
+    fn the_show_chat_tick_treats_a_minimized_window_as_hidden() {
+        let source = include_str!("tray.rs");
+        let start = source
+            .find("fn watch_chat_visibility")
+            .expect("the poll exists");
+        let end = start + source[start..].find("\n}\n").expect("the poll ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("is_minimized", "()")),
+            "the visibility poll must consider the minimized state"
+        );
+    }
+
+    /// The overlay frame watcher (the post-drag strip) must start with the tray, or a drag's
+    /// frame artifact would never be cleaned up.
+    #[test]
+    fn the_overlay_frame_watcher_is_started_with_the_tray() {
+        let source = include_str!("tray.rs");
+        assert!(source.contains(concat!("windows::watch_overlay_", "moves(app)")));
     }
 
     #[test]

@@ -37,8 +37,12 @@ tauri-plugin-store = "2"
 # `decorations(false)` leaves behind on this tao version) — user32 calls only, no new crate.
 # Win32_System_Registry is the Diagnostics tab's sign-in entry (`diagnostics.rs`: the Run key read,
 # write and delete, plus the read-back that confirms a write) — advapi32 calls only, no new crate.
+# Win32_Graphics_Dwm is the same overlay pass's second half (`windows.rs`: strip_overlay_frame
+# disables DWM's non-client rendering, the thin border the style words alone cannot remove) —
+# dwmapi calls only, no new crate.
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
   "Win32_System_JobObjects",
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",

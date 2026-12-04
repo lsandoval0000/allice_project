@@ -278,6 +278,7 @@ const FAMILY_LABELS: Readonly<Record<PrefetchFamily, string>> = {
 
 const STATE_WORDS: Readonly<Record<PrefetchStatus["state"], string>> = {
   idle: "not installed",
+  queued: "waiting",
   running: "downloading",
   done: "ready",
   error: "failed",
@@ -286,9 +287,11 @@ const STATE_WORDS: Readonly<Record<PrefetchStatus["state"], string>> = {
 /**
  * One sentence describing the acquisition job, for the Model files card.
  *
- * The states are the sidecar's own (`idle|running|done|error`) and the restart line comes before
- * "done" because a finished GPU download still needs a relaunch — saying "ready" there would be
- * the one lie the card must not tell.
+ * The states are the sidecar's own (`idle|queued|running|done|error`) and the restart line comes
+ * before "done" because a finished GPU download still needs a relaunch — saying "ready" there
+ * would be the one lie the card must not tell. After the restart line, the disk wins over the
+ * job's own memory: a reinstall reads `idle` (the job never ran in this process) while the
+ * weights are already on disk, so the headline follows the speech families, not the job state.
  */
 export function prefetchLine(status: PrefetchStatus | null): string {
   if (status === null) {
@@ -305,7 +308,8 @@ export function prefetchLine(status: PrefetchStatus | null): string {
   if (status.restartRequired) {
     return `GPU acceleration is installed. ${GPU_RESTART_COPY}`;
   }
-  if (status.state === "done") {
+  const speechReady = status.families.whisper === "done" && status.families.kokoro === "done";
+  if (status.state === "done" || speechReady) {
     return "The model files are ready; voice needs no further download.";
   }
   return status.detail === null
@@ -717,6 +721,11 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     text: gpuControlLabel(),
     attrs: { type: "button", id: "voice-prefetch-cuda" },
   });
+  const redownloadSpeech = h("button", {
+    class: "button",
+    text: "Redownload speech",
+    attrs: { type: "button", id: "voice-prefetch-force" },
+  });
   const prefetchNote = h("p", {
     class: "hint",
     text: "Checking the model files…",
@@ -734,6 +743,7 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     const running = status?.state === "running";
     prepareSpeech.disabled = running;
     addGpu.disabled = running;
+    redownloadSpeech.disabled = running;
   };
   const pollPrefetch = (): void => {
     window.setTimeout(() => {
@@ -748,9 +758,12 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
       });
     }, PREFETCH_POLL_MS);
   };
-  const beginPrefetch = async (families: readonly PrefetchFamily[]): Promise<void> => {
+  const beginPrefetch = async (
+    families: readonly PrefetchFamily[],
+    force = false,
+  ): Promise<void> => {
     prefetchNote.textContent = "Starting the download…";
-    const result = await startPrefetch(families);
+    const result = await startPrefetch(families, {}, force);
     if (!result.ok) {
       prefetchNote.textContent = result.detail;
       return;
@@ -766,11 +779,14 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
   addGpu.addEventListener("click", () => {
     void beginPrefetch(PREFETCH_GPU_FAMILIES);
   });
+  redownloadSpeech.addEventListener("click", () => {
+    void beginPrefetch(PREFETCH_SPEECH_FAMILIES, true);
+  });
 
   const modelsCard = h("section", { class: "card" }, [
     h("h3", { class: "card__title", text: "Model files" }),
     h("p", { class: "hint", text: PREFETCH_HINT }),
-    h("div", { class: "row" }, [prepareSpeech, addGpu]),
+    h("div", { class: "row" }, [prepareSpeech, addGpu, redownloadSpeech]),
     prefetchNote,
     prefetchFamilies,
     h("p", {

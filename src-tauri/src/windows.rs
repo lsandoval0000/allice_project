@@ -6,10 +6,14 @@
 //! created after them, one at a time.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
@@ -168,6 +172,115 @@ const NON_USER_WINDOW_CLASSES: &[&str] = &[
 /// How long the tray's "Drag avatar" keeps the overlay clickable before click-through returns.
 const OVERLAY_DRAG_SECS: u64 = 8;
 
+/// How long the overlay must sit still before a drag counts as ended.
+const MOVE_QUIET_MS: u64 = 250;
+/// Longest the drag worker waits for a live drag to end before restoring click-through anyway.
+const DRAG_MOVE_GRACE_MS: u64 = 30_000;
+
+/// Milliseconds since process start when the overlay window last moved.
+///
+/// Two consumers read it: the drag worker refuses to restore click-through while movement is
+/// fresh (a restore mid-drag flips the cursor flags under the user's hand), and the frame
+/// watcher strips the non-client frame the OS repaints during a move loop once the movement
+/// goes quiet. Both are keyed on *movement*, because a drag has no "button up" the shell can
+/// observe — a click-through window never receives one, and the WebView's drag region goes
+/// straight to the OS move loop.
+static OVERLAY_MOVED_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether a movement still needs its post-drag frame strip.
+static OVERLAY_MOVE_STRIP_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Milliseconds since process start (the `Instant` the first caller captures).
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Records that the overlay window just moved (a drag in progress, or a programmatic move).
+///
+/// Called from the event loop thread by `main.rs`'s window-event handler.
+pub fn note_overlay_moved() {
+    OVERLAY_MOVED_AT_MS.store(monotonic_ms(), Ordering::SeqCst);
+    OVERLAY_MOVE_STRIP_PENDING.store(true, Ordering::SeqCst);
+}
+
+/// Whether the overlay has been still long enough that a drag counts as ended.
+///
+/// Pure so the one decision both drag consumers make is testable without a running app. A
+/// same-timestamp read is "just moved", not "settled".
+fn movement_settled(now_ms: u64, moved_at_ms: u64) -> bool {
+    now_ms.saturating_sub(moved_at_ms) >= MOVE_QUIET_MS
+}
+
+/// Strips the overlay frame after a drag ends.
+///
+/// tao rewrites both style words on every flag change and the OS repaints non-client edges
+/// during a move loop, so a drag can end with a 1 px frame and a shadow around the avatar that
+/// nothing else removes — the drag has no "button up" the shell could hook. This watcher owns
+/// that moment instead: when a movement has been recorded and then goes quiet, the strip runs
+/// once on the main thread. Idempotent and `SWP_NOACTIVATE`, so a strip on a programmatic move
+/// costs one style write.
+///
+/// One poll thread, started once with the tray (like [`watch_caret`]): a cheap flag check per
+/// tick, and the strip itself is marshalled to the main thread.
+pub fn watch_overlay_moves(app: &AppHandle) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-overlay-moves".to_owned())
+        .spawn(move || loop {
+            // Caption watchdog: tao's `apply_diff` rewrites both style words on every flag
+            // change (`set_visible`, `set_ignore_cursor_events`, ... — the measured family
+            // this module's strip exists for), and not every rewrite has a strip behind it.
+            // That is the "sometimes the top border where the window's name is appears" the
+            // user measured — a caption that came back with no drag to settle it. Reading the
+            // style words is one cheap call, so every tick strips whatever frame bits
+            // returned, whichever path re-added them.
+            if let Some(window) = handle.get_webview_window(OVERLAY_LABEL) {
+                if let Ok(hwnd) = window.hwnd() {
+                    let style = unsafe { GetWindowLongPtrW(hwnd.0, GWL_STYLE) } as u32;
+                    if style & OVERLAY_FRAME_BITS != 0 {
+                        // The strip is idempotent and marshalled, so a tick that races the
+                        // queue only costs one redundant `SWP_FRAMECHANGED`.
+                        let app = handle.clone();
+                        if let Err(error) = handle.run_on_main_thread(move || {
+                            if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+                                strip_overlay_frame(&window);
+                            }
+                        }) {
+                            eprintln!("allice: could not schedule the caption strip: {error}");
+                        }
+                    }
+                }
+            }
+            if OVERLAY_MOVE_STRIP_PENDING.load(Ordering::SeqCst) {
+                let now = monotonic_ms();
+                let moved_at = OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst);
+                if movement_settled(now, moved_at) {
+                    // Cleared before the strip runs: a move that begins while the strip is
+                    // queued re-arms the flag and gets its own turn.
+                    OVERLAY_MOVE_STRIP_PENDING.store(false, Ordering::SeqCst);
+                    let app = handle.clone();
+                    let task = handle.run_on_main_thread(move || {
+                        if let Some(window) = app.get_webview_window(OVERLAY_LABEL) {
+                            strip_overlay_frame(&window);
+                        }
+                    });
+                    if let Err(error) = task {
+                        eprintln!("allice: could not schedule the overlay frame strip: {error}");
+                        OVERLAY_MOVE_STRIP_PENDING.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+        });
+    if let Err(error) = spawned {
+        eprintln!("allice: could not start the overlay frame watcher: {error}");
+    }
+}
+
 /// Window-style bits that make the shell paint a non-client frame around the overlay.
 ///
 /// tao 0.37.2 builds both style words with `WindowState::to_window_styles`, which adds
@@ -210,6 +323,18 @@ pub static WIZARD_PENDING: AtomicBool = AtomicBool::new(false);
 /// window instead of leaving two timers to fight over the flag — and because the newest worker
 /// always runs its restore, the overlay can never be left permanently clickable.
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Whether "Drag avatar" is armed right now (the overlay is clickable and a restore is due).
+///
+/// The tray menu's tick mirrors this and its arm/disarm decision reads it, because the menu
+/// cannot observe the cursor flag itself — and the OS flips a check item's mark before the
+/// menu event is delivered, so the mark is never evidence.
+static DRAG_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Whether "Drag avatar" is armed right now — the tray menu's tick and its arm/disarm
+/// decision both read this.
+pub fn drag_mode_active() -> bool {
+    DRAG_ARMED.load(Ordering::SeqCst)
+}
 
 /// Starts the caret watcher described by [`CARET_HOLDER`]. Call once, from `tray::init`.
 ///
@@ -253,12 +378,17 @@ pub fn show_chat(app: &AppHandle) -> tauri::Result<()> {
 /// focuses *inside* that window is the page's business: the composer is not autofocused today, and
 /// that predates this action.)
 ///
+/// A *minimized* window counts as not-shown here, not as shown: `is_visible()` is
+/// `IsWindowVisible`, which stays true while a window is minimized, so without the `is_minimized`
+/// guard a click meant to bring the window back would hide it instead — the tray desync this
+/// guard exists for.
+///
 /// The `target != own` guard on the hide path is not defensive noise: the remembered caret holder
 /// can be the chat window itself — the user was typing in it before reaching for the tray — and
 /// `SetForegroundWindow` on a window that was just hidden only logs an error.
 pub fn toggle_chat(app: &AppHandle) -> tauri::Result<()> {
     match app.get_webview_window(CHAT_LABEL) {
-        Some(window) if window.is_visible()? => {
+        Some(window) if window.is_visible()? && !window.is_minimized().unwrap_or(false) => {
             window.hide()?;
             // The tray menu leaves the caret on its own hidden window (see [`CARET_HOLDER`]), so
             // the foreground is handed back even though nothing was shown.
@@ -626,6 +756,12 @@ pub fn toggle_overlay(app: &AppHandle) -> tauri::Result<()> {
 /// Tray "Drag avatar": accepts the mouse for [`OVERLAY_DRAG_SECS`], then restores click-through
 /// whether or not the user ever dragged.
 ///
+/// The action must be visible, not a silent arming: a *hidden* overlay would accept the mouse
+/// for eight seconds with nothing on screen to drag, and a *missing* one would be a dead menu
+/// item. So a hidden window goes through [`reveal_overlay`] first — the same show path as
+/// "Show avatar" — and a missing window is created (asynchronously: creation cannot also arm
+/// drag mode, the next click does).
+///
 /// The restore runs on a named worker thread so the menu callback returns immediately, and it is
 /// unconditional: a click-through window may never see the mouse-up that a drag-driven timer
 /// would wait for.
@@ -635,15 +771,30 @@ pub fn toggle_overlay(app: &AppHandle) -> tauri::Result<()> {
 /// from anywhere else) and what keeps the frame strip behind it.
 pub fn begin_drag_mode(app: &AppHandle) {
     let Some(window) = app.get_webview_window(OVERLAY_LABEL) else {
-        eprintln!("allice: drag mode needs the overlay window; open it first");
+        // Nothing to drag yet: create the avatar instead of failing silently. Creation is
+        // asynchronous, so this click does not also arm drag mode — the next one does.
+        if let Err(error) = open_overlay_window(app) {
+            eprintln!("allice: drag mode could not create the overlay: {error}");
+        }
         return;
     };
+    if !window.is_visible().unwrap_or(false) {
+        // Arming a hidden window would be an invisible click-through lift: show it first, with
+        // the same caret restoration and frame strip "Show avatar"'s reveal path applies.
+        if let Err(error) = reveal_overlay(app, &window, caret_target()) {
+            eprintln!("allice: drag mode could not show the overlay: {error}");
+            return;
+        }
+    }
     if let Err(error) = window.set_ignore_cursor_events(false) {
         // Nothing was disturbed — no token was taken, so an earlier worker (if any) still owns
         // the restore and this call must not cancel a drag that is still running.
         eprintln!("allice: could not make the overlay draggable: {error}");
         return;
     }
+    // Only a lift that succeeded armed anything: the earlier return paths leave the flag
+    // alone, so the tick and the disarm decision cannot claim a mode that never started.
+    DRAG_ARMED.store(true, Ordering::SeqCst);
     // The cursor flag is part of tao's style flag set, so lifting it rewrote both style words
     // and put the caption frame back. Drag mode is about to make the window visible and
     // clickable — exactly when a 1 px border would show up — so strip it again.
@@ -663,12 +814,60 @@ pub fn begin_drag_mode(app: &AppHandle) {
         .name("allice-overlay-drag".to_owned())
         .spawn(move || {
             std::thread::sleep(Duration::from_secs(OVERLAY_DRAG_SECS));
+            // The window may still be in the OS move loop under the user's hand: restoring
+            // click-through mid-drag flips the cursor flags during the drag. Wait for the
+            // movement to go quiet first, bounded so a stuck move loop cannot keep the overlay
+            // clickable indefinitely.
+            let deadline = monotonic_ms() + DRAG_MOVE_GRACE_MS;
+            while !movement_settled(monotonic_ms(), OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst))
+                && monotonic_ms() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+            }
             restore_click_through(&handle, generation);
         });
     if let Err(error) = spawned {
         // No worker will fire, and taking the token above released the previous one, so this
         // thread has to restore click-through itself or the overlay stays clickable forever.
         eprintln!("allice: could not start the overlay drag timer: {error}");
+        restore_click_through(app, generation);
+    }
+}
+
+/// Ends an armed "Drag avatar" mode now — the tray menu's second click, which disarms
+/// instead of restarting the eight-second window.
+///
+/// Takes a newer generation first, so the arming worker can no longer restore (its restore
+/// would fight this one over the flag), then restores click-through after the movement goes
+/// quiet — the same bounded wait [`begin_drag_mode`]'s worker uses, because the user may
+/// still be holding the window in the OS move loop when the menu click disarms it.
+pub fn end_drag_mode(app: &AppHandle) {
+    // A disarm click on an unarmed menu item is the OS flipping a tick with nothing behind it
+    // (the mode already ended on its own): the poll restores the mark, nothing else happens.
+    if !DRAG_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let generation = DRAG_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let handle = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("allice-overlay-drag-end".to_owned())
+        .spawn(move || {
+            // The window may still be in the OS move loop under the user's hand: restoring
+            // click-through mid-drag flips the cursor flags during the drag. Wait for the
+            // movement to go quiet first, bounded so a stuck move loop cannot keep the
+            // overlay clickable indefinitely.
+            let deadline = monotonic_ms() + DRAG_MOVE_GRACE_MS;
+            while !movement_settled(monotonic_ms(), OVERLAY_MOVED_AT_MS.load(Ordering::SeqCst))
+                && monotonic_ms() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(MOVE_QUIET_MS / 5));
+            }
+            restore_click_through(&handle, generation);
+        });
+    if let Err(error) = spawned {
+        // No worker will fire, so this thread has to restore click-through itself or the
+        // overlay stays clickable until the next "Drag avatar" cycle.
+        eprintln!("allice: could not start the overlay disarm worker: {error}");
         restore_click_through(app, generation);
     }
 }
@@ -690,6 +889,16 @@ fn create_or_focus_overlay(app: &AppHandle) -> tauri::Result<()> {
             .inner_size(width, height)
             .transparent(true)
             .decorations(false)
+            // The undecorated-shadow reserve is the drag border's surface. Tauri's `shadow`
+            // flag is on by default, and while it is set tao's `WM_NCCALCSIZE` handler insets
+            // the client by the DWM frame margins instead of returning the true borderless
+            // result — measured on the live window (probe: window rect 376x528 against webview
+            // content 360x520 at +8): an 8 px rim on the left/right/bottom that no Allice layer
+            // covers, which the OS move loop repaints opaque and which survives every style
+            // and composite repair. `shadow(false)` makes tao return `client == window`, so
+            // the rim ceases to exist. The shadow it gives up was around the whole invisible
+            // window rectangle anyway, never around her.
+            .shadow(false)
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -897,6 +1106,19 @@ fn strip_overlay_frame(window: &WebviewWindow) {
         let ex_style = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32) & !OVERLAY_EDGE_BITS;
         let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style as isize);
+        // The style words only stop the *shell* from painting a frame. DWM renders the
+        // non-client area of top-level windows on its own (`DWMNCRP_ENABLED` by default),
+        // and that is the thin border a move loop resurfaces on this window — measured on the
+        // user's machine: the strip without this call leaves the border behind after a drag.
+        // Disabling the policy is the documented kill for that remnant; the WebView's client
+        // rendering is untouched.
+        let policy: i32 = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY as u32,
+            &policy as *const i32 as *const std::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
         // `SWP_FRAMECHANGED` is what makes the shell drop the old frame geometry instead of
         // repainting it; `SWP_NOACTIVATE` keeps the caret where the user left it.
         let _ = SetWindowPos(
@@ -932,6 +1154,9 @@ fn restore_click_through(app: &AppHandle, generation: u64) {
     }
     let Some(window) = app.get_webview_window(OVERLAY_LABEL) else {
         // The window is gone, so there is no cursor region left to restore. Not an error.
+        // The mode is over regardless, so the tick must not stay armed against a window that
+        // no longer exists.
+        DRAG_ARMED.store(false, Ordering::SeqCst);
         eprintln!("allice: drag mode ended after the overlay was closed; nothing to re-arm");
         return;
     };
@@ -944,6 +1169,9 @@ fn restore_click_through(app: &AppHandle, generation: u64) {
         if DRAG_GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
+        // The mode ends here even if the flag write below fails: keeping "armed" on would leave
+        // the tick on with no worker left to end it, and re-arming is the user's retry.
+        DRAG_ARMED.store(false, Ordering::SeqCst);
         if let Err(error) = window.set_ignore_cursor_events(true) {
             eprintln!("allice: could not restore overlay click-through: {error}");
             return;
@@ -965,6 +1193,106 @@ mod tests {
     fn window_labels_are_the_documented_ones() {
         assert_eq!(CHAT_LABEL, "chat");
         assert_eq!(SETTINGS_LABEL, "settings");
+    }
+
+    /// "Show chat" must not hide a *minimized* window: `IsWindowVisible` stays true while a
+    /// window is minimized, so the old guard answered "bring it back" with "put it away".
+    /// The reveal path (`show_chat`) unminimizes, shows and focuses, so the guard is the whole
+    /// fix — the needles are split so the assertion cannot match its own text.
+    #[test]
+    fn show_chat_does_not_hide_a_minimized_window() {
+        let source = include_str!("windows.rs");
+        assert!(
+            source.contains(concat!("is_visible()? && !", "window.is_minimized()")),
+            "the chat toggle's hide guard must exclude minimized windows"
+        );
+    }
+
+    /// "Drag avatar" must never arm invisibly: a hidden overlay has to be revealed and a
+    /// missing one created, or the menu item looks dead while it silently lifts click-through
+    /// for eight seconds with nothing on screen to drag.
+    #[test]
+    fn drag_mode_reveals_or_creates_the_overlay_before_arming() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn begin_drag_mode")
+            .expect("begin_drag_mode exists");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the function body ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("reveal_overlay(app, &", "window, caret_target())")),
+            "a hidden overlay must be revealed before drag mode arms"
+        );
+        assert!(
+            body.contains(concat!("open_overlay_window(", "app)")),
+            "a missing overlay must be created, not silently ignored"
+        );
+    }
+
+    /// The eight-second restore must not fire while the user is still holding the window: the
+    /// OS move loop keeps the window under their hand, and restoring mid-drag flips the cursor
+    /// flags during the drag. The worker waits for the movement to go quiet first.
+    #[test]
+    fn the_drag_worker_waits_for_the_drag_to_end_before_restoring() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn begin_drag_mode")
+            .expect("begin_drag_mode exists");
+        let end = start
+            + source[start..]
+                .find("\n}\n")
+                .expect("the function body ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!(
+                "movement_settled(monotonic_ms(), ",
+                "OVERLAY_MOVED_AT_MS"
+            )),
+            "the restore must wait for the movement to go quiet"
+        );
+    }
+
+    /// After a drag ends (movement quiet), the frame the OS repaints during the move loop must
+    /// be stripped once, on the main thread.
+    #[test]
+    fn a_settled_movement_strips_the_frame_once_on_the_main_thread() {
+        let source = include_str!("windows.rs");
+        let start = source
+            .find("pub fn watch_overlay_moves")
+            .expect("the watcher exists");
+        let end = start + source[start..].find("\n}\n").expect("the watcher ends");
+        let body = &source[start..end];
+        assert!(
+            body.contains(concat!("movement_settled(", "now, moved_at)")),
+            "the watcher must wait for the movement to go quiet"
+        );
+        assert!(
+            body.contains(concat!("strip_overlay_frame(&", "window)")),
+            "a settled drag must strip the frame"
+        );
+    }
+
+    /// tao's `apply_diff` re-adds the caption bits on every flag rewrite, and not every
+    /// rewrite has a strip behind it — the user measured "sometimes the top border where
+    /// the window's name is appears", cleared by hand by re-arming "Drag avatar" (which is
+    /// literally this strip). The move watcher doubles as the caption watchdog: reading the
+    /// style words is one cheap call, so every tick strips whatever frame bits returned,
+    /// whichever path re-added them.
+    #[test]
+    fn the_move_watcher_strips_a_caption_that_came_back() {
+        let source = include_str!("windows.rs");
+        let body = body_of(source, "pub fn watch_overlay_moves");
+        assert!(
+            body.contains("GetWindowLongPtrW") && body.contains("GWL_STYLE"),
+            "the watcher must read the live style words every tick"
+        );
+        assert!(
+            body.contains("OVERLAY_FRAME_BITS"),
+            "the watcher must compare them against the caption mask"
+        );
     }
 
     /// The settings window must never be created at boot, only by `open_settings_window`.
@@ -1056,6 +1384,60 @@ mod tests {
         assert_eq!(OVERLAY_DRAG_SECS, 8);
     }
 
+    /// "Drag avatar" must be disarmable from the menu: the second click takes a newer
+    /// generation (so the arming worker can no longer restore) and restores click-through
+    /// once the movement goes quiet — the same bounded wait, because the user may still be
+    /// holding the window in the OS move loop.
+    #[test]
+    fn disarming_drag_mode_takes_the_token_and_waits_for_quiet() {
+        let source = include_str!("windows.rs");
+        let body = body_of(source, "pub fn end_drag_mode");
+        assert!(
+            body.contains(concat!("DRAG_ARMED.swap(", "false")),
+            "a disarm on an unarmed mode is a no-op, not a click-through write"
+        );
+        assert!(
+            body.contains(concat!("DRAG_GENERATION.fetch_", "add")),
+            "the disarm must invalidate the arming worker's token"
+        );
+        assert!(
+            body.contains(concat!("movement_settled(", "monotonic_ms()")),
+            "the disarm must not flip cursor flags mid-move"
+        );
+        assert!(
+            body.contains(concat!("restore_click_through(&", "handle, generation)")),
+            "the disarm must restore click-through"
+        );
+    }
+
+    /// `DRAG_ARMED` is the tick's source of truth: set only after the cursor lift succeeds,
+    /// cleared by whichever worker ends the mode — or the tray's tick would lie in one
+    /// direction or the other.
+    #[test]
+    fn the_armed_flag_is_set_after_the_lift_and_cleared_by_the_restore() {
+        let source = include_str!("windows.rs");
+        let begin = body_of(source, "pub fn begin_drag_mode");
+        let lift = begin
+            .find("set_ignore_cursor_events(")
+            .expect("the cursor lift exists");
+        let armed = begin
+            .find("DRAG_ARMED.store(")
+            .expect("the armed flag is set on arming");
+        assert!(
+            armed > lift,
+            "the armed flag must be set only after the cursor lift succeeds"
+        );
+        let restore = body_of(source, "fn restore_click_through");
+        assert!(
+            restore.contains(concat!("DRAG_ARMED.store(", "false")),
+            "the restore must clear the armed flag, or the tick never goes off"
+        );
+        assert!(
+            source.contains(concat!("pub fn drag_mode_", "active()")),
+            "the tray's tick and toggle decision read this published state"
+        );
+    }
+
     /// The title is what the shell's taskbar/Alt-Tab entry reads. Without it the window keeps
     /// the toolkit default and the entry says "Tauri App" (node 3.3), so both halves are
     /// pinned: the constant and the builder that consumes it.
@@ -1083,6 +1465,25 @@ mod tests {
         );
     }
 
+    /// The overlay must be built **without** the undecorated-shadow reserve. While tao's
+    /// `MARKER_UNDECORATED_SHADOW` is set (Tauri's `shadow` flag, on by default), tao's
+    /// `WM_NCCALCSIZE` handler insets the client rect by the DWM frame margins instead of
+    /// returning the true borderless result — measured on the live window with
+    /// `scripts/overlay-border-probe.ps1`: window rect 376x528 against webview content
+    /// 360x520 offset +8, an 8 px rim on the left/right/bottom that no Allice layer covers.
+    /// The OS move loop repaints that rim opaque, which is the drag border that survived
+    /// every style/composite fix. `shadow(false)` makes tao return `client == window`, so
+    /// the rim ceases to exist and the move loop has no surface left to paint.
+    #[test]
+    fn overlay_window_is_built_without_a_shadow_reserve() {
+        let source = include_str!("windows.rs");
+        assert!(
+            source.contains(concat!(".shadow(", "false)")),
+            "the overlay builder must disable the undecorated-shadow reserve: it is the \
+             surface the OS move loop paints as the drag border"
+        );
+    }
+
     /// `decorations(false)` alone leaves the caption frame on this tao version (node 3.3
     /// measured `0x14CB0000` / `0x000C0138` on the live window), so the masks are checked
     /// against exactly those two words: every decoration bit goes, and every bit the other
@@ -1105,6 +1506,28 @@ mod tests {
         // Keeps WS_EX_LAYERED | WS_EX_APPWINDOW | WS_EX_TRANSPARENT | WS_EX_ACCEPTFILES |
         // WS_EX_TOPMOST — the four proven behaviours of node 3.3.
         assert_eq!(MEASURED_EX_STYLE & !OVERLAY_EDGE_BITS, 0x000C_0038);
+    }
+
+    /// The style words only stop the *shell* from painting a frame. DWM renders the non-client
+    /// area of top-level windows on its own (`DWMNCRP_ENABLED` by default), and on the user's
+    /// machine that is the thin border a move loop resurfaces and the style strip alone cannot
+    /// remove. The strip must disable the policy too.
+    #[test]
+    fn the_frame_strip_disables_dwm_non_client_rendering() {
+        let source = include_str!("windows.rs");
+        let strip = body_of(source, "fn strip_overlay_frame");
+        assert!(
+            strip.contains("DwmSetWindowAttribute"),
+            "the strip must tell DWM to stop painting the non-client frame"
+        );
+        assert!(
+            strip.contains(concat!("DWMWA_NCRENDERING_", "POLICY")),
+            "the attribute addressed must be the non-client rendering policy"
+        );
+        assert!(
+            strip.contains(concat!("DWMNCRP_", "DISABLED")),
+            "the policy value must be disabled"
+        );
     }
 
     /// The caret watcher only works if two constants agree with the stack: the tray-icon helper

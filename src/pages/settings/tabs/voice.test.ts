@@ -647,6 +647,53 @@ describe("model acquisition (SP-8 4.2)", () => {
     ).toBe("Speech weights: ready · Voices: ready · GPU runtime: failed");
   });
 
+  it("accepts the queued state a running job reports for its later families", () => {
+    const queued = parsePrefetchStatus({
+      ...IDLE,
+      state: "running",
+      families: { whisper: "running", kokoro: "queued", cuda: "idle" },
+    });
+    expect(queued?.state).toBe("running");
+    expect(queued?.families.kokoro).toBe("queued");
+    expect(familySummary(queued)).toBe(
+      "Speech weights: downloading · Voices: waiting · GPU runtime: not installed",
+    );
+  });
+
+  it("says the speech files are ready when the disk says so, whatever the job's own state", () => {
+    const installed = parsePrefetchStatus({
+      ...IDLE,
+      state: "idle",
+      families: { whisper: "done", kokoro: "done", cuda: "idle" },
+    });
+    const line = prefetchLine(installed);
+    expect(line).toContain("ready");
+    expect(line).not.toContain("not installed yet");
+  });
+
+  it("posts force with the families so an installed app can redownload its speech models", async () => {
+    const requests: { url: string; body: unknown }[] = [];
+
+    await startPrefetch(
+      ["whisper", "kokoro"],
+      {
+        discoverPort: async () => 8080,
+        post: async (url, body) => {
+          requests.push({ url, body });
+          return { ok: true, status: 200, json: async () => ({ ...IDLE, state: "running" }) };
+        },
+      },
+      true,
+    );
+
+    expect(requests).toEqual([
+      {
+        url: "http://127.0.0.1:8080/voice/prefetch",
+        body: { families: ["whisper", "kokoro"], force: true },
+      },
+    ]);
+  });
+
   it("reads the job from the sidecar on the discovered port", async () => {
     const urls: string[] = [];
     const fetchImpl: VoiceFetchLike = async (url) => {
@@ -681,7 +728,7 @@ describe("model acquisition (SP-8 4.2)", () => {
     });
 
     expect(requests).toEqual([
-      { url: "http://127.0.0.1:8080/voice/prefetch", body: { families: ["cuda"] } },
+      { url: "http://127.0.0.1:8080/voice/prefetch", body: { families: ["cuda"], force: false } },
     ]);
     expect(result.ok).toBe(true);
     if (result.ok) {

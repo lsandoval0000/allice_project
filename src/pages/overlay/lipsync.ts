@@ -54,11 +54,6 @@ export const ATTACK_TAU_MS = 40;
 export const RELEASE_TAU_MS = 120;
 /** No input for this long → the mouth is 0, guaranteed (node 6.1 and 6.2). */
 export const SILENCE_MS = 250;
-/**
- * How long one rms frame is held as the target. The stream is ~20 Hz (50 ms), so this covers a late
- * frame without holding a stale value open; past it the mouth releases even mid-stream.
- */
-export const RMS_HOLD_MS = 90;
 /** A frame older than this means the voice loop is not driving the mouth any more. */
 export const RMS_SOURCE_MS = 1_000;
 /** The fallback's syllable rate — inside the plan's 4–6 Hz. */
@@ -148,7 +143,7 @@ export class LipSync {
 
   /** The value the mouth is at, `0…1`; the only piece of state the renderer consumes. */
   private value = 0;
-  /** The opening the newest rms frame asked for, held for {@link RMS_HOLD_MS}. */
+  /** The opening the newest rms frame asked for. */
   private rmsTarget = 0;
   /** When the newest rms frame *arrived* (page clock), not the audio position it carried. */
   private lastRmsAt: number | null = null;
@@ -225,7 +220,10 @@ export class LipSync {
         // No frame for a quarter second: the voice is not moving her any more, and a stuck-open
         // mouth is the one failure a viewer notices. This is the node 6.1 acceptance.
         closed = true;
-      } else if (age <= RMS_HOLD_MS) {
+      } else {
+        // The newest frame's target is held until the silence deadline, not for one block: a
+        // late frame mid-word must not ease the jaw shut and back open — a dip that reads as a
+        // stutter on a stream that is merely jittery.
         target = this.rmsTarget;
       }
     } else if (source === "synthetic") {

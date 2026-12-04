@@ -96,14 +96,27 @@ _COPY_CHUNK: Final = 1024 * 1024
 _USER_AGENT: Final = "allice-core-prefetch/1.0"
 
 
+def _is_usable(file: Path) -> bool:
+    """A file that is there and could hold a weights graph — never a zero-byte stub.
+
+    Presence alone is not "installed": a truncated ``model.bin`` or an empty graph would
+    otherwise read as ``done`` and block every repair path, because the job's idempotence
+    check and the disk-truth status both go through these predicates.
+    """
+    try:
+        return file.is_file() and file.stat().st_size > 0
+    except OSError:  # deleted between the check and the stat: a missing file
+        return False
+
+
 def is_prefetched(directory: Path) -> bool:
-    """True when every file a whisper load needs is already on disk."""
-    return all((directory / name).is_file() for name in REQUIRED_WEIGHT_FILES)
+    """True when every file a whisper load needs is on disk **and usable**."""
+    return all(_is_usable(directory / name) for name in REQUIRED_WEIGHT_FILES)
 
 
 def kokoro_is_prefetched(directory: Path) -> bool:
-    """True when the Kokoro graph and its voice styles are already on disk."""
-    return all((directory / name).is_file() for name in KOKORO_FILES)
+    """True when the Kokoro graph and its voice styles are on disk **and usable**."""
+    return all(_is_usable(directory / name) for name in KOKORO_FILES)
 
 
 def prefetch(

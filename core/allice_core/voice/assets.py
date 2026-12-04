@@ -120,14 +120,41 @@ class VoiceAssets:
     def signature(self) -> tuple[str, ...]:
         """Identity of the asset set; a change re-triggers the load.
 
-        Both downloaded directories are part of it, so running the prefetch command while the app
-        is open is picked up on the next reconcile tick instead of needing a restart.
+        Both downloaded directories are part of it, and each contributes the **content identity**
+        of its files (name, size, mtime), not just its path — so a repair that rewrites the same
+        paths in place (a forced re-download) is picked up on the next reconcile tick instead of
+        needing a restart.
         """
         return (
             str(self.vad) if self.vad is not None else "",
-            str(self.stt or ""),
-            str(self.tts or ""),
+            _content_identity(self.stt),
+            _content_identity(self.tts),
         )
+
+
+def _content_identity(directory: Path | None) -> str:
+    """``<path>|name:size:mtime;…`` — a rewrite in place changes it, a read never does.
+
+    The path stays in the identity so relocating the cache (or pointing at a directory that does
+    not exist yet) still counts as a different asset set; the per-file entries add what a path
+    alone cannot see. An absent directory contributes no file entries, and a stat race reads as
+    "no files" rather than raising: the signature is a cheap offline comparison, never a health
+    check.
+    """
+    if directory is None:
+        return ""
+    entries: list[str] = []
+    try:
+        for child in sorted(directory.iterdir()):
+            try:
+                info = child.stat()
+            except OSError:
+                continue
+            if child.is_file():
+                entries.append(f"{child.name}:{info.st_size}:{info.st_mtime_ns}")
+    except OSError:  # the directory is not there (yet): the path alone is the identity
+        pass
+    return f"{directory}|{';'.join(entries)}"
 
 
 def _app_base() -> Path:

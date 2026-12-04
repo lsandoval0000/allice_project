@@ -946,6 +946,37 @@ async def test_no_audio_means_no_tts_start(tmp_path: Path) -> None:
     assert sink.rates == []
 
 
+async def test_leading_device_silence_does_not_stamp_the_first_audio_mark(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Silence is metered as 0.0 frames now, but ``tts_first`` is still the first *spoken* block
+    (``latency.py``: a silent turn has no ``tts_first_ms`` and must not count as a zero)."""
+    bus = EventBus()
+
+    class LeadingSilenceSink(FakeSink):
+        def write(self, samples: Float32Array) -> None:
+            if self._on_level is not None:
+                self._on_level(0.0)
+            super().write(samples)
+
+    sink = LeadingSilenceSink()
+    player = SpeechPlayer(bus, tts_for(FakeKokoro(seconds=0.5, blocks=1)), sink)
+    stamped_at: list[int] = []
+    monkeypatch.setattr(
+        player,
+        "_mark_latency",
+        lambda turn_id, mark: stamped_at.append(len(sink.levels))
+        if mark == "tts_first"
+        else None,
+    )
+
+    with bus.subscribe() as queue:
+        await player.speak("turn-1", sentences("one sentence"), VoiceChoice("af_heart", "en-us"))
+        drain(queue)
+
+    assert stamped_at == [1], "the stamp must land on the first spoken block, not the silent one"
+
+
 async def test_stop_discards_queued_audio_and_abandons_synthesis() -> None:
     """Barge-in: the device queue is emptied and no further chunk is written."""
     bus = EventBus()
@@ -1051,7 +1082,7 @@ async def test_the_queue_is_bounded_so_a_fast_model_cannot_outrun_the_device() -
 # --------------------------------------------------------------------------- the device
 
 
-def test_the_sink_callback_fills_from_the_queue_and_meters_only_real_audio() -> None:
+def test_the_sink_callback_fills_from_the_queue_and_meters_silence_as_zero() -> None:
     sink = SoundDeviceSink(block_seconds=RMS_INTERVAL_SECONDS)
     levels: list[float] = []
     sink._sample_rate = RATE
@@ -1068,9 +1099,11 @@ def test_the_sink_callback_fills_from_the_queue_and_meters_only_real_audio() -> 
     assert levels == [pytest.approx(0.5, abs=1e-6)] * 2
     assert outdata[1100, 0] == 0.0
 
-    # Nothing queued: silence, and no meter reading (the tail must not fake activity).
+    # Nothing queued: the block is still *played* silence, and the meter must say so — a missing
+    # reading here is what stalls the avatar's mouth clock through the synthesis gaps between
+    # sentences. The consumer is promised one frame per block, silence included.
     sink._callback(outdata, 1200, None, None)
-    assert len(levels) == 2
+    assert levels == [pytest.approx(0.5, abs=1e-6)] * 2 + [0.0]
 
 
 def test_abort_empties_the_sink_queue() -> None:
