@@ -123,7 +123,16 @@ updates:
       # `capture_run_messages` grounding all sit on its API.
       - dependency-name: "pydantic-ai-slim"
         versions: [">2.61.0"]
+      # HOLD 8 — `nvidia-cublas-cu12` is additionally held at 12.9.2.10: 12.9.3.13 dropped its win_amd64
+      # wheel (PyPI lists only manylinux aarch64/x86_64), so the `[tool.uv] required-environments` guard in
+      # pyproject.toml refuses it and the `/core` updater run died `dependency_file_not_resolvable` on the
+      # win32 split. Release the hold when NVIDIA ships win wheels again (HOLD 6 keeps the cu13 decision).
+      - dependency-name: "nvidia-cublas-cu12"
+        versions: [">12.9.2.10"]
     # Not expressible here, recorded so the next reader does not look for it: **Python 3.13** is pinned by
-    # `core/.python-version` and `requires-python` is deliberately left at `>=3.11` (map §9 row 9) — there is
-    # no interpreter bump for the updater to make; and `[tool.uv] exclude-dependencies = ["onnxruntime"]`
-    # (pyproject.toml:72-77) is a resolver guard, not a package the updater can move.
+    # `core/.python-version` and `requires-python` now bounds to the same line (`>=3.13,<3.14`), because the
+    # open `>=3.11` let uv resolve versions this dependency set cannot satisfy — the `/core` updater run
+    # failed `dependency_file_not_resolvable` on the `python_full_version >= '3.15' and sys_platform ==
+    # 'win32'` split. There is no interpreter bump for the updater to make; and
+    # `[tool.uv] exclude-dependencies = ["onnxruntime"]` (pyproject.toml:84-93) is a resolver guard, not a
+    # package the updater can move.

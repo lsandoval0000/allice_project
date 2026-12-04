@@ -3,7 +3,15 @@ name = "allice-core"
 version = "0.1.1"
 description = "Allice Python sidecar — HTTP surface for chat, voice and memory wiring"
 readme = "README.md"
-requires-python = ">=3.11"
+# 3.13 only — the interpreter core/.python-version pins and the one allice-core.spec freezes the
+# sidecar on. An open `>=3.11` made uv resolve versions this dependency set cannot satisfy: the
+# dependabot run for `/core` died `dependency_file_not_resolvable` on the
+# `python_full_version >= '3.15' and sys_platform == 'win32'` split, where `onnxruntime-gpu==1.26.0`
+# has no win_amd64 wheel (its last win wheel is cp314) and the `required-environments` guard below
+# refuses `nvidia-cublas-cu12` 12.9.3.13. uv's own hint: "While the active Python version is 3.13,
+# the resolution failed for other Python versions supported by your project. Consider limiting your
+# project's supported Python versions using `requires-python`."
+requires-python = ">=3.13,<3.14"
 dependencies = [
     "fastapi>=0.115",
     # faster-whisper's WhisperModel; ctranslate2 does the inference (CUDA 12 on Windows/Linux).
