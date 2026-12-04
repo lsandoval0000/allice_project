@@ -1,6 +1,6 @@
 [project]
 name = "allice-core"
-version = "0.1.1"
+version = "0.1.2"
 description = "Allice Python sidecar — HTTP surface for chat, voice and memory wiring"
 readme = "README.md"
 # 3.13 only — the interpreter core/.python-version pins and the one allice-core.spec freezes the
