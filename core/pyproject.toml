@@ -75,6 +75,14 @@ packages = ["allice_core"]
 # ``onnxruntime-gpu`` provides the ``onnxruntime`` import path.
 [tool.uv]
 exclude-dependencies = ["onnxruntime"]
+# Allice ships as a Windows-only desktop app, so every lock has to resolve to wheels that exist for
+# `win_amd64`. uv only checks that by default for the interpreter running the lock, which is how
+# dependabot #13 (``opencv-python-headless`` `<5` -> `<6`) turned a routine bump into a re-lock that
+# pinned ``nvidia-cublas-cu12`` 12.9.3.13 — a release that dropped its ``win_amd64`` wheel (PyPI now
+# lists only manylinux aarch64/x86_64), so ``uv sync`` died with "doesn't have a source distribution
+# or wheel for the current platform". Naming the environment keeps the resolver on versions that
+# actually install here (12.9.2.10 today) instead of trusting whatever CI resolved on Linux.
+required-environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
 
 [tool.ruff]
 target-version = "py311"
