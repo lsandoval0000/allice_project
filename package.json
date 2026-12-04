@@ -21,13 +21,13 @@
     "tauri": "tauri"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.3",
+    "@biomejs/biome": "2.6.9",
     "@tauri-apps/cli": "2.12.6",
-    "@types/node": "26.6.5",
+    "@types/node": "26.6.11",
     "happy-dom": "^21.0.4",
     "typescript": "7.0.2",
-    "vite": "8.3.5",
-    "vitest": "5.0.5"
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
   },
   "dependencies": {
     "@jannchie/pixi-live2d-display": "1.4.0",
