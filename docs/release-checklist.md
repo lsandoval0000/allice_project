@@ -270,6 +270,7 @@ Settings → Diagnostics (7th tab), a real click on `[data-tab="diagnostics"]`:
 The rendered page agreed: "allice-core 0.1.0 · pid 9168 · port 50196", `sttDevice: cpu`, `facts: 0`,
 GPU 858/12288 MB, "9 of 9 shown" warnings, and the error ring's own entries (the CUDA fallback
 warnings and the sandbox launcher-pid notices) — `sp8-6.3-diagnostics.png`.
+
 - **The Startup toggle reads the registry truthfully.** Before any click, with no
   `HKCU\…\Run\Allice` value, the box was **unchecked** and said "Allice does not start with Windows.
   Turn this on to start her when you sign in." A real click wrote the value —

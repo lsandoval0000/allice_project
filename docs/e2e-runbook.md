@@ -228,7 +228,7 @@ Scenarios 2–5 need both the chat window and the Settings window, plus the tray
 - [ ] Subscription key present in the launching session; `/health` reports `ok: true`.
 - [ ] `models.chat` = `mimo-v2.6-flash` (§0).
 - [ ] Speech weights on disk: `GET /voice/prefetch` reports `whisper:"done"` and `kokoro:"done"`.
-  (Without them scenario 1 is BLOCKED; the installer does not ship the weights.)
+      (Without them scenario 1 is BLOCKED; the installer does not ship the weights.)
 - [ ] A microphone the app can open (`GET /audio/devices`), and a camera (`GET /vision/status`).
 - [ ] A real desktop session you are willing to let a task drive (Notepad, Explorer, Calculator).
 - [ ] `docs/e2e-evidence/raw/` exists and is writable.
@@ -651,7 +651,6 @@ restart, or the recall answer ignores them.
 **State changes this run made:** all of them in the **isolated** document (`%TEMP%\opencode\sp8_86\home\settings.json`, written BOM-free before launch): `voice.enabled` false->**true**, `voice.inputDevice` null->**`MME::Microphone (2- GENERAL WEBCAM)`**, `permissions.computerControl` false->**true**, `permissions.webcam` false->**true**, `avatar.enabled` false->**true**, `memory.enabled` stayed `true`, `skills.allowTrustedSilent` stayed `false`. The CUDA payload was installed into that home by the app's own prefetch job (`cuda:"done"` in 5 s). The real `%APPDATA%\Allice` was never written (hashes below).
 
 **Machine left as found?** **Yes.** App **uninstalled** (`uninstall.exe /S`, exit **0 in 2.4 s**) - install dir, Start-menu shortcut and the `HKCU\...\Uninstall\Allice` entry gone; **no** `allice`/`allice-core`/`allice-sandbox` process; **no** `HKCU\...\Run\Allice` value; the Notepad and Calculator the task launched were closed; the isolated home deleted (junction removed first, so the real `models\` was only ever read); `%APPDATA%\Allice` **byte-identical** to the pre-run manifest (**49 files / 4 540 029 571 B**, aggregate **`7c63ca43a4a2d45aa5082ca73ae95167ee0b3b4b8e213efa089ced7badee5285`** before and after, **0 differing lines**). Two Explorer windows the task opened were left open (closing them risked closing the operator's own windows); the pre-existing `com.allice.app` webview profile was not renamed and not touched.
-
 
 **Diagnostics export.** Before quitting, open Settings → **Diagnostics** and press **Copy diagnostics**;
 paste the JSON into `raw/9-diagnostics.json`. It carries the sidecar's identity, the four feature
