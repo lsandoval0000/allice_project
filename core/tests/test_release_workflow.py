@@ -1,4 +1,4 @@
-"""Release-workflow probes: S1 pwsh blocks parse, S2 setup filename, S3 tag guard, S4 output wiring, S5 no payload build input, S6 no inline `${{ }}` in pwsh text, S7 overwrite guard fails closed, S8 pinned action SHAs, S9 every manifest compared, S10 guard before the build and assets kept, S11 artifact/credential contract, S12 rust toolchain input declared."""
+"""Release-workflow probes: S1 pwsh blocks parse, S2 setup filename, S3 tag guard, S4 output wiring, S5 no payload build input, S6 no inline `${{ }}` in pwsh text, S7 overwrite guard fails closed, S8 pinned action SHAs, S9 every manifest compared, S10 guard before the build and assets kept, S11 artifact/credential contract, S12 rust toolchain input declared, S13 refuse guard sets its own exit code."""
 
 import re
 from pathlib import Path
@@ -177,3 +177,12 @@ def test_rust_toolchain_input_is_declared():
     rust = next(s for s in _steps() if s.get("uses", "").startswith("dtolnay/rust-toolchain@"))
     declared = (rust.get("with") or {}).get("toolchain")
     assert declared, f"{rust['uses']} declares no toolchain input (got {declared!r})"
+
+
+def test_refuse_guard_sets_its_own_exit_code():
+    """S13: a pwsh step whose last native command can exit non-zero must set its own
+    exit code — the shell wrapper exits with `$LASTEXITCODE` when it is set, so a
+    confirmed 404 (`gh api` exits 1) would otherwise fail the step right after the
+    pass line (live run 47443977763)."""
+    refuse = next(s["run"] for s in _steps() if s["name"].startswith("Refuse to overwrite"))
+    assert refuse.strip().endswith("exit 0"), refuse.strip().splitlines()[-1]

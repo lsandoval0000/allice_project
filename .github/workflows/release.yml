@@ -90,7 +90,9 @@ jobs:
           if ($status -ne 404) {
             throw "could not check for an existing release for '$tag': HTTP $status - refusing to publish rather than guessing"
           }
+          # `gh api` leaves $LASTEXITCODE = 1 behind on a 404 and the pwsh wrapper exits with it, so set ours.
           Write-Output "no existing release for '$tag' (HTTP 404, confirmed), continuing"
+          exit 0
 
       # The tripwire: the tag is what a person reads on the Release page, so it must be the version
       # every manifest carries. Resolved once here and passed on as outputs, so no later step
