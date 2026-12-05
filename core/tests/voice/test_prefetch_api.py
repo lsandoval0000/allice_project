@@ -25,6 +25,7 @@ from allice_core.voice.payload import (
     PAYLOAD_SOURCE_ENV,
     PAYLOAD_VERSION,
     CudaState,
+    PayloadError,
     cuda_destination,
 )
 from allice_core.voice.prefetch import KOKORO_FILES, is_prefetched, kokoro_is_prefetched
@@ -40,6 +41,25 @@ FAKE_FILES: dict[str, bytes] = {
     "nvidia/cublas/bin/cublas64_12.dll": b"fake cublas",
     "nvidia/cudnn/bin/cudnn_ops64_9.dll": b"fake cudnn",
 }
+
+#: A payload repository that cannot exist. The payload's visible fallback downloads from the
+#: *official* repository, which really will host ``payload-<version>``: a test that walks into the
+#: fallback must point that constant here, or it would fetch 2.4 GB from the real Release.
+FAKE_PAYLOAD_REPO: str = "github://allice-tests/x"
+
+
+def _fake_manifest_url() -> str:
+    """The URL the redirected repository produces for the payload manifest of this version."""
+    return (
+        "https://github.com/"
+        f"{FAKE_PAYLOAD_REPO.removeprefix('github://')}"
+        f"/releases/download/payload-{PAYLOAD_VERSION}/manifest.json"
+    )
+
+
+def _no_network(url: str) -> Any:
+    """The payload's opener, cut: the URL is built and recorded, then refused, so nothing dials."""
+    raise OSError("the network is cut in tests")
 
 
 def _client(*, voice_enabled: bool = False) -> AsyncClient:
@@ -405,22 +425,76 @@ async def test_a_corrupted_payload_fails_the_family_and_names_the_file(
     assert body["restartRequired"] is False
 
 
-async def test_a_missing_source_answers_error_with_the_value_it_looked_for(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+async def test_a_missing_source_answers_error_with_the_value_it_looked_for_and_the_url(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Clause (f): a build with no source configured says what it looked for."""
-    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, str(tmp_path / "absent"))
+    """Clause (f) with the official fallback: the failure names the absent manifest **and** the URL.
+
+    A configured local source with no payload is no longer a dead end — it falls back to the
+    official payload Release — so what a build reports when that download fails is both facts: the
+    ``<path>/<version>/manifest.json`` it looked for and the URL it tried. The repository is
+    redirected to one that cannot exist and the opener is cut, so the assertion pins an
+    ``allice-tests/x`` URL rather than whatever the real Release happens to answer, and no test
+    opens a socket (a published ``payload-<version>`` would otherwise be downloaded here).
+
+    The source is relative on purpose: the payload resolves relative paths against the working
+    directory (a documented convenience), which keeps ``detail`` short enough that the whole URL
+    survives the 200-character bound the job clips every detail with.
+    """
+    absent = "no-such-payload-here"
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, absent)
+    monkeypatch.setattr("allice_core.voice.payload.OFFICIAL_PAYLOAD_REPO", FAKE_PAYLOAD_REPO)
+    monkeypatch.setattr("allice_core.voice.payload._default_opener", _no_network)
+    tried = _fake_manifest_url()
     before = (await _prefetch_read()).json()
     assert before["families"]["cuda"] == "idle"
     assert PAYLOAD_SOURCE_ENV in (before["detail"] or "")
+    assert absent in (before["detail"] or "")
+    assert tried in (before["detail"] or ""), "idle already says where it would download from"
 
     async with _client() as client:
         await client.post("/voice/prefetch", json={"families": ["cuda"]})
         body = await _settle(client)
 
+    detail = body["detail"] or ""
     assert body["state"] == "error"
-    assert "manifest.json" in (body["detail"] or "")
-    assert str(tmp_path / "absent") in (body["detail"] or "")
+    assert "manifest.json" in detail
+    assert absent in detail
+    assert tried in detail, "the failure names the URL it tried"
+    assert "network is cut in tests" in detail, "the opener was this test's, not the network's"
+
+
+async def test_the_fallback_announcement_is_rendered_by_the_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The visible fallback reaches the job's ``detail``, not just ``logger.warning``.
+
+    ``detail`` is the one line the Voice tab draws (and clips at 200 characters), so the payload's
+    announcement has to be rendered through the job's own reporter. It is transient by design —
+    the failing download, or the first progress event, replaces it — which is why this pins the
+    wiring at the install seam the worker thread runs: once the route has answered, the
+    announcement has already been replaced by the error.
+
+    The job's own record is the discriminating assertion: ``cuda_state()`` renders the same
+    fallback sentence from the disk, so ``status()`` alone would read the same text on a job that
+    never rendered it. A job that was not wired records nothing (``_detail`` stays ``None``).
+    """
+    absent = "no-such-payload-here"
+    monkeypatch.setenv(PAYLOAD_SOURCE_ENV, absent)
+    monkeypatch.setattr("allice_core.voice.payload.OFFICIAL_PAYLOAD_REPO", FAKE_PAYLOAD_REPO)
+    monkeypatch.setattr("allice_core.voice.payload._default_opener", _no_network)
+    job = PrefetchJob()
+
+    with pytest.raises(PayloadError) as caught:
+        job._install("cuda")
+
+    rendered = job._detail
+    assert rendered is not None, "the job's reporter rendered the payload's line"
+    assert absent in rendered
+    assert _fake_manifest_url() in rendered, "the job renders the URL it downloads from"
+    assert _fake_manifest_url() in (job.status().detail or ""), "and the GET reads it back"
+    assert _fake_manifest_url() in str(caught.value), "and the failure names the same URL"
+    assert not (cuda_destination() / ".complete").exists()
 
 
 async def _prefetch_read() -> Any:

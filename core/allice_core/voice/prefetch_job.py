@@ -247,7 +247,9 @@ class PrefetchJob:
     def _install(self, name: str) -> str:
         """One family on a worker thread: blocking I/O and hashing never touch the event loop."""
         if name == GPU_FAMILY:
-            destination = install_cuda(progress=self._on_cuda_progress)
+            destination = install_cuda(
+                progress=self._on_cuda_progress, detail=self._on_cuda_detail
+            )
             return f"cuda runtime installed in {destination}"
         if name == "whisper":
             target = prefetch(DEFAULT_STT_MODEL_SIZE, force=self._force)
@@ -265,6 +267,17 @@ class PrefetchJob:
             f"cuda: {event.done_files}/{event.total_files} files "
             f"({_megabytes(event.done_bytes):.0f} MB of {_megabytes(event.total_bytes):.0f} MB)"
         )
+
+    def _on_cuda_detail(self, text: str) -> None:
+        """The payload's one viewer-facing line (where it downloads from) -> ``detail``.
+
+        The payload reports its source before the transfer starts, including the visible fallback
+        ("no payload at <path>; downloading from <url>") that used to exist only in the log. It is
+        rendered through the same bounded ``_bounded`` pipeline as everything else, and the first
+        progress event — or the family's own result — replaces it, the way a progress line is
+        replaced.
+        """
+        self._detail = _bounded(text)
 
     def _family_status(self, name: str) -> FamilyStatus:
         """The family's own state: the job's record, else what is on disk right now."""

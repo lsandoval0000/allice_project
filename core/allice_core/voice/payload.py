@@ -12,20 +12,30 @@ One source, one layout, one manifest::
     <source>/<version>/nvidia/cublas/bin/cublas64_12.dll
     ...
 
-``ALLICE_PAYLOAD_SOURCE`` is an ``https://``/``http://`` base URL (each entry is fetched from
-``<base>/<version>/<path>``) **or** a filesystem path (each entry is copied from
-``<path>/<version>/<path>``; relative values resolve against the process's working directory, which
-is a development/test convenience). The release spawn always sets it (SP-8 node 4.3) and a
-development run falls back to ``core/dist-payload``. **No URL is compiled in** and there is no other
-configuration.
+``ALLICE_PAYLOAD_SOURCE`` is one of three kinds, and :func:`resolve_source` is the one place that
+picks which: an ``https://``/``http://`` base URL (each entry is fetched from
+``<base>/<version>/<path>``), a ``github://<owner>/<repo>`` GitHub Release (tag
+``payload-<version>``; each entry is fetched from ``<release>/<flat name>``, its path with ``/``
+written as ``--`` because Release assets have no directory layout), **or** a filesystem path (each
+entry is copied from ``<path>/<version>/<path>``; relative values resolve against the process's
+working directory, which is a development/test convenience). The release spawn always sets it
+(SP-8 node 4.3) and a development run falls back to ``core/dist-payload``.
+
+A local source whose ``<path>/<version>/manifest.json`` does not exist — the shape an installer-only
+Release leaves behind, since the installer ships no ``payload/`` folder — resolves to the
+**official** payload Release (:data:`OFFICIAL_PAYLOAD_REPO`) instead of being a dead end, and never
+silently: the detail line a person reads names both the absent local manifest and the URL that will
+be downloaded, a fallback that then fails names that URL, and the fallback is logged at warning
+level. That one repository is the only URL compiled into the app; a configured ``https://`` or
+``github://`` source is used exactly as configured.
 
 The manifest is the trust root. It lists every file with ``path``, ``size`` and ``sha256``; each
 file is written to ``<destination>/.tmp/<name>.part``, compared with the manifest, and only then
 moved into place, and the ``.complete`` marker — carrying the manifest's own sha256 — is written
 last. A file that does not match is deleted rather than installed, so a half-downloaded payload can
-never read as installed. For a URL source TLS is what authenticates the manifest, for a path source
-it is the file on disk: this is **integrity against a truncated or corrupted transfer, not
-authenticity against a hostile host**, and no signature scheme is claimed.
+never read as installed. For a URL or GitHub source TLS is what authenticates the manifest, for a
+path source it is the file on disk: this is **integrity against a truncated or corrupted transfer,
+not authenticity against a hostile host**, and no signature scheme is claimed.
 
 Nothing here downloads on its own. The only caller is the ``/voice/prefetch`` job
 (:mod:`allice_core.voice.prefetch_job`), and only after an explicit POST.
@@ -52,22 +62,29 @@ __all__ = [
     "CUDA_PAYLOAD_MB",
     "DEV_PAYLOAD_DIR",
     "MANIFEST_NAME",
+    "OFFICIAL_PAYLOAD_REPO",
     "PAYLOAD_SOURCE_ENV",
     "PAYLOAD_VERSION",
     "CudaState",
+    "DetailReporter",
     "ManifestFile",
     "PayloadError",
     "PayloadManifest",
     "PayloadProgress",
+    "ResolvedSource",
     "UrlOpener",
     "cuda_destination",
     "cuda_packages",
     "cuda_roots",
     "cuda_state",
+    "github_asset_name",
+    "github_asset_url",
     "install_cuda",
+    "is_github_source",
     "is_url",
     "load_manifest",
     "payload_source",
+    "resolve_source",
 ]
 
 logger = logging.getLogger(__name__)
@@ -76,8 +93,28 @@ logger = logging.getLogger(__name__)
 PAYLOAD_SOURCE_ENV: Final = "ALLICE_PAYLOAD_SOURCE"
 
 #: The payload release. ``<source>/<version>/manifest.json`` and ``payload/cuda/<version>`` both
-#: carry it, so a future payload is a new directory and never an in-place upgrade.
+#: carry it, so a future payload is a new directory and never an in-place upgrade. It is also the
+#: Release tag (``payload-<version>``) the GitHub kind downloads from, never a hard-coded "1".
 PAYLOAD_VERSION: Final = "1"
+
+#: The GitHub Release source kind: ``github://<owner>/<repo>``.
+GITHUB_SCHEME: Final = "github://"
+
+#: The official repository the payload is hosted on — the one URL compiled into the app, used only
+#: when a configured local source has no payload (see :func:`resolve_source`).
+OFFICIAL_PAYLOAD_REPO: Final = f"{GITHUB_SCHEME}lsandoval0000/allice_project"
+
+#: A Release is tagged per payload version, so publishing a new payload never overwrites an old one.
+RELEASE_TAG_PREFIX: Final = "payload-"
+
+#: Release assets are flat, so an entry's ``/`` is written as this. No segment of the current tree
+#: contains ``--`` (``tests/test_payload_github_source.py`` asserts it against the staged manifest),
+#: which is what makes the mapping one-to-one: a fewer-character separator would not be, because
+#: ``_part_name`` already spends ``__`` on the staging file it writes.
+ASSET_PATH_SEPARATOR: Final = "--"
+
+#: Where a Release asset lives, for every repository: the tag and asset name are appended.
+GITHUB_DOWNLOAD_ROOT: Final = "https://github.com"
 
 PAYLOAD_DIR_NAME: Final = "payload"
 PAYLOAD_FAMILY: Final = "cuda"
@@ -142,6 +179,25 @@ class PayloadProgress:
     total_bytes: int
 
 
+#: ``path`` = a directory tree, ``url`` = an http(s) base URL, ``github`` = a ``github://`` Release.
+SourceKind: TypeAlias = Literal["path", "url", "github"]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedSource:
+    """Which source an install actually reads, and — when that is not what was configured — why.
+
+    ``note`` is the one sentence a person reads on a visible fallback: a local payload that is not
+    there says so *and* says where the bytes come from instead. It is ``None`` whenever the
+    configured source is the one being used, so callers can tell "as configured" from "fell back"
+    without comparing strings.
+    """
+
+    kind: SourceKind
+    location: str
+    note: str | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class CudaState:
     """Whether the payload is installed — the ``cuda`` family's idle/done answer."""
@@ -152,17 +208,66 @@ class CudaState:
 
 
 #: ``urlopen``-shaped seam, mirrored from :mod:`allice_core.voice.prefetch` (``:89-96``) so a URL
-#: source and a directory source are both testable with no network.
+#: source, a GitHub Release source and a directory source are all testable with no network.
 UrlOpener: TypeAlias = Callable[[str], BinaryIO]
 
 #: Called after every verified file (and once before the first), never on the event loop.
 ProgressReporter: TypeAlias = Callable[[PayloadProgress], None]
 
+#: Called with the one line that says where the payload is coming from — the URL of a remote
+#: source, or the visible fallback's "no payload at <path>; downloading from <url>". Same shape as a
+#: detail line the job already reports, so the Voice tab can draw it verbatim.
+DetailReporter: TypeAlias = Callable[[str], None]
+
 
 def is_url(source: str) -> bool:
-    """True when the configured source is an http(s) base URL rather than a path."""
+    """True when the configured source is an http(s) base URL (a path is everything else).
+
+    A ``github://`` source is *not* an http(s) base URL and has its own shape;
+    :func:`resolve_source` is what callers use to tell all three apart, and :func:`install_cuda`
+    reads entries through it.
+    """
     lowered = source.strip().lower()
     return lowered.startswith("https://") or lowered.startswith("http://")
+
+
+def is_github_source(source: str) -> bool:
+    """True when the configured source is a ``github://<owner>/<repo>`` payload Release."""
+    return source.strip().lower().startswith(GITHUB_SCHEME)
+
+
+def github_asset_name(relative: str) -> str:
+    """The flat Release asset name for one manifest entry: ``a/b/c.dll`` -> ``a--b--c.dll``.
+
+    Release assets have no directory layout, so the entry's ``/`` becomes
+    :data:`ASSET_PATH_SEPARATOR`. The mapping is one-to-one over the current tree — no segment
+    contains ``--`` — which is what keeps two entries from being published as the same asset, and it
+    round-trips (``name.replace("--", "/")`` is the path again) so the publisher and the reader
+    cannot drift.
+    """
+    return relative.strip().replace("\\", "/").replace("/", ASSET_PATH_SEPARATOR)
+
+
+def github_asset_url(source: str, name: str, *, version: str = PAYLOAD_VERSION) -> str:
+    """``https://github.com/<owner>/<repo>/releases/download/payload-<version>/<name>``.
+
+    Raises :class:`PayloadError` naming a source that is not ``github://<owner>/<repo>``: a
+    refusable configuration is refused before anything is fetched, like every other message in this
+    module.
+    """
+    repo = _github_repo(source)
+    return f"{GITHUB_DOWNLOAD_ROOT}/{repo}/releases/download/{RELEASE_TAG_PREFIX}{version}/{name}"
+
+
+def _github_repo(source: str) -> str:
+    """``owner/repo`` from a ``github://`` source, or a refusal naming what was configured."""
+    trimmed = source.strip()
+    parts = []
+    if is_github_source(trimmed):
+        parts = [part for part in trimmed[len(GITHUB_SCHEME) :].split("/") if part]
+    if len(parts) != 2:
+        raise PayloadError(f"{source} is not a {GITHUB_SCHEME}<owner>/<repo> payload source")
+    return "/".join(parts)
 
 
 def payload_source() -> str:
@@ -171,10 +276,47 @@ def payload_source() -> str:
     Never empty, so every caller has a value it can name in a detail line: a build with nothing to
     download from says which path it looked for rather than "not configured".
     """
-    configured = os.environ.get(PAYLOAD_SOURCE_ENV, "").strip()
-    if configured:
-        return configured
-    return str(DEV_PAYLOAD_DIR)
+    return _configured_source() or str(DEV_PAYLOAD_DIR)
+
+
+def _configured_source() -> str:
+    """The variable's value, stripped; empty means "not configured" (whitespace counts as unset)."""
+    return os.environ.get(PAYLOAD_SOURCE_ENV, "").strip()
+
+
+def resolve_source(
+    source: str | None = None, *, version: str = PAYLOAD_VERSION
+) -> ResolvedSource:
+    """Which source an install reads: the configured one, or the official Release when a local one
+    has no payload.
+
+    A configured ``https://`` or ``github://`` source is used exactly as configured. A local path is
+    used as long as ``<path>/<version>/manifest.json`` is there; when it is not — an installer-only
+    Release ships no ``payload/`` folder, though its spawn still sets the variable — this is where
+    the official payload Release takes over, with a ``note`` naming **both** the manifest that was
+    absent and the URL the bytes will come from. That note is the visibility the fallback must
+    have: nothing here ever guesses silently (SP-8 4.4's "say what you looked for" rule, one level
+    up).
+    """
+    base = payload_source() if source is None else source
+    if is_github_source(base):
+        return ResolvedSource("github", base)
+    if is_url(base):
+        return ResolvedSource("url", base)
+    manifest = Path(base) / version / MANIFEST_NAME
+    if manifest.is_file():
+        return ResolvedSource("path", base)
+    # Two different facts, two different sentences: a source that was never configured, and a
+    # source that *was* configured (a release spawn always sets it) whose manifest is missing.
+    # Order matters: the detail line is clipped at a fixed length further up, so the absent manifest
+    # and the URL it is replaced by come first and the provenance of the source comes last.
+    configured = _configured_source()
+    named = (
+        f"{PAYLOAD_SOURCE_ENV} is set to {base}" if configured else f"{PAYLOAD_SOURCE_ENV} is unset"
+    )
+    release = github_asset_url(OFFICIAL_PAYLOAD_REPO, MANIFEST_NAME, version=version)
+    note = f"no payload at {manifest}; downloading from {release} ({named})"
+    return ResolvedSource("github", OFFICIAL_PAYLOAD_REPO, note)
 
 
 def cuda_packages() -> tuple[str, ...]:
@@ -215,31 +357,17 @@ def cuda_state() -> CudaState:
 
     ``done`` means the ``.complete`` marker and the ``nvidia/`` tree are both there, which is what
     lets a reinstall report ``cuda:"done"`` on its first ``GET /voice/prefetch`` (SP-8 4.4(d))
-    instead of offering a second 2 474 MB download. Otherwise ``idle``, with a ``detail`` naming the
-    source that was looked for when a path source has no manifest, so a build with nothing to
-    download from says so before the button is pressed.
+    instead of offering a second 2 474 MB download. Otherwise ``idle``, carrying the fallback's own
+    sentence when the configured local source has no manifest — the tab then reads both the path
+    that was absent and the URL the payload will be downloaded from, before the button is pressed.
     """
     destination = cuda_destination()
     root = destination / NVIDIA_DIRNAME
     if (destination / COMPLETE_MARKER).is_file() and root.is_dir():
         return CudaState("done", f"installed in {root}")
-    source = payload_source()
-    if is_url(source):
-        return CudaState("idle")
-    manifest = Path(source) / PAYLOAD_VERSION / MANIFEST_NAME
-    if not manifest.is_file():
-        # Two different facts, two different sentences: a source that was never configured, and a
-        # source that *was* configured (a release spawn always sets it) whose manifest is missing.
-        # The old line claimed the variable was unset in both cases, which was false in the second
-        # and the one thing the packaged build reported (SP-8 4.4/4.2 copy defect, fixed in 6.1).
-        configured = os.environ.get(PAYLOAD_SOURCE_ENV, "").strip()
-        named = (
-            f"{PAYLOAD_SOURCE_ENV} is set to {source}"
-            if configured
-            else f"{PAYLOAD_SOURCE_ENV} is unset"
-        )
-        return CudaState("idle", f"no payload source: {named} and {manifest} does not exist")
-    return CudaState("idle")
+    # ``note`` is not ``None`` only for the visible fallback; a remote source is used as configured
+    # and has nothing to report offline, which is why it stays a bare ``idle``.
+    return CudaState("idle", resolve_source().note)
 
 
 def load_manifest(
@@ -248,27 +376,31 @@ def load_manifest(
     version: str = PAYLOAD_VERSION,
     opener: UrlOpener | None = None,
 ) -> PayloadManifest:
-    """Read and validate ``<source>/<version>/manifest.json`` (the trust root).
+    """Read and validate the manifest (the trust root) for ``source``'s resolved kind.
 
-    ``source`` defaults to :func:`payload_source`. A URL is fetched through the injected ``opener``
-    (``urlopen`` by default), a path is read from disk. Every failure is a :class:`PayloadError`
-    naming what was looked for, because the Voice tab shows that text verbatim.
+    ``source`` defaults to :func:`payload_source`, and :func:`resolve_source` decides what it means:
+    ``<path>/<version>/manifest.json`` on disk, ``<base>/<version>/manifest.json`` for an http(s)
+    base URL, or the ``manifest.json`` **asset** of the ``payload-<version>`` Release for a
+    ``github://`` source. A remote manifest is fetched through the injected ``opener`` (``urlopen``
+    by default). Every failure is a :class:`PayloadError` naming what was looked for — including
+    the URL, so a fallback that cannot download says which asset it failed on.
     """
-    base = payload_source() if source is None else source
-    location = f"{base.rstrip('/')}/{version}/{MANIFEST_NAME}"
-    if is_url(base):
+    resolved = resolve_source(source, version=version)
+    if resolved.kind == "path":
+        path = Path(resolved.location) / version / MANIFEST_NAME
+        location = str(path)
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise PayloadError(f"could not read {path}: {exc}") from exc
+    else:
+        location = _manifest_url(resolved, version=version)
         open_url = opener if opener is not None else _default_opener
         try:
             with contextlib.closing(open_url(location)) as stream:
                 raw = stream.read()
         except Exception as exc:
             raise PayloadError(f"could not fetch {location}: {exc}") from exc
-    else:
-        path = Path(base) / version / MANIFEST_NAME
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise PayloadError(f"could not read {path}: {exc}") from exc
     return _parse_manifest(raw, version=version, location=location)
 
 
@@ -279,6 +411,7 @@ def install_cuda(
     destination: Path | None = None,
     opener: UrlOpener | None = None,
     progress: ProgressReporter | None = None,
+    detail: DetailReporter | None = None,
 ) -> Path:
     """Install every manifest entry under ``destination`` and return that directory.
 
@@ -288,11 +421,37 @@ def install_cuda(
     deletes the part file and raises :class:`PayloadError` naming the entry, so no partial artifact
     survives and a half-downloaded payload can never read as installed.
 
+    **Where the bytes come from** is :func:`resolve_source`'s answer and nothing else: a local tree,
+    an http(s) base URL, or a ``github://`` Release. The destination layout, the ``.part`` staging
+    and the verification above are identical for all three — the source kind only changes the URL
+    an entry is read from. When the source had to fall back to the official Release, or is remote at
+    all, ``detail`` receives one line naming what will be downloaded before the transfer starts (and
+    the fallback is logged as a warning); a fallback that then fails raises with that note in front
+    of the URL that failed.
+
     Idempotent: a destination whose ``.complete`` marker already carries this manifest's digest is
     returned untouched (a reinstall reads ``done`` instead of downloading 2 474 MB again).
     """
     base = payload_source() if source is None else source
-    manifest = load_manifest(base, version=version, opener=opener)
+    resolved = resolve_source(base, version=version)
+    announcement = _announcement(resolved, version=version)
+    if announcement is not None:
+        # A fallback is a warning (it is a deviation from what was configured); a remote source the
+        # caller asked for is merely informative. Either way it is never silent.
+        if resolved.note is not None:
+            logger.warning("cuda payload: %s", announcement)
+        else:
+            logger.info("cuda payload: %s", announcement)
+        _report_detail(detail, announcement)
+    try:
+        manifest = load_manifest(resolved.location, version=version, opener=opener)
+    except PayloadError as exc:
+        if resolved.note is None:
+            raise
+        # The configured local payload was absent *and* the fallback could not be fetched: one
+        # message naming the manifest that is missing in front of the URL that failed, in that
+        # order, because the detail line is clipped from the right.
+        raise PayloadError(f"no payload at {Path(base) / version / MANIFEST_NAME}; {exc}") from exc
     target = destination if destination is not None else cuda_destination(version)
     if _complete_matches(target, manifest):
         logger.info("the cuda payload in %s is already installed", target)
@@ -307,7 +466,7 @@ def install_cuda(
     for index, entry in enumerate(manifest.files, start=1):
         part = tmp / _part_name(entry.path)
         try:
-            _copy_entry(entry, source=base, version=version, part=part, opener=open_url)
+            _copy_entry(entry, source=resolved, version=version, part=part, opener=open_url)
         except Exception:
             part.unlink(missing_ok=True)
             raise
@@ -404,23 +563,23 @@ def _part_name(relative: str) -> str:
 def _copy_entry(
     entry: ManifestFile,
     *,
-    source: str,
+    source: ResolvedSource,
     version: str,
     part: Path,
     opener: UrlOpener,
 ) -> None:
-    """Fetch (URL) or read (path) one entry into ``part`` and verify it against the manifest."""
-    if is_url(source):
-        url = f"{source.rstrip('/')}/{version}/{entry.path}"
+    """Fetch (URL, GitHub Release) or read (path) one entry into ``part`` and verify it."""
+    if source.kind != "path":
+        url = _entry_url(source, entry.path, version=version)
         try:
             with contextlib.closing(opener(url)) as stream:
-                _write_verified(stream, part, entry)
+                _write_verified(stream, part, entry, origin=url)
         except PayloadError:
             raise
         except Exception as exc:
             raise PayloadError(f"could not fetch {entry.path} from {url}: {exc}") from exc
         return
-    origin = Path(source) / version / entry.path
+    origin = Path(source.location) / version / entry.path
     try:
         stream = origin.open("rb")
     except OSError as exc:
@@ -429,8 +588,43 @@ def _copy_entry(
         _write_verified(stream, part, entry)
 
 
-def _write_verified(reader: BinaryIO, part: Path, entry: ManifestFile) -> None:
-    """Stream ``reader`` into ``part``, hashing as it goes, and refuse a size/sha256 mismatch."""
+def _manifest_url(source: ResolvedSource, *, version: str) -> str:
+    """The URL the manifest is read from for a remote source (a Release asset, or base + path)."""
+    if source.kind == "github":
+        return github_asset_url(source.location, MANIFEST_NAME, version=version)
+    return f"{source.location.rstrip('/')}/{version}/{MANIFEST_NAME}"
+
+
+def _entry_url(source: ResolvedSource, relative: str, *, version: str) -> str:
+    """One entry's URL: a flat Release asset for ``github``, ``<base>/<version>/<path>`` else."""
+    if source.kind == "github":
+        return github_asset_url(source.location, github_asset_name(relative), version=version)
+    return f"{source.location.rstrip('/')}/{version}/{relative}"
+
+
+def _announcement(source: ResolvedSource, *, version: str) -> str | None:
+    """The one line naming where the payload comes from, or ``None`` for a local tree.
+
+    The fallback's own note is used as-is (it already names the absent path *and* the URL), so the
+    text a person reads is identical whether it arrives from :func:`cuda_state` or from the job.
+    """
+    if source.note is not None:
+        return source.note
+    if source.kind == "path":
+        return None
+    return f"downloading the payload from {_manifest_url(source, version=version)}"
+
+
+def _write_verified(
+    reader: BinaryIO, part: Path, entry: ManifestFile, *, origin: str | None = None
+) -> None:
+    """Stream ``reader`` into ``part``, hashing as it goes, and refuse a size/sha256 mismatch.
+
+    ``origin`` is the URL a remote entry came from, named in a refusal so a corrupted *download*
+    says which asset it was; a local read passes nothing, so its message names the entry only and
+    is unchanged.
+    """
+    where = f" from {origin}" if origin is not None else ""
     digest = hashlib.sha256()
     written = 0
     with part.open("wb") as handle:
@@ -442,10 +636,12 @@ def _write_verified(reader: BinaryIO, part: Path, entry: ManifestFile) -> None:
             digest.update(block)
             written += len(block)
     if written != entry.size:
-        raise PayloadError(f"{entry.path}: expected {entry.size} bytes, received {written}")
+        raise PayloadError(f"{entry.path}{where}: expected {entry.size} bytes, received {written}")
     actual = digest.hexdigest()
     if actual != entry.sha256:
-        raise PayloadError(f"{entry.path}: sha256 mismatch (expected {entry.sha256}, got {actual})")
+        raise PayloadError(
+            f"{entry.path}{where}: sha256 mismatch (expected {entry.sha256}, got {actual})"
+        )
 
 
 def _complete_matches(target: Path, manifest: PayloadManifest) -> bool:
@@ -479,6 +675,12 @@ def _report(progress: ProgressReporter | None, event: PayloadProgress) -> None:
     """Hand one progress event to the caller's reporter, if any."""
     if progress is not None:
         progress(event)
+
+
+def _report_detail(detail: DetailReporter | None, text: str) -> None:
+    """Hand one detail line to the caller's reporter, if any."""
+    if detail is not None:
+        detail(text)
 
 
 def _default_opener(url: str) -> BinaryIO:
