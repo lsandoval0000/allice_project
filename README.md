@@ -12,7 +12,7 @@ installer ran guided and `GET /health` reports `version:"0.1.1"`, while `v0.1.0`
 `b70fd93`, and 0.1.1 is tagged `v0.1.1` on `a4911ef`, the commit that carries this README.**
 This README describes the tree as it is on 2026-10-30, not the plan that produced it. Every
 behavioural claim below is traceable to a file in this repository (paths are cited inline) or to a
-dated measurement recorded in `.aiw/worklogs/allice-integration-polish.md`. Numbers that can drift
+dated measurement taken on the reference machine. Numbers that can drift
 (artifact hashes, gate counts, latency) are presented as measurements of a specific build, never as
 promises.
 
@@ -129,12 +129,16 @@ bubble instead of a reply, and `/diagnostics` reports the endpoint state.
 
 ## Cutting a release
 
-The shipped path is automated: push a `v<version>` tag and `.github/workflows/release.yml` builds and
-publishes it. A merge to `main` publishes nothing — `release/` is git-ignored, so no shippable file
-exists until CI builds one.
+The shipped path is automated: merge the PR that bumps the version and stop there —
+`.github/workflows/tag-on-merge.yml` creates the `v<version>` tag on the merge commit and starts
+`.github/workflows/release.yml`, which builds and publishes it. A merge that bumps nothing publishes
+nothing — `release/` is git-ignored, so no shippable file exists until CI builds one.
+
+When the merge workflow cannot run — a fork PR gets a read-only token, and pushing the tag needs
+`contents: write` — the fallback is unchanged: push the tag by hand and the tag-push trigger fires.
 
 ```bash
-git tag -a v0.1.1 -m "Allice 0.1.1"   # the version the three manifests already carry
+git tag -a v0.1.1 -m "Allice 0.1.1"   # fallback only: the version the three manifests already carry
 git push origin v0.1.1
 ```
 
@@ -480,10 +484,10 @@ measurement, not a guarantee).
 | Offline journey     | `cd core && uv run pytest -q -m e2e`                             | one process, no network, no window                                     |
 
 `addopts` excludes `gpu`, `embedding`, `live`, `notepad` and `e2e` (`core/pyproject.toml`), so the
-default Python gate needs neither a GPU, the weights, a desktop session nor a network. The only
-workflow, `.github/workflows/release.yml`, builds and publishes a tagged installer and runs no gates:
-every number above came from a person or an agent running the command, and the transcript is the
-evidence.
+default Python gate needs neither a GPU, the weights, a desktop session nor a network. The only two
+workflows, `.github/workflows/tag-on-merge.yml` and `.github/workflows/release.yml`, tag, build and
+publish an installer and run no gates: every number above came from a person or an agent running the
+command, and the transcript is the evidence.
 
 ## Known limitations
 
@@ -505,12 +509,11 @@ ship.
   before reaching the third application.
 - **No wake word.** Entry is push-to-talk, the tray item, or open-mic VAD — by design, but worth
   repeating because it is the most common assumption about this kind of app.
-- **CI builds installers but runs no gates.** `.github/workflows/release.yml` publishes a tagged
-  release and runs no test or lint, so a green Dependabot PR still means nothing until someone runs
-  the gate and pastes it.
+- **CI builds installers but runs no gates.** `.github/workflows/tag-on-merge.yml` tags the merge and
+  `.github/workflows/release.yml` publishes the tagged release; neither runs a test or lint, so a green
+  Dependabot PR still means nothing until someone runs the gate and pastes it.
 - **One moderate dependency advisory is still unnamed.** It is not identifiable from the tree — no
-  manifest, lockfile or worklog names it. The repository owner must read the Security tab; see
-  `.aiw/research/dependency-alerts-2026-10.md`.
+  manifest, lockfile or worklog names it. The repository owner must read the Security tab.
 - **The installer is unsigned.** SmartScreen warns on a downloaded copy; this is accepted for
   personal use.
 - **The clean-profile install test ran as a PATH-stripped, same-user launch.** This machine cannot
@@ -557,14 +560,13 @@ core/
   tests/             pytest suite; e2e/test_journey.py is the offline cross-feature journey
 scripts/             build-sidecar.ps1, build-payload.ps1, measure-task.py, icon generators
 docs/                e2e-runbook.md, e2e-evidence/
-.aiw/                plans, worklogs, research — not part of the product
 ```
 
 ## Conventions
 
 pnpm + Vite + TypeScript (strict) + Vitest + Biome for JS/TS; Cargo with `tauri = "2"`; uv + ruff +
-mypy (strict) + pytest for Python. Biome is scoped away from `src-tauri/`, `core/`, `assets/` and
-`.aiw/` so it can never rewrite Rust, Python or plan files.
+mypy (strict) + pytest for Python. Biome is scoped away from `src-tauri/`, `core/` and `assets/` so it
+can never rewrite Rust, Python or third-party asset bytes.
 
 Some strings are contracts read by more than one process: the `ALICE_PORT=` handshake, the
 `allice://sidecar-state` event, every name in `EVENT_NAMES`, window labels, settings key paths
@@ -578,9 +580,4 @@ compiles — a missing `core/dist-sidecar/allice-core` fails the build, not just
 - `docs/e2e-runbook.md` — the five live scenarios on an installed build, with their verdicts and the
   evidence each step leaves.
 - `docs/e2e-evidence/` — committed excerpts (the full raw captures are git-ignored).
-- `.aiw/research/dependency-map-2026-10.md` and `.aiw/research/dependency-alerts-2026-10.md` — what
-  ships, what is held, and why.
-- `.aiw/research/options-report.md` — background: the options considered before this shape was
-  chosen. Historical context only; it does not describe the current tree.
 - `core/README.md` — the Python side's own notes.
-- `.aiw/worklogs/allice-integration-polish.md` — the measurements behind every number in this file.

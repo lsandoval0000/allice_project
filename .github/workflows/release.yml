@@ -6,6 +6,15 @@
 # pushed `v*` tag: the tag *is* the version a person downloads, and the version guard below keeps
 # it honest.
 #
+# `workflow_dispatch` is here for one caller: `.github/workflows/tag-on-merge.yml`, which tags the
+# version-bump PR's merge commit and then dispatches this file at that tag. It cannot rely on the tag
+# push instead, because a tag pushed by a workflow's own `GITHUB_TOKEN` never fires another workflow
+# run (GitHub suppresses those events to stop recursion). A dispatch at ref `v<version>` sets
+# `github.ref`/`github.ref_name` exactly as the tag push did, and `github.ref_name` is the only ref
+# context this file reads — the concurrency group, both guard steps and the Release's `tag_name`. So
+# both entries run the same guard and publish the same way; the dispatch adds no second path through
+# this file, and a dispatch at anything but a `v<version>` tag is refused by the version guard.
+#
 # What the Release carries: the NSIS setup exe (`<productName>_<version>_x64-setup.exe`, both taken
 # from tauri.conf.json by the guard step), a zip of that same exe, and `SHA256SUMS.txt`. **Not** the
 # GPU payload: it is 2.47 GB of CUDA wheels that `makensis` cannot carry (see the header of
@@ -26,6 +35,8 @@ on:
   push:
     tags:
       - 'v*'
+  # Fired by `tag-on-merge.yml` at the tag ref; see the header for why the tag push cannot do this job.
+  workflow_dispatch:
 
 # Needed to create the Release and upload its assets.
 permissions:

@@ -1,0 +1,152 @@
+# Turns "merge the version-bump PR" into a released build, with no tag pushed by hand.
+#
+# Why this workflow exists at all: `release.yml` fires on a pushed `v*` tag, but a tag pushed by a
+# workflow using the default `GITHUB_TOKEN` does **not** fire a tag-push workflow run — GitHub
+# suppresses events caused by that token so a workflow cannot trigger itself into a loop. A tag alone
+# therefore publishes nothing. The chain has to be two acts: push the tag here (the tag stays the
+# released version, which is the contract `release.yml`'s version guard enforces), then dispatch
+# `release.yml` through the Actions API at that tag ref, which is the one entry point `GITHUB_TOKEN`
+# *can* fire.
+#
+# Nothing here builds or publishes. This workflow only decides whether a merge names a version that has
+# not been released yet, creates the tag on that merge commit, and asks `release.yml` to do the rest.
+#
+# Three states do nothing, on purpose:
+#   - a PR that closed without merging      -> the job-level `merged == true` guard below
+#   - a merge that carries no version bump  -> the version's tag already exists on the remote
+#   - a re-merge of an already-released tree -> the same existing-tag skip
+# The skip is the cheap first line only: `release.yml` still refuses a tag that disagrees with the
+# manifests, and still refuses to replace an existing Release.
+#
+# If the dispatch step fails *after* the tag was pushed, the tag is on the remote and a re-run of this
+# workflow would correctly do nothing. Start the build by hand instead — the tag is already there:
+# `gh workflow run release.yml --ref v<version>`.
+#
+# Every `uses:` is pinned to a full 40-hex commit SHA (with the readable ref in a trailing comment),
+# the same supply-chain rule `release.yml` states in its header: a tag or branch is mutable, and a
+# re-pointed ref between review and run is the hole this workflow must not have either.
+
+name: Tag on merge
+
+on:
+  pull_request:
+    types: [closed]
+    # Only `main` releases. A version bump merged into a topic branch must not burn the tag early.
+    branches: [main]
+
+permissions:
+  contents: write # push the annotated tag
+  actions: write # dispatch release.yml
+
+# Two merges land in order rather than racing to push the same tag ref.
+concurrency:
+  group: tag-on-merge
+  cancel-in-progress: false
+
+jobs:
+  tag-and-release:
+    name: Tag the merge commit and dispatch the release
+    # The whole guard: a PR that merely closed is not a release.
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # `merge_commit_sha` of a merged PR is the commit on `main` that carries the bump, and one commit
+      # is all a tag needs. Unlike `release.yml`, the checkout credential stays persisted (the default)
+      # because the tag push in a later step uses it.
+      - name: Check out the merge commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 1
+
+      # The version comes from `src-tauri/tauri.conf.json`, the manifest that names the installer. The
+      # other two manifests are compared here so this workflow cannot create a tag that `release.yml`
+      # would then refuse — a refused tag would exist, keep the version from ever being released again
+      # (the skip below), and leave the cleanup to a person.
+      - name: Decode the version and skip an already-released one
+        id: version
+        env:
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+
+          # The tag must name the merge commit, not whatever the checkout happened to leave behind.
+          if [ "$(git rev-parse HEAD)" != "$MERGE_SHA" ]; then
+            echo "::error::checked out $(git rev-parse HEAD) but the PR's merge commit is $MERGE_SHA - refusing to tag the wrong tree"
+            exit 1
+          fi
+
+          version=$(jq -r '.version' src-tauri/tauri.conf.json)
+          pkg=$(jq -r '.version' package.json)
+          py=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' core/pyproject.toml | head -1)
+
+          # `release.yml` refuses any other shape by name, so refuse it before a tag exists.
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::src-tauri/tauri.conf.json says version '$version', which is not MAJOR.MINOR.PATCH - release.yml would refuse the tag, so none is created"
+            exit 1
+          fi
+
+          # Same three manifests, same comparison, as `release.yml`'s guard: a bump that misses one of
+          # them would ship an installer whose name contradicts the app inside it.
+          mismatches=""
+          if [ "$version" != "$pkg" ]; then
+            mismatches="$mismatches package.json says $pkg;"
+          fi
+          if [ "$version" != "$py" ]; then
+            mismatches="$mismatches core/pyproject.toml says '$py';"
+          fi
+          if [ -n "$mismatches" ]; then
+            echo "::error::the merge commit says $version in src-tauri/tauri.conf.json but$mismatches bump all three manifests together before merging"
+            exit 1
+          fi
+
+          tag="v$version"
+          # The remote decides, never a local tag list: this runner has never seen the tags. `--refs`
+          # drops the `^{}` peeled lines an annotated tag also prints.
+          if git ls-remote --tags --refs origin "refs/tags/$tag" | grep -q .; then
+            echo "$tag already released; nothing to do"
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "$tag is new; tagging $MERGE_SHA and dispatching the build"
+          echo "tagged=true" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # Annotated, matching every existing tag (`git tag -l --format='%(contents:subject)'` reads
+      # `Allice 0.1.3`): a lightweight tag would lose the message that says what shipped.
+      - name: Create and push the annotated tag
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # An annotated tag needs a tagger identity and a hosted runner has none configured.
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git tag -a "$TAG" -m "Allice ${TAG#v}"
+          git push origin "refs/tags/$TAG"
+
+      # A dispatch at ref `v<version>` gives `release.yml` the same `github.ref_name` a tag push gave
+      # it, and that is the only context it reads (concurrency group, version guard, Release name). Do
+      # not replace this with a second tag push: that event is suppressed, the run would never start.
+      - name: Dispatch the release build at the tag
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # `--fail-with-body` makes any non-2xx fatal (a 204 with no body is the success answer), and
+          # the body it prints on failure is the API's reason: a bad ref, a missing `workflow_dispatch`
+          # on that tag, or a token without `actions: write`.
+          curl --silent --show-error --fail-with-body \
+            --request POST \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header 'Accept: application/vnd.github+json' \
+            --header 'X-GitHub-Api-Version: 2022-11-28' \
+            --data "$(printf '{"ref":"%s"}' "$TAG")" \
+            --write-out 'dispatched release.yml at %{url_effective}: HTTP %{http_code}\n' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/dispatches"
