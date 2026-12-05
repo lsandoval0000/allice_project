@@ -43,19 +43,19 @@ ask not to be.
   that user.** The model API key is read from the environment (`src-tauri/src/main.rs`), never written to
   `settings.json`.
 - **A dependency advisory whose vulnerable code is not in the shipped artefact.** Reachability is measured,
-  not assumed: `.aiw/research/dependency-map-2026-10.md` §5 splits shipped / downloaded-not-shipped /
-  dev-only per ecosystem, and a triage verdict of `unreachable` cites that measurement. It is still worth
-  reporting — it just may be answered with the evidence rather than a bump.
+  not assumed: the dependency pass split shipped / downloaded-not-shipped / dev-only per ecosystem, and a
+  triage verdict of `unreachable` cites that measurement. It is still worth reporting — it just may be
+  answered with the evidence rather than a bump.
 - **Missing hardening that is already recorded as a held decision** (`dependabot.yml`'s `ignore` list and
-  the map's do-not-bump table), unless you can show the hold's gate does not cover your case.
+  the dependency map's do-not-bump table), unless you can show the hold's gate does not cover your case.
 
 ## Known limits, stated rather than implied
 
 - **There is no CI in this repository.** No workflow runs on a pull request, so no automated test,
-  linter or dependency scan gates a change. Every bump is validated by a pasted command transcript in
-  `.aiw/worklogs/`, and `dependabot.yml` only opens the PR.
-- **Dependabot alerts are triaged by hand** into `.aiw/research/dependency-alerts-2026-10.md`, one row per
-  alert with a `reachable?` verdict and the gate that would prove a fix. "Zero alerts" is not the goal
-  and is not claimed; "every alert patched, or documented as unreachable or held with a reason" is.
+  linter or dependency scan gates a change. Every bump is validated by a pasted command transcript,
+  and `dependabot.yml` only opens the PR.
+- **Dependabot alerts are triaged by hand**, one row per alert with a `reachable?` verdict and the gate
+  that would prove a fix. "Zero alerts" is not the goal and is not claimed; "every alert patched, or
+  documented as unreachable or held with a reason" is.
 - **No secret is committed and none should be.** If you find one, treat it as a vulnerability: report it
   privately first so the credential can be rotated, and assume any key you saw is already burned.

@@ -7,7 +7,7 @@ suite cannot: **does the shipped artifact behave, on a real desktop, with a real
 microphone, a real camera and real windows?**
 
 - Owner of this document: SP-8 node 3.2. Owner of _executing_ it: node 3.3.
-- The five scenarios are the re-cut ones from `R-012` (`.aiw/plans/allice-integration-polish.md`).
+- The five scenarios are the re-cut ones from `R-012`.
   The 2026-10-23 draft described a product that no longer exists; nothing here is taken from it.
 - Every step below corresponds to a surface in this tree. Where a surface is named, the file that
   implements it is cited, so a step can be checked instead of trusted.
@@ -683,16 +683,18 @@ relaunch, for which no capture was started, and is evidenced by the DOM read (`r
 ## 10. Prior evidence this document was written against
 
 These are the earlier runs the scenarios above are cut from. Read them as **prior** evidence, not as
-the result of your run.
+the result of your run. Where a row names a worklog, that was the agent planning record kept while the
+run happened; it is not part of this repository, so the row is the pointer and the verdicts below are
+the evidence.
 
 | What                                                                   | Where                                                                                                           |
 | ---------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| SP-6's three-application verdict (criterion 1 CLOSED, with its limits) | `docs/e2e-evidence/criterion-1-verdict.md`, and the 16:45 entry in `.aiw/worklogs/allice-integration-polish.md` |
+| SP-6's three-application verdict (criterion 1 CLOSED, with its limits) | `docs/e2e-evidence/criterion-1-verdict.md`, and the SP-8 worklog entry of 16:45                                 |
 | The 2.1 arithmetic fixture (23 calls / 11 charged / 12 free)           | `docs/e2e-evidence/README.md`, `gr-032-b.rows.jsonl`, `gr-032-b.terminal.sse.log`                               |
-| The control loop's live behaviour, restart semantics, confirm latch    | `.aiw/worklogs/allice-computer-control.md`, `.aiw/worklogs/allice-integration-polish.md` (nodes 1.1–1.5, 2.2)   |
-| The skills/vision loop (proposal → accept → restart → run)             | `.aiw/worklogs/allice-skills-vision.md` (6.2 entries); `.aiw/worklogs/allice-integration-polish.md` (2.2, 4.5)  |
-| Packaging, the clean-profile run, the CUDA payload                     | `.aiw/worklogs/allice-integration-polish.md` (4.1–4.4)                                                          |
-| The wizard, diagnostics, tray states                                   | `.aiw/worklogs/allice-integration-polish.md` (5.1–5.5)                                                          |
+| The control loop's live behaviour, restart semantics, confirm latch    | the SP-6 and SP-8 worklogs (nodes 1.1–1.5, 2.2)                                                                 |
+| The skills/vision loop (proposal → accept → restart → run)             | the skills/vision worklog (6.2 entries); the SP-8 worklog (2.2, 4.5)                                            |
+| Packaging, the clean-profile run, the CUDA payload                     | the SP-8 worklog (4.1–4.4)                                                                                      |
+| The wizard, diagnostics, tray states                                   | the SP-8 worklog (5.1–5.5)                                                                                      |
 
 Evidence conventions: `docs/e2e-evidence/README.md` (committed trimmed excerpts; `raw/` is
 git-ignored and is quoted from, never linked as if it were in the repository).

@@ -11,7 +11,6 @@
       "!src-tauri",
       "!core",
       "!assets",
-      "!.aiw",
       "!public/live2d/live2dcubismcore.min.js",
       "!public/models/allice/*.json",
       "!public/models/allice/exp"

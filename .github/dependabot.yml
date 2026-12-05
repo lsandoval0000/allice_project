@@ -1,14 +1,14 @@
 # Dependabot — the three ecosystems this repository actually ships from.
 #
-# Measured 2026-10-30 (`.aiw/research/dependency-map-2026-10.md`):
+# Measured 2026-10-30:
 #   npm   /            package.json 5 runtime + 7 dev; pnpm-lock.yaml 129 entries
 #   cargo /src-tauri   Cargo.lock 507 crates
 #   uv    /core        uv.lock 119 packages; the interpreter is pinned to 3.13 by core/.python-version
 #
 # There is still NO CI in this repository (no `.github/workflows/`), and this file does not create one.
 # Dependabot can open a pull request; nothing runs on it. Every bump therefore lands with a pasted
-# command transcript in `.aiw/worklogs/allice-integration-polish.md` — a green check on the PR means
-# nothing until someone has run the gate and pasted it.
+# command transcript — a green check on the PR means nothing until someone has run the gate and
+# pasted it.
 #
 # Held packages (the do-not-bump table, dependency map §9) appear under `ignore` in their ecosystem
 # with the reason, so the updater cannot force a bump across a hold. A hold is a decision with a gate,
