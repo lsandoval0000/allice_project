@@ -17,9 +17,9 @@
 //! dispatched directly, never through the menu id routing).
 //!
 //! The two *avatar* items are both check items owned by the same polling discipline: "Show
-//! avatar" mirrors the overlay's real visibility (the window exists on demand, so the first
-//! use creates it), and "Drag avatar" is a *mode* the shell owns end to end — lifted by the
-//! first click, ended by the timer or by a second click that disarms it.
+//! avatar" mirrors the overlay's real visibility (the window is created at startup by `setup`
+//! and by the item itself afterwards), and "Drag avatar" is a *mode* the shell owns end to end —
+//! lifted by the first click, ended by the timer or by a second click that disarms it.
 //!
 //! The tray **icon** reports what the shell is doing, in one place, because it is the only surface
 //! that is visible while the chat window is hidden. There are five states and one rule of
@@ -251,10 +251,12 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     // Unchecked at build time: the poll below sets the real state, and a hard-coded
     // "checked" would claim a drag window that is not armed.
     let listen = CheckMenuItem::with_id(app, MENU_LISTEN, "Listening", true, false, None::<&str>)?;
-    // Unchecked at build time: the overlay does not exist yet, so the truth is "not shown".
-    // The tick mirrors the real window via the poll below — the same mechanism as "Show
-    // chat", for the same reason: the overlay is created on demand, so the mark is read
-    // from the window, never remembered.
+    // Unchecked at build time — truthfully so, because at this instant the overlay really is
+    // not up: `setup` creates it at startup through `open_overlay_window`, right after this
+    // menu is built, and its window appears on that worker thread a moment later. The tick
+    // mirrors the real window via the poll below — the same mechanism as "Show chat", for the
+    // same reason: the startup creation is only a request, so the mark is read from the
+    // window, never remembered.
     let toggle_avatar = CheckMenuItem::with_id(
         app,
         MENU_TOGGLE_AVATAR,
@@ -551,10 +553,11 @@ fn watch_drag_state(app: &AppHandle, item: CheckMenuItem<Wry>) {
     }
 }
 
-/// Keeps the "Show avatar" tick on the real overlay window: the overlay is created on demand
-/// and hidden by its own paths (the toggle, the settings, a future close), none of which tell
-/// the menu. Same shape as [`watch_chat_visibility`], for the same reason: a window that is
-/// not running yet reads as unchecked, never as a remembered guess.
+/// Keeps the "Show avatar" tick on the real overlay window: `setup` creates it at startup and
+/// the toggle creates it later, while the same toggle and the settings hide it, none of which
+/// tell the menu. Same shape as [`watch_chat_visibility`], for the same reason: a window that
+/// is not running yet reads as unchecked, never as a remembered guess — which is also the
+/// state the item is built with, before the startup creation lands.
 fn watch_avatar_visibility(app: &AppHandle, item: CheckMenuItem<Wry>) {
     let handle = app.clone();
     let spawned = thread::Builder::new()
@@ -736,6 +739,44 @@ mod tests {
         // The overlay can be shown by the settings and hidden by other means; a tick slower
         // than ~1 s would lie.
         assert!(AVATAR_VISIBILITY_POLL <= Duration::from_millis(1000));
+    }
+
+    /// The build-time state of the "Show avatar" tick must be the truth, and it is: `setup`
+    /// requests the overlay through `open_overlay_window` right after the tray is built, and that
+    /// creation lands on its worker thread a moment later — so at `init` time there is no window
+    /// yet, and unchecked is what the user would see if they opened the menu first. From the first
+    /// tick on, `watch_avatar_visibility` owns the mark, exactly like "Show chat".
+    ///
+    /// The comment beside the item is part of that contract: it is the only place a reader learns
+    /// why an unchecked item is not a lie, so it has to name the startup creation rather than the
+    /// overlay's absence.
+    #[test]
+    fn the_show_avatar_tick_is_built_unchecked_because_no_window_exists_yet() {
+        let source = include_str!("tray.rs");
+        let binding = source
+            .find("let toggle_avatar")
+            .expect("the Show avatar item is built in one place");
+        let statement = &source[binding..source.len().min(binding + 400)];
+        let listed = &statement[statement
+            .find("\"Show avatar\",")
+            .expect("the item is built from its visible label")..];
+        let enabled = listed.find("true").expect("the item must stay enabled");
+        let unchecked = listed
+            .find(concat!("fal", "se"))
+            .expect("the item is built unchecked");
+        assert!(
+            enabled < unchecked,
+            "Show avatar is enabled and unchecked: nothing is on screen when `init` runs"
+        );
+        // The stale rationale must be gone, and the new one has to name the startup request.
+        assert!(
+            !source.contains(concat!("the overlay does not ", "exist yet")),
+            "`setup` requests the overlay at startup now; that rationale no longer holds"
+        );
+        assert!(
+            source.contains(concat!("creates it at startup through `open_overlay_", "window`")),
+            "the comment must name the startup creation as the reason unchecked is honest"
+        );
     }
 
     /// The "Show chat" tick must not report a *minimized* window as shown: `IsWindowVisible`

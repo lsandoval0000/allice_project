@@ -102,6 +102,15 @@ fn main() {
         ])
         .setup(|app| {
             tray::init(app.handle())?;
+            // The avatar overlay is part of the app being up, so it is shown at startup too —
+            // through the same on-demand path the tray's "Show avatar" uses, so it keeps that
+            // size, the anchor contract and the drag machinery instead of a second creation
+            // path. Requested *after* the tray on purpose: the visibility poll can only mirror a
+            // window that exists, and it owns the menu tick from the moment this request lands
+            // (the window itself appears on the creation worker thread, a moment later).
+            if let Err(error) = windows::open_overlay_window(app.handle()) {
+                eprintln!("allice: could not show the avatar overlay: {error}");
+            }
             // The hotkey is installed after the tray: a binding the OS refuses must not stop the
             // shell from starting (the tray toggle still starts a turn without it).
             if let Err(error) = triggers::install(app.handle()) {
@@ -291,6 +300,52 @@ mod tests {
 
         // Opening setup must not be able to stop the shell from starting: a failure is logged.
         assert!(source.contains("allice: could not open the setup window: {error}"));
+    }
+
+    /// The avatar overlay belongs to a running app, so it is on screen at startup — not only after
+    /// the first tray click.
+    ///
+    /// Three things make this a wiring test rather than a style preference: the request comes
+    /// *after* `tray::init` (the visibility poll can only mirror a window that exists, and it owns
+    /// the menu tick from the moment creation lands), it goes through the one existing creation
+    /// path (`windows::open_overlay_window`, which owns size, placement and the drag machinery),
+    /// and it is unconditional — one call, logged on failure, outside the first-run branch.
+    #[test]
+    fn the_avatar_overlay_is_shown_at_startup() {
+        let source = include_str!("main.rs");
+        let tray = source
+            .find("tray::init(app.handle())?")
+            .expect("`setup` builds the tray first");
+        let overlay = source
+            .find("windows::open_overlay_window(app.handle())")
+            .expect("`setup` must show the avatar overlay at startup");
+        let first_run = source
+            .find("settings::settings_snapshot(app.handle().clone())")
+            .expect("`setup` asks whether a settings document exists");
+        let event_hook = source
+            .find(".on_window_event(on_window_event)")
+            .expect("the window event hook ends the builder chain");
+        assert!(
+            tray < overlay && overlay < first_run && overlay < event_hook,
+            "the overlay is requested inside `setup`, after the tray and outside the first-run branch"
+        );
+        // One unconditional request whose only guard is the error log: no setting, no `if`.
+        assert!(
+            source.contains(concat!(
+                "if let Err(error) = windows::open_overlay_",
+                "window(app.handle())"
+            )),
+            "the startup show is a single unconditional request through the existing path"
+        );
+        assert!(
+            source.contains("allice: could not show the avatar overlay: {error}"),
+            "a window that refuses to open must be logged, never fatal"
+        );
+        // A second creation path is exactly what this must not add.
+        assert!(
+            !source.contains(concat!("WebviewWindow", "Builder")),
+            "the overlay is created by `windows::open_overlay_window`, not here"
+        );
     }
 
     /// Abandoning setup (the window's X) must reveal the chat: a first-run profile whose setup was

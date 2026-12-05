@@ -1,6 +1,6 @@
 {
   "name": "allice",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Allice — Windows desktop AI companion (Tauri 2 shell + Python sidecar)",
