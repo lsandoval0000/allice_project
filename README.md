@@ -154,10 +154,19 @@ git push origin v0.1.1
 5. **Publish.** A GitHub Release `<productName> <version>` carrying the exe, the zip and
    `SHA256SUMS.txt`, with the SHA-256 in its body. Every action is pinned to a full commit SHA.
 
-The GPU payload is **not** part of a Release: it is 2.47 GB that `makensis` cannot carry, so
-`pnpm payload:build` never runs in CI. With no `payload/` folder beside the setup the finish page
-reports GPU acceleration unavailable, and the installed app fetches the payload later
-(Settings > Voice).
+The GPU payload is **not** part of the installer release: it is 2.47 GB that `makensis` cannot carry,
+so `pnpm payload:build` never runs in CI and the setup never embeds it. With no `payload/` folder
+beside the setup the finish page reports GPU acceleration unavailable, and the installed app fetches
+the payload later, on the **Add GPU acceleration** button (Settings > Voice).
+
+The payload has a Release of its own, tagged `payload-<version>` (`payload-1` today,
+`https://github.com/lsandoval0000/allice_project/releases/tag/payload-1`): `manifest.json` plus one
+flat asset per entry, because Release assets carry no directory layout. Publishing it is
+`pnpm payload:publish` (`scripts/publish-payload.ps1`), which verifies the staged tree against its
+own manifest and refuses to overwrite an existing `payload-<version>` tag. When a local `payload/`
+folder is absent the app downloads from that Release, saying so: the detail line names the manifest
+that was not there and the URL the bytes come from, and every file is checked against the
+manifest's size and sha256 before it is moved into place.
 
 `docs/release-checklist.md` is the manual checklist that preceded this workflow, with the 0.1.0 run's
 evidence; the workflow does not run the gates it describes.

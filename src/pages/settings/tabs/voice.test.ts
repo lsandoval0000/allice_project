@@ -620,15 +620,20 @@ describe("model acquisition (SP-8 4.2)", () => {
     expect(installed).toContain("Quit and reopen Allice to use GPU speech");
     expect(installed).not.toContain("needs no further download");
 
-    // An idle job with a note (no payload source) says where it looked.
-    expect(
-      prefetchLine(
-        parsePrefetchStatus({
-          ...IDLE,
-          detail: "no payload source: ALLICE_PAYLOAD_SOURCE is unset",
-        }),
-      ),
-    ).toContain("ALLICE_PAYLOAD_SOURCE");
+    // An idle job with a note says where it looked: the payload fallback names both the absent
+    // manifest and the URL it downloads from (the sentence `payload.resolve_source` writes; a deep
+    // install path leaves the backend's trailing provenance off the clipped detail).
+    const absent = "C:\\Program Files\\Allice\\payload\\1\\manifest.json";
+    const release =
+      "https://github.com/lsandoval0000/allice_project/releases/download/payload-1/manifest.json";
+    const fallback = prefetchLine(
+      parsePrefetchStatus({
+        ...IDLE,
+        detail: `no payload at ${absent}; downloading from ${release}`,
+      }),
+    );
+    expect(fallback).toContain(`no payload at ${absent}`);
+    expect(fallback).toContain("releases/download/payload-1/manifest.json");
   });
 
   it("summarises every family in words the card can show", () => {

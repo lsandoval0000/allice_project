@@ -29,11 +29,38 @@ half of this checklist for 0.1.1 and later. A merge to `main` publishes nothing.
 5. **Publish** — a GitHub Release `<productName> <version>` with the exe, the zip and `SHA256SUMS.txt`,
    the SHA-256 in the body, every action pinned to a full commit SHA. The GPU payload is **not**
    attached: `makensis` cannot carry it, and with no `payload/` folder beside the setup the finish page
-   offers no GPU step — the installed app fetches it later.
+   offers no GPU step — the installed app fetches it later from the payload Release (§0.1).
 
 What stays manual, and is what the record below covers: §2 (dependency pass), §3 (gates), §5–§8 (the
 install / chat / voice / diagnostics walk on the installed build) and §10 (cleanup). The workflow
 publishes an installer; it runs no tests.
+
+### 0.1. The CUDA payload Release — `payload-<version>`
+
+The payload is never an asset of an installer Release (§0 step 5): it has a Release of its own, tagged
+`payload-<version>` — `payload-1` today. One tag per payload version, never an in-place replacement,
+and `--latest=false` on creation, so this Release is never the repository's latest one. Publish when
+`PAYLOAD_VERSION` (`core/allice_core/voice/payload.py`) changes, or when the tree for a version that
+is not published yet is rebuilt:
+
+```powershell
+pnpm payload:publish                                    # scripts/publish-payload.ps1
+powershell -File scripts/publish-payload.ps1 -DryRun     # verify, map and plan; no network
+```
+
+The script hashes the staged `core/dist-payload/<version>/` tree against its own manifest (size and
+sha256, in the pass that reads it) before uploading, uploads `manifest.json` plus one flat asset per
+entry (`nvidia--cublas--bin--cublas64_12.dll`), and re-reads the Release afterwards: every expected
+asset present exactly once, at the exact byte size; `-VerifyHashes` also downloads and re-hashes each
+one. An existing `payload-<version>` tag is a refusal, never an overwrite — replaced bytes could never
+verify against an installed app's `.complete` marker — and the script prints the one destructive
+command with what it costs, for an operator to run on purpose.
+
+No app release is needed for a new payload: the app names the tag from its own `PAYLOAD_VERSION`, so a
+build carrying version `2` downloads `payload-2` through the same path and installs it under
+`%APPDATA%\Allice\payload\cuda\2`, beside the version 1 tree. With no `payload/` folder beside the
+app, Settings > Voice **Add GPU acceleration** downloads from that Release visibly — the detail line
+names the manifest that was absent and the URL the bytes come from.
 
 ---
 

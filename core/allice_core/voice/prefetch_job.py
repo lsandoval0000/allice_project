@@ -148,7 +148,8 @@ class PrefetchJob:
         payload are already installed, ``idle`` otherwise — so a reinstall reads ``cuda:"done"``
         without downloading anything, and "done" always means "installed", not "installed by this
         process". When the job itself has nothing to say (``idle``), the first family's own note
-        becomes the detail, so "no payload source: …" reaches the tab before the button is pressed.
+        becomes the detail, so "no payload at <manifest>; downloading from <url>" reaches the
+        tab before the button is pressed.
         """
         families = {name: self._family_status(name) for name in FAMILIES}
         detail = self._detail
