@@ -53,8 +53,11 @@ $root = (Resolve-Path -LiteralPath $RepoRoot).Path
 $separator = [System.IO.Path]::DirectorySeparatorChar
 
 # The payload this release ships. Both numbers are tripwires, not conveniences: a payload rebuild
-# that changes either one must move this record, `payload.py:80,94` and `allice-finish.nsh:13,14`
-# together, which is exactly the drift the three-way guard below refuses to let through.
+# that changes either one must move this record, `payload.py` `PAYLOAD_VERSION` and
+# `CUDA_PAYLOAD_MB`, and `allice-finish.nsh` `ALLICE_PAYLOAD_VERSION` and `ALLICE_PAYLOAD_MB`,
+# together - the constants are named, never their line numbers, because a header paragraph moves
+# the lines and a stale reference is worse than none. This is exactly the drift the three-way guard
+# below refuses to let through.
 $RECORDED_PAYLOAD_FILES = 22
 $RECORDED_PAYLOAD_BYTES = [int64]2474120478
 
@@ -184,7 +187,7 @@ try {
     throw "payload bytes drift: the $($payloadOnDisk.Count) files under $payloadSource total $diskBytes bytes, but $manifestSource records totalBytes $manifestTotalBytes - run pnpm payload:build"
   }
   if ($payloadOnDisk.Count -ne $RECORDED_PAYLOAD_FILES -or $diskBytes -ne $RECORDED_PAYLOAD_BYTES) {
-    throw ("the payload is not the one this release records: measured $($payloadOnDisk.Count) file(s) / $diskBytes bytes, the release record says $RECORDED_PAYLOAD_FILES file(s) / $RECORDED_PAYLOAD_BYTES bytes - move the record, payload.py:80,94 and allice-finish.nsh:13,14 together")
+    throw ("the payload is not the one this release records: measured $($payloadOnDisk.Count) file(s) / $diskBytes bytes, the release record says $RECORDED_PAYLOAD_FILES file(s) / $RECORDED_PAYLOAD_BYTES bytes - move the record, payload.py PAYLOAD_VERSION/CUDA_PAYLOAD_MB and allice-finish.nsh ALLICE_PAYLOAD_VERSION/ALLICE_PAYLOAD_MB together")
   }
 
   # --- recreate release/ in place -------------------------------------------------------------

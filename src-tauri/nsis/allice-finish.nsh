@@ -9,6 +9,18 @@
 ; The payload is never embedded in the setup: the finish page only offers to start the installed
 ; app once with `--gpu-setup "<dir>"`, and the app runs the existing install_cuda() job with the
 ; payload folder that sits beside the setup.
+;
+; Uninstall cleanup (the second contract in this file): the fork's Section Uninstall inserts
+; `NSIS_HOOK_POSTUNINSTALL` at installer.nsi:938-939 (upstream tauri-cli-v2.12.4's own call site,
+; installer.nsi:3377-3378 in the generated copy), and that macro below deletes
+; `$APPDATA\Allice\payload` — every version and family of the per-user CUDA runtime the app copied
+; there, ALLICE_PAYLOAD_MB of re-downloadable bytes. An uninstaller that leaves 2.4 GB of runtime on
+; disk only to make the next install fetch the same bytes again is not doing its job. The rest of
+; the data home is deliberately preserved: `settings.json`, `allice.db` and `models\` are the user's
+; own state, worth more than the disk they occupy, and no uninstaller should delete them. One known
+; limitation, stated rather than hidden: the hook only knows the default data home
+; (`%APPDATA%\Allice`), so a run that relocated it through the data-dir override keeps its payload
+; wherever that override pointed — the uninstaller has no way to see that choice.
 
 !define ALLICE_PAYLOAD_VERSION "1"   ; mirrors core/allice_core/voice/payload.py:80 PAYLOAD_VERSION
 !define ALLICE_PAYLOAD_MB "2474"     ; mirrors core/allice_core/voice/payload.py:94 CUDA_PAYLOAD_MB
@@ -82,5 +94,24 @@ Var AlliceGpuChecked   ; BM_GETCHECK result read in the click handler and in LEA
       Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --gpu-setup "$EXEDIR\payload"'
     ${EndIf}
   FunctionEnd
+
+!macroend
+
+; ---------------------------------------------------------------- uninstall cleanup
+
+!macro NSIS_HOOK_POSTUNINSTALL
+
+  ; The payload belongs to this user's profile, so resolve $APPDATA in the current-user context —
+  ; the same SetShellVarContext the fork uses before it deletes $APPDATA\${BUNDLEID}.
+  SetShellVarContext current
+
+  ; An app update runs this same uninstaller with /UPDATE and copies no payload back, so deleting
+  ; the tree there would charge every patch a full re-download of ALLICE_PAYLOAD_MB. Only a real
+  ; uninstall cleans it; the guard is the template's own ($UpdateMode <> 1 at installer.nsi:923).
+  ${If} $UpdateMode <> 1
+    ; Plain RMDir /r: it removes the whole tree, and on a path that does not exist it is already a
+    ; silent no-op (NSIS only sets the error flag), so an existence check here would change nothing.
+    RMDir /r "$APPDATA\Allice\payload"
+  ${EndIf}
 
 !macroend

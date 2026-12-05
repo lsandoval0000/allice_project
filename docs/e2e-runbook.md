@@ -95,7 +95,10 @@ compile time), which is why `bundle` runs `sidecar:build` first.
   no prompt.
 - `/S` (silent) writes **no installer log**; the exit code, the installed tree and the
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Allice` entry are the record.
-- Uninstalling removes `%LOCALAPPDATA%\Allice` and leaves `%APPDATA%\Allice` untouched.
+- Uninstalling removes `%LOCALAPPDATA%\Allice` and, through the `NSIS_HOOK_POSTUNINSTALL` hook in
+  `src-tauri/nsis/allice-finish.nsh`, the re-downloadable `%APPDATA%\Allice\payload` tree (every
+  version) — the rest of the data home (`settings.json`, `allice.db`, `models\`) is left untouched.
+  An app update keeps the payload: the hook skips when the uninstaller runs with `/UPDATE`.
 
 ```powershell
 Start-Process "<path>\Allice_0.1.0_x64-setup.exe" -ArgumentList "/S" -Wait -PassThru |
