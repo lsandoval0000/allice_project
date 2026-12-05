@@ -50,4 +50,4 @@ The overlay loads exactly one URL, `MODEL_URL` in `src/pages/overlay/model.ts`:
   (`public/live2d/README.md`), and a second pack would need its own terms record beside it.
 
 The runtime side of the avatar (engine, core, parameters, lip sync, roaming) is documented in
-`public/live2d/README.md` and in the sub-plan `.aiw/plans/allice-avatar-overlay.md`.
+`public/live2d/README.md`.

@@ -7,7 +7,7 @@ they exist only on the machine that ran it).
 
 ## The criterion (quoted)
 
-From `.aiw/plans/allice-computer-control.md:8`:
+From SP-6's plan:
 
 > - [ ] A natural-language task ("open Notepad, write 'hola', save it") executes across ≥3 windows/apps using UIA-first actions with SendInput fallback, audited step-by-step in a visible task panel.
 
@@ -154,5 +154,4 @@ Explorer create-and-rename run (`ctrl+shift+n`, `type_text`, `f2`, `enter`).
   71 rows, footer, tone).
 
 All three are git-ignored (`.gitignore:39`), so they are not in the repository; the numbers above are
-quoted from them and from the worklog entry of 2026-10-29 16:45
-(`.aiw/worklogs/allice-integration-polish.md`).
+quoted from them and from the SP-8 worklog entry of 2026-10-29 16:45.

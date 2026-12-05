@@ -1,15 +1,42 @@
 # Release checklist — `Allice`
 
 - **Current version (live tree):** `0.1.3` — carried by `package.json`, `src-tauri/Cargo.toml`,
-  `src-tauri/tauri.conf.json` and `core/pyproject.toml`, tagged `v0.1.2` on `e89c4a4` (`v0.1.3` is not tagged yet). Cutting a
-  release is a tag push today (§0).
+  `src-tauri/tauri.conf.json` and `core/pyproject.toml`; `v0.1.3` is tagged on `d923189`, the merge
+  commit of its version-bump PR, and that Release is published. Cutting a release is one act — merge the
+  PR that bumps the version; the tag and the release build follow (§0).
 - **Executed run recorded below:** `0.1.0`, the first release (2026-10-30). Its numbers, artifacts and
   evidence are that run's, kept as measured.
 
-## 0. Automated release — pushing a `v*` tag
+## 0. Automated release — merging the version-bump PR
 
 `.github/workflows/release.yml` (GitHub Actions, `windows-latest`) replaces the manual build-and-stage
-half of this checklist for 0.1.1 and later. A merge to `main` publishes nothing.
+half of this checklist for 0.1.1 and later. Releasing is one act: **merge the PR that bumps the version
+and stop there** — no `git tag`, no `git push origin v…`. `.github/workflows/tag-on-merge.yml` reads the
+merged version, creates the tag and starts the build.
+
+**The chain is two workflows, for one reason.** A tag pushed by a workflow's own `GITHUB_TOKEN` does
+not fire a tag-push workflow run: GitHub suppresses events caused by that token so a workflow cannot
+trigger itself into a loop. So `tag-on-merge.yml` pushes the annotated tag `v<version>`
+(`Allice <version>`, the shape every tag in `git tag -l` has) on the PR's merge commit, then dispatches
+`release.yml` through the Actions API at that tag ref — the one trigger that token can fire.
+`release.yml`'s `workflow_dispatch:` entry exists only for this caller.
+
+**When it does nothing.** `tag-on-merge.yml` runs when a PR closes against `main` and stops before any
+tag if `merged` is false (a PR that was only closed). It skips with `v<version> already released;
+nothing to do` when `git ls-remote --tags --refs origin` already has the tag, so a merge without a version
+bump and a re-merge of an already-released tree both end there, with no build. Before tagging it also
+refuses — creating no tag — when `package.json` or `core/pyproject.toml` disagree with
+`src-tauri/tauri.conf.json`, or when the version is not `MAJOR.MINOR.PATCH`: a tag `release.yml` would
+refuse would otherwise exist on the remote and block that version from ever being released.
+
+**Fallbacks.** If the dispatch step fails *after* the tag was pushed, the tag is on the remote and a
+re-run of the merge workflow would correctly only skip it; start the build by hand with
+`gh workflow run release.yml --ref v<version>`. If the workflow cannot run at all — a fork PR gets a
+read-only token, and the push needs `contents: write` — the old manual path still works:
+`git tag -a v<version> -m "Allice <version>" <merge commit>` then `git push origin v<version>`, which
+fires the tag-push trigger `release.yml` has always had.
+
+The five steps `release.yml` runs once either entry starts it — unchanged by the chain:
 
 1. **Duplicate-release refusal first** — `gh api …/releases/tags/<tag>`: only a parsed `HTTP 404`
    continues; `200`, an unparsed response or any other status stops the run *before* the ~1 h build,
@@ -113,8 +140,8 @@ fourth of these (`Cargo.toml` is not read); this manual step stays the only plac
 
 ## 2. Dependency pass closed (branch 7) — PASS, by record
 
-Quoted from `.aiw/research/dependency-map-2026-10.md` and
-`.aiw/research/dependency-alerts-2026-10.md`; not re-derived here.
+Quoted from the dependency pass of 2026-10-30 — its map (the `§` references below) and its alert
+triage — whose working notes are not part of this repository; not re-derived here.
 
 | what                                 | record                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

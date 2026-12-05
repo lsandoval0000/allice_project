@@ -40,7 +40,7 @@ The Cubism **core** under `public/live2d/` has its own separate obligations
 
 ## Notes on what is deliberately absent
 
-Recorded in the sub-plan, `allice-avatar-overlay.md` (node 2.1, re-run):
+Recorded when the pack was vendored (node 2.1, re-run):
 
 - **`motions/` is not vendored and the manifest's `Motions` block is stripped.** The code-driven
   idle/blink/sway (node 7.1) is the only motion source; the engine's motion manager therefore has
