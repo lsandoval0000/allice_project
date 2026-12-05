@@ -319,6 +319,58 @@ def test_a_corrupted_release_asset_names_the_url_and_installs_nothing(tmp_path: 
     assert not list((destination / ".tmp").glob("*.part"))
 
 
+def test_a_zero_byte_entry_is_created_locally_and_never_fetched(tmp_path: Path) -> None:
+    """GitHub refuses 0-byte Release assets (``Bad Content-Length``), so the app writes that file.
+
+    The empty entry is still a manifest entry like any other: it lands at its usual relative path,
+    it is verified by hashing what was written (the digest of no bytes is the digest the manifest
+    records), and the ``.complete`` marker still covers it. What changes is only that no URL is
+    opened for it - which is why the opener here serves the manifest and the one non-empty asset
+    and raises for anything else: a stray fetch would turn into the failure the app must not have.
+    """
+    empty_entry = "nvidia/cublas/bin/__init__.py"
+    fetched_entry = "nvidia/cudnn/bin/cudnn_ops64_9.dll"
+    files = {empty_entry: b"", fetched_entry: b"fake cudnn"}
+    served = {
+        github_asset_url(OFFICIAL_PAYLOAD_REPO, MANIFEST_NAME): _manifest_document(files),
+        github_asset_url(OFFICIAL_PAYLOAD_REPO, github_asset_name(fetched_entry)): b"fake cudnn",
+    }
+    seen: list[str] = []
+    details: list[str] = []
+
+    def opener(url: str) -> io.BytesIO:
+        seen.append(url)
+        if url not in served:
+            raise OSError(f"no Release asset at {url} (GitHub cannot store a 0-byte asset)")
+        return io.BytesIO(served[url])
+
+    destination = tmp_path / "dest"
+    target = install_cuda(
+        source=OFFICIAL_PAYLOAD_REPO,
+        destination=destination,
+        opener=opener,
+        detail=details.append,
+    )
+
+    empty = target / empty_entry
+    assert empty.is_file(), "the bootstrapping package file still exists in the destination"
+    assert empty.stat().st_size == 0
+    assert _digest(empty.read_bytes()) == _digest(b""), "hashed like every other entry"
+    assert (target / fetched_entry).read_bytes() == b"fake cudnn"
+    assert not list((target / ".tmp").glob("*.part"))
+    assert _marker(target)["manifestSha256"] == _digest(_manifest_document(files))
+    # The one URL that is never built for a 0-byte entry, and the exact set that is.
+    empty_url = github_asset_url(OFFICIAL_PAYLOAD_REPO, github_asset_name(empty_entry))
+    assert empty_url not in seen, "no bytes to download, so no URL is opened for it"
+    assert seen == [
+        github_asset_url(OFFICIAL_PAYLOAD_REPO, MANIFEST_NAME),
+        github_asset_url(OFFICIAL_PAYLOAD_REPO, github_asset_name(fetched_entry)),
+    ]
+    assert any("empty" in text for text in details), (
+        f"one line says the empty entry is written locally: {details}"
+    )
+
+
 def test_a_release_that_cannot_be_reached_names_the_url_it_failed_on(tmp_path: Path) -> None:
     absent = tmp_path / "absent"
 

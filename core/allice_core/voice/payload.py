@@ -29,6 +29,14 @@ be downloaded, a fallback that then fails names that URL, and the fallback is lo
 level. That one repository is the only URL compiled into the app; a configured ``https://`` or
 ``github://`` source is used exactly as configured.
 
+One exception, forced by GitHub itself: a Release **cannot store a 0-byte asset** (the upload API
+answers ``Bad Content-Length``), so an entry whose manifest ``size`` is ``0`` — the payload carries
+one, ``nvidia/curand/bin/__init__.py`` — is **written locally** for a GitHub source instead of being
+fetched. It is still verified like every other entry: the file is the empty file, hashing it must
+produce the digest the manifest recorded, and the ``.complete`` marker covers it. Nothing else about
+the destination changes, and a ``url`` or ``path`` source is untouched (it fetches or copies what
+it has always fetched or copied).
+
 The manifest is the trust root. It lists every file with ``path``, ``size`` and ``sha256``; each
 file is written to ``<destination>/.tmp/<name>.part``, compared with the manifest, and only then
 moved into place, and the ``.complete`` marker — carrying the manifest's own sha256 — is written
@@ -45,6 +53,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -427,7 +436,9 @@ def install_cuda(
     an entry is read from. When the source had to fall back to the official Release, or is remote at
     all, ``detail`` receives one line naming what will be downloaded before the transfer starts (and
     the fallback is logged as a warning); a fallback that then fails raises with that note in front
-    of the URL that failed.
+    of the URL that failed. A GitHub source adds one short line when the manifest lists an entry of
+    ``0`` bytes, because that file is created here rather than downloaded (GitHub refuses 0-byte
+    Release assets) — see :func:`_copy_entry`.
 
     Idempotent: a destination whose ``.complete`` marker already carries this manifest's digest is
     returned untouched (a reinstall reads ``done`` instead of downloading 2 474 MB again).
@@ -456,6 +467,18 @@ def install_cuda(
     if _complete_matches(target, manifest):
         logger.info("the cuda payload in %s is already installed", target)
         return target
+
+    if resolved.kind == "github":
+        # A Release cannot store a 0-byte asset, so those entries are written here. One line, in the
+        # same detail style as the source announcement, and only when there is something to say.
+        empty = [entry.path for entry in manifest.files if entry.size == 0]
+        if empty:
+            note = (
+                f"{len(empty)} empty entr{'y is' if len(empty) == 1 else 'ies are'} created locally "
+                f"(GitHub refuses 0-byte Release assets): {', '.join(empty)}"
+            )
+            logger.info("cuda payload: %s", note)
+            _report_detail(detail, note)
 
     tmp = target / TMP_DIRNAME
     tmp.mkdir(parents=True, exist_ok=True)
@@ -568,7 +591,17 @@ def _copy_entry(
     part: Path,
     opener: UrlOpener,
 ) -> None:
-    """Fetch (URL, GitHub Release) or read (path) one entry into ``part`` and verify it."""
+    """Fetch (URL, GitHub Release) or read (path) one entry into ``part`` and verify it.
+
+    A GitHub Release is a remote source with one difference, and it is GitHub's: a 0-byte asset
+    cannot be uploaded (``Bad Content-Length``), so an entry whose manifest ``size`` is ``0`` is
+    written here as the empty file rather than fetched. Verification is not skipped — the empty
+    bytes go through the same :func:`_write_verified` pass, whose size and sha256 checks must agree
+    with the manifest entry, exactly as they do for a downloaded DLL.
+    """
+    if source.kind == "github" and entry.size == 0:
+        _write_verified(io.BytesIO(b""), part, entry)
+        return
     if source.kind != "path":
         url = _entry_url(source, entry.path, version=version)
         try:

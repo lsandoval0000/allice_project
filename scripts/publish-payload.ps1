@@ -27,6 +27,13 @@
 # no way for the app to say why. The client's destination layout is untouched - only the URL an
 # entry comes from changed.
 #
+# **Zero bytes cannot be published.** GitHub's asset upload answers `Bad Content-Length` for a
+# 0-byte file (measured on the real `payload-1` upload, not assumed). The payload carries exactly
+# one - `nvidia/curand/bin/__init__.py` - and for a GitHub source the app writes that file itself
+# from the manifest, because the digest of no bytes is the digest the manifest records. This script
+# therefore plans, uploads and post-verifies `manifest.json` plus every *non-empty* entry, and says
+# on one line which entries it left out and why.
+#
 # **Never overwrite.** A published asset cannot be replaced, and delete-and-reupload would change
 # bytes an installed app has already recorded in its `.complete` marker. An existing
 # `payload-<version>` tag is therefore a refusal that prints the one destructive command an operator
@@ -290,10 +297,20 @@ try {
       Size = $manifestSize
       Sha256 = $manifestSha
     })
+  # GitHub refuses 0-byte Release assets, so those entries are not published at all: the app writes
+  # the file itself from the manifest (`payload.py _copy_entry`). What the Release must contain is
+  # therefore manifest.json plus every non-empty entry - 22 assets today, not 23 - and that is the
+  # set the post-upload check below compares against, so re-reading a real Release passes.
+  $skipped = [System.Collections.Generic.List[object]]::new()
+  $assetBytes = $manifestSize
   foreach ($asset in $planned) {
+    if ($asset.Size -eq 0) {
+      $skipped.Add($asset)
+      continue
+    }
     $assets.Add($asset)
+    $assetBytes += $asset.Size
   }
-  $assetBytes = $verifiedBytes + $manifestSize
 
   # --- the Release it publishes to ------------------------------------------------------------
   $tag = $RELEASE_TAG_PREFIX + $version
@@ -324,7 +341,10 @@ try {
   Write-Output ('  manifest: {0:N0} bytes, sha256 {1}' -f $manifestSize, $manifestSha)
   Write-Output ('  release:  {0} on {1}' -f $tag, $repoLabel)
   Write-Output ('  verified: {0} entries against manifest.json - size and sha256, one hash per file' -f $entries.Count)
-  Write-Output ('  assets:   {0} planned (manifest.json + {1}), {2:N0} bytes ({3:N0} payload + {4:N0} manifest)' -f $assets.Count, $entries.Count, $assetBytes, $verifiedBytes, $manifestSize)
+  Write-Output ('  assets:   {0} planned (manifest.json + {1} non-empty entries), {2:N0} bytes ({3:N0} payload + {4:N0} manifest)' -f $assets.Count, ($assets.Count - 1), $assetBytes, $verifiedBytes, $manifestSize)
+  foreach ($asset in $skipped) {
+    Write-Output ('  skipped:  {0} ({1:N0} B) - GitHub refuses 0-byte Release assets; the app writes this file itself from the manifest' -f $asset.Relative, $asset.Size)
+  }
   $shown = 0
   foreach ($asset in $assets) {
     $shown += 1
