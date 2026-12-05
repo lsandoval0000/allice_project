@@ -1,9 +1,13 @@
 //! Window lifecycle for the Allice shell.
 //!
-//! Only `chat` is declared in `tauri.conf.json`, so only `chat` exists at startup. `settings` and
-//! `overlay` are created on demand: booting every window hurts startup time and runs into the
-//! known multi-monitor window bug (tauri#14019), which is also why any further window must be
-//! created after them, one at a time.
+//! Only `chat` is declared in `tauri.conf.json`, so only `chat` exists before `setup` runs.
+//! `settings`, `overlay` and `confirm` are created on demand: booting every window from the config
+//! hurts startup time and runs into the known multi-monitor window bug (tauri#14019), which is
+//! also why any further window must be created after them, one at a time. The avatar overlay is
+//! the one window the shell asks for at startup — `setup` calls [`open_overlay_window`] right
+//! after the tray — and it still goes through that same serialized path instead of a declaration
+//! in the config, so the startup window is the click's window: same size, same anchor, same drag
+//! machinery.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -692,7 +696,8 @@ fn hide_chat(app: &AppHandle) {
 /// thread because building a WebView2 window inside a Win32 message dispatch deadlocks (the
 /// known-issues note on `WebviewWindowBuilder::new`), and the pending flag turns a second
 /// request in the same tick into a no-op. The overlay is also the window the tauri#14019 note
-/// is about: asked for on demand, created serially, never at boot.
+/// is about: created serially by this path, one request at a time, never by the config's own boot
+/// sequence — at startup (`setup` asks for it right after the tray) exactly like from the menu.
 pub fn open_overlay_window(app: &AppHandle) -> tauri::Result<()> {
     if focus_existing_overlay(app)? {
         return Ok(());
@@ -1339,7 +1344,9 @@ mod tests {
     }
 
     /// Same rule as the settings window, and the reason the tauri#14019 note exists: a window
-    /// declared in `tauri.conf.json` is created at boot, which is the path this window avoids.
+    /// declared in `tauri.conf.json` is created by Tauri's own boot sequence, outside the
+    /// serialized creation path `open_overlay_window` provides — and that path is the one this
+    /// window keeps even when it is shown at startup.
     #[test]
     fn overlay_window_is_not_declared_for_startup() {
         let config = include_str!("../tauri.conf.json");

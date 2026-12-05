@@ -288,7 +288,8 @@ Kokoro, the avatar's emotion — and reports its own timing.
   load failure (`whisper weights … are incomplete`), which resolves only when the job finishes.
 - Voice is on (Settings → **Voice** → enable), and you know the trigger mode
   (`triggerMode`: `push-to-talk` or `open-mic`).
-- The avatar is visible: tray → **Show avatar** (overlay window `Allice Avatar`).
+- The avatar overlay (`Allice Avatar`) is up: it is shown at app start, and tray → **Show avatar**
+  toggles it.
 
 A turn starts from exactly three triggers — the global push-to-talk hotkey
 (`voice.hotkey`, default `Ctrl+Shift+Space`), the tray **Listening** toggle, and open-mic VAD. There
