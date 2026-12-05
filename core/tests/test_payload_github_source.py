@@ -106,6 +106,19 @@ def _release_opener(
     return opener
 
 
+def _url_source_opener(manifest: bytes, served: bytes) -> UrlOpener:
+    """Serve an ``https://`` source: the manifest, and ``served`` for every entry URL.
+
+    What an entry URL answers is the variable here, so a corrupted or truncated transfer is driven
+    through the same seam the app uses, with no network.
+    """
+
+    def opener(url: str) -> io.BytesIO:
+        return io.BytesIO(manifest if url.endswith(MANIFEST_NAME) else served)
+
+    return opener
+
+
 def _marker(target: Path) -> dict[str, object]:
     document = json.loads((target / COMPLETE_MARKER).read_text(encoding="utf-8"))
     assert isinstance(document, dict)
@@ -317,6 +330,43 @@ def test_a_corrupted_release_asset_names_the_url_and_installs_nothing(tmp_path: 
     assert not (destination / victim).exists()
     assert not (destination / COMPLETE_MARKER).exists()
     assert not list((destination / ".tmp").glob("*.part"))
+
+
+def test_a_url_source_keeps_the_baseline_verification_message(tmp_path: Path) -> None:
+    """S2 froze the ``https://`` kind's failure text; only a GitHub asset names its origin.
+
+    ``https://`` is the *pre-existing* source kind: the feature doc requires its failure and detail
+    lines to survive unchanged, and its baseline rendering was ``<path>: sha256 mismatch (expected
+    <hex>, got <hex>)`` and ``<path>: expected <n> bytes, received <m>`` - no `` from <url>`` clause.
+    That clause belongs to the new ``github://`` kind, whose assets have no directory layout and so
+    cannot be identified by path alone (pinned by
+    ``test_a_corrupted_release_asset_names_the_url_and_installs_nothing``).
+    """
+    entry = "nvidia/cudnn/bin/cudnn_ops64_9.dll"
+    good = b"ten!bytes!"
+    corrupt = b"tXn!bytes!"
+    base = "https://payload.test/allice"
+    manifest = _manifest_document({entry: good})
+
+    with pytest.raises(PayloadError) as truncated:
+        install_cuda(
+            source=base,
+            destination=tmp_path / "short",
+            opener=_url_source_opener(manifest, b"short"),
+        )
+    assert str(truncated.value) == f"{entry}: expected {len(good)} bytes, received 5"
+    assert " from http" not in str(truncated.value)
+
+    with pytest.raises(PayloadError) as mismatched:
+        install_cuda(
+            source=base,
+            destination=tmp_path / "digest",
+            opener=_url_source_opener(manifest, corrupt),
+        )
+    assert str(mismatched.value) == (
+        f"{entry}: sha256 mismatch (expected {_digest(good)}, got {_digest(corrupt)})"
+    )
+    assert " from http" not in str(mismatched.value)
 
 
 def test_a_zero_byte_entry_is_created_locally_and_never_fetched(tmp_path: Path) -> None:

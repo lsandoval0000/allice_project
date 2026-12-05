@@ -293,6 +293,20 @@ def _configured_source() -> str:
     return os.environ.get(PAYLOAD_SOURCE_ENV, "").strip()
 
 
+def _classify_source(base: str) -> ResolvedSource:
+    """``base`` as it is written, with no fallback: a Release, an http(s) base URL, or a path.
+
+    The fallback is an *install* decision (:func:`resolve_source`), never a reader's: a function
+    asked to read one source's manifest must not silently fetch another host's, and the baseline
+    behaviour of a missing local manifest — a refusal naming the path it looked for — stays.
+    """
+    if is_github_source(base):
+        return ResolvedSource("github", base)
+    if is_url(base):
+        return ResolvedSource("url", base)
+    return ResolvedSource("path", base)
+
+
 def resolve_source(
     source: str | None = None, *, version: str = PAYLOAD_VERSION
 ) -> ResolvedSource:
@@ -306,15 +320,18 @@ def resolve_source(
     absent and the URL the bytes will come from. That note is the visibility the fallback must
     have: nothing here ever guesses silently (SP-8 4.4's "say what you looked for" rule, one level
     up).
+
+    This is the *install* path's resolution (:func:`install_cuda`) and the state line's
+    (:func:`cuda_state`), both of which tell the person what will happen. A reader uses
+    :func:`_classify_source` instead: :func:`load_manifest` reads exactly the source it is given.
     """
     base = payload_source() if source is None else source
-    if is_github_source(base):
-        return ResolvedSource("github", base)
-    if is_url(base):
-        return ResolvedSource("url", base)
-    manifest = Path(base) / version / MANIFEST_NAME
+    resolved = _classify_source(base)
+    if resolved.kind != "path":
+        return resolved
+    manifest = Path(resolved.location) / version / MANIFEST_NAME
     if manifest.is_file():
-        return ResolvedSource("path", base)
+        return resolved
     # Two different facts, two different sentences: a source that was never configured, and a
     # source that *was* configured (a release spawn always sets it) whose manifest is missing.
     # Order matters: the detail line is clipped at a fixed length further up, so the absent manifest
@@ -385,16 +402,20 @@ def load_manifest(
     version: str = PAYLOAD_VERSION,
     opener: UrlOpener | None = None,
 ) -> PayloadManifest:
-    """Read and validate the manifest (the trust root) for ``source``'s resolved kind.
+    """Read and validate the manifest (the trust root) of exactly ``source``.
 
-    ``source`` defaults to :func:`payload_source`, and :func:`resolve_source` decides what it means:
-    ``<path>/<version>/manifest.json`` on disk, ``<base>/<version>/manifest.json`` for an http(s)
-    base URL, or the ``manifest.json`` **asset** of the ``payload-<version>`` Release for a
+    ``source`` defaults to :func:`payload_source`, and :func:`_classify_source` decides what it
+    means: ``<path>/<version>/manifest.json`` on disk, ``<base>/<version>/manifest.json`` for an
+    http(s) base URL, or the ``manifest.json`` **asset** of the ``payload-<version>`` Release for a
     ``github://`` source. A remote manifest is fetched through the injected ``opener`` (``urlopen``
-    by default). Every failure is a :class:`PayloadError` naming what was looked for — including
-    the URL, so a fallback that cannot download says which asset it failed on.
+    by default). Every failure is a :class:`PayloadError` naming what was looked for — the path, or
+    the URL, never "the payload".
+
+    No fallback happens here: the official Release takes over only in :func:`install_cuda`, which
+    resolves first and passes the resolved source. A missing local manifest therefore still fails
+    with the path it looked for, exactly as before the GitHub kind existed.
     """
-    resolved = resolve_source(source, version=version)
+    resolved = _classify_source(payload_source() if source is None else source)
     if resolved.kind == "path":
         path = Path(resolved.location) / version / MANIFEST_NAME
         location = str(path)
@@ -604,9 +625,14 @@ def _copy_entry(
         return
     if source.kind != "path":
         url = _entry_url(source, entry.path, version=version)
+        # Only a Release asset names its URL in a verification failure. An `https://` base URL is the
+        # pre-existing source kind, whose failure text S2 freezes ("the failure/detail lines must
+        # survive unchanged"); a Release asset has no directory layout, so its path alone would not
+        # say which flat name failed. Same reason the fetch failure below has always named the URL.
+        origin = url if source.kind == "github" else None
         try:
             with contextlib.closing(opener(url)) as stream:
-                _write_verified(stream, part, entry, origin=url)
+                _write_verified(stream, part, entry, origin=origin)
         except PayloadError:
             raise
         except Exception as exc:
@@ -653,9 +679,10 @@ def _write_verified(
 ) -> None:
     """Stream ``reader`` into ``part``, hashing as it goes, and refuse a size/sha256 mismatch.
 
-    ``origin`` is the URL a remote entry came from, named in a refusal so a corrupted *download*
-    says which asset it was; a local read passes nothing, so its message names the entry only and
-    is unchanged.
+    ``origin`` is the Release asset URL a ``github://`` entry came from, named in a refusal so a
+    corrupted *download* says which flat name it was. A ``url`` or ``path`` source passes nothing,
+    so its message names the entry only — the shape every existing pin and every baseline log line
+    already has.
     """
     where = f" from {origin}" if origin is not None else ""
     digest = hashlib.sha256()
