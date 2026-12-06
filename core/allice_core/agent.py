@@ -8,7 +8,10 @@ Search (S1, S3): a chat turn's agent is given one tool, ``web_search``, which th
 when the answer needs current information. The provider lives in :mod:`allice_core.websearch` and
 never raises; a search that could not run reaches the model as the provider's own "the web was not
 searched" block, so an unavailable search costs the reply its web context and nothing else. The
-vision turn deliberately gets no tool of its own.
+tool is declared only while ``permissions.web_search`` is on — read per turn, so the switch
+applies to the next reply — and with it off the turn is the agent it was before the tool existed;
+a switch that cannot be read is answered the same conservative way. The vision turn deliberately
+gets no tool of its own.
 
 Mood transport (ruling R-002): the system prompt asks the model to end every reply with
 ``[mood:<name>:<intensity>]``. :class:`~allice_core.llm.mood.MoodStreamFilter` makes sure the
@@ -363,6 +366,9 @@ class ChatAgent:
     :meth:`run_vision_turn` look through the camera (node 5.2). ``POST /chat`` chooses between
     ``run_turn`` and ``run_vision_turn``; both publish the same ``reply.*`` events and persist
     through the same rules.
+
+    ``settings_provider`` is read once per chat turn for the one switch a turn consults
+    (``permissions.web_search``), the same way the model pickers are re-read for every reply.
     """
 
     def __init__(
@@ -373,12 +379,14 @@ class ChatAgent:
         memory: TurnMemory | None = None,
         skill_router: SkillRouter | None = None,
         vision: VisionSource | None = None,
+        settings_provider: SettingsProvider = load_settings,
     ) -> None:
         self._bus = bus
         self._model_provider = model_provider
         self._memory = memory
         self._skill_router = skill_router
         self._vision = vision
+        self._settings_provider = settings_provider
 
     @property
     def memory(self) -> TurnMemory | None:
@@ -394,6 +402,24 @@ class ChatAgent:
     def vision(self) -> VisionSource | None:
         """The optional camera seam (``None`` ⇒ a sight phrase is an ordinary chat turn)."""
         return self._vision
+
+    def _web_search_allowed(self) -> bool:
+        """Whether this turn's agent may be given the ``web_search`` tool at all (S1, S3).
+
+        Read from the provider on **every** turn — the same rule the model pickers follow — so
+        turning ``permissions.web_search`` off applies to the next reply instead of the next
+        launch. An unreadable document answers ``False``: with no tool declared the turn is the one
+        it was before the tool existed, which is never worse than a search the person switched off,
+        and it cannot raise into the request handler the way a settings read would.
+        """
+        try:
+            return self._settings_provider().permissions.web_search
+        except Exception as exc:
+            logger.warning(
+                "could not read the web-search switch (%s); answering without the tool",
+                _describe_failure(exc),
+            )
+            return False
 
     async def run_turn(
         self,
@@ -456,14 +482,17 @@ class ChatAgent:
             agent: Agent[None, str] = Agent(
                 routed.model, instructions=await self._instructions(message)
             )
-            # One tool, declared on this turn's agent (S1): the model decides when the answer needs
-            # the web. ``tool_plain`` and not ``tool`` — a search takes no deps and no
-            # ``RunContext``, so this is the same dynamic registration the control planner does,
-            # minus the context wrapper it needs. The tool itself degrades to an "unavailable"
-            # block, so an unset key or a provider failure never costs the reply (S3).
-            agent.tool_plain(name=WEB_SEARCH_TOOL_NAME, description=WEB_SEARCH_TOOL_DESCRIPTION)(
-                web_search
-            )
+            # One tool, declared on this turn's agent (S1) — and only while the switch allows it
+            # (S3): with ``permissions.web_search`` off nothing is declared, so the model is never
+            # told a search is possible and no query can reach the provider. ``tool_plain`` and
+            # not ``tool`` — a search takes no deps and no ``RunContext``, so this is the same
+            # dynamic registration the control planner does, minus the context wrapper it needs.
+            # The tool itself degrades to an "unavailable" block, so an unset key or a provider
+            # failure never costs the reply (S3).
+            if self._web_search_allowed():
+                agent.tool_plain(
+                    name=WEB_SEARCH_TOOL_NAME, description=WEB_SEARCH_TOOL_DESCRIPTION
+                )(web_search)
             stream = MoodStreamFilter()
             try:
                 async with agent.run_stream(

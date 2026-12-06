@@ -28,6 +28,7 @@ from allice_core.agent import (
     WEB_SEARCH_TOOL_NAME,
     ChatAgent,
 )
+from allice_core.config import PermissionSettings, Settings, SettingsProvider
 from allice_core.ipc.bus import EventBus
 from allice_core.ipc.events import (
     BACKEND_STATUS,
@@ -203,9 +204,24 @@ def _patch_search(
     monkeypatch.setattr(websearch, "search_web_async", fake)
 
 
-async def _run_chat(model: Model, *, message: str = f"which is the {SEARCH_QUERY}?") -> list[Event]:
+def _settings(*, web_search: bool = True) -> SettingsProvider:
+    """A settings provider answering one document, so no test reads the real ``settings.json``."""
+    document = Settings(permissions=PermissionSettings(web_search=web_search))
+    return lambda: document
+
+
+async def _run_chat(
+    model: Model,
+    *,
+    message: str = f"which is the {SEARCH_QUERY}?",
+    settings_provider: SettingsProvider | None = None,
+) -> list[Event]:
     bus = EventBus()
-    agent = ChatAgent(bus, model_provider=lambda _modality: _routed(model))
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(model),
+        settings_provider=settings_provider or _settings(),
+    )
     with bus.subscribe() as queue:
         await agent.run_turn("turn-1", message)
         return _drain(queue)
@@ -240,7 +256,12 @@ async def _run_vision(
     model: Model, camera: _Camera, *, prompt: str = "what do you see"
 ) -> list[Event]:
     bus = EventBus()
-    agent = ChatAgent(bus, model_provider=lambda _modality: _routed(model), vision=camera)
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(model),
+        vision=camera,
+        settings_provider=_settings(),
+    )
     with bus.subscribe() as queue:
         await agent.run_vision_turn("turn-1", prompt)
         return _drain(queue)
@@ -359,6 +380,85 @@ async def test_a_failing_provider_is_reported_as_unavailable_and_never_raises(
     assert REPLY_DONE in _names(events)
     assert _names(events)[-2:] == [REPLY_DONE, REPLY_MOOD]
     assert _deltas(events).startswith("Bun 1.4.2 is the latest stable release. ")
+
+
+# ------------------------------------------- the switch gates the tool at all (S3, both branches)
+
+
+async def test_the_web_search_tool_is_declared_only_while_the_switch_is_on() -> None:
+    """Both branches of the toggle: on ⇒ one tool; off ⇒ the tool-less agent of before T2."""
+    on_infos: list[AgentInfo] = []
+    off_infos: list[AgentInfo] = []
+
+    await _run_chat(
+        _recording_model(["Vale. [mood:neutral:0.1]"], infos=on_infos),
+        settings_provider=_settings(web_search=True),
+    )
+    await _run_chat(
+        _recording_model(["Vale. [mood:neutral:0.1]"], infos=off_infos),
+        settings_provider=_settings(web_search=False),
+    )
+
+    assert _tool_names(on_infos[0]) == [WEB_SEARCH_TOOL_NAME]
+    # Not a disabled tool, an absent one: the model is never told a search is possible.
+    assert _tool_names(off_infos[0]) == []
+
+
+async def test_the_switch_is_read_on_every_turn_so_turning_it_off_needs_no_restart() -> None:
+    """Switching it off applies to the **next** reply, the same rule the model pickers follow."""
+    remaining = [True, False]
+    reads: list[bool] = []
+
+    def provider() -> Settings:
+        enabled = remaining.pop(0) if remaining else False
+        reads.append(enabled)
+        return Settings(permissions=PermissionSettings(web_search=enabled))
+
+    infos: list[AgentInfo] = []
+    bus = EventBus()
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(
+            _recording_model(["Vale. [mood:neutral:0.1]"], infos=infos)
+        ),
+        settings_provider=provider,
+    )
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "hola")
+        await agent.run_turn("turn-2", "hola otra vez")
+        events = _drain(queue)
+
+    assert reads == [True, False]
+    assert len(infos) == 2
+    assert _tool_names(infos[0]) == [WEB_SEARCH_TOOL_NAME]
+    assert _tool_names(infos[1]) == []
+    # Both turns answered normally: the switch changes the tool, never the reply contract.
+    assert _deltas(events).count("Vale. ") == 2
+    assert REPLY_ERROR not in _names(events)
+
+
+async def test_an_unreadable_switch_answers_without_the_tool_instead_of_failing_the_turn() -> None:
+    """S3's conservative branch: a failing settings read costs the tool, never the reply."""
+
+    def provider() -> Settings:
+        raise RuntimeError("the settings document could not be read")
+
+    infos: list[AgentInfo] = []
+    bus = EventBus()
+    agent = ChatAgent(
+        bus,
+        model_provider=lambda _modality: _routed(
+            _recording_model(["Vale. [mood:neutral:0.1]"], infos=infos)
+        ),
+        settings_provider=provider,
+    )
+    with bus.subscribe() as queue:
+        await agent.run_turn("turn-1", "hola")
+        events = _drain(queue)
+
+    assert _tool_names(infos[0]) == []
+    _assert_reply_contract(events)
+    assert _deltas(events) == "Vale. "
 
 
 # ------------------------------------------------------------------- the vision turn is untouched

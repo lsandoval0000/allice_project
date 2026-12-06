@@ -802,6 +802,7 @@ describe("settings shell", () => {
       "permission-screen-capture",
       "permission-webcam",
       "permission-grounding",
+      "permission-web-search",
       "permission-destructive-always-confirm",
     ]) {
       expect(root.querySelector<HTMLInputElement>(`#${id}`)).not.toBeNull();
@@ -1213,7 +1214,7 @@ describe("permissions tab", () => {
     );
   }
 
-  it("draws the five switches with the document's values and honest copy", async () => {
+  it("draws the six switches with the document's values and honest copy", async () => {
     const settings = defaultSettings();
     settings.permissions.computerControl = true;
     settings.permissions.grounding = true;
@@ -1225,6 +1226,8 @@ describe("permissions tab", () => {
     expect(root.querySelector<HTMLInputElement>("#permission-screen-capture")?.checked).toBe(false);
     expect(root.querySelector<HTMLInputElement>("#permission-webcam")?.checked).toBe(false);
     expect(root.querySelector<HTMLInputElement>("#permission-grounding")?.checked).toBe(true);
+    // Web search is the one switch in this section that ships on.
+    expect(root.querySelector<HTMLInputElement>("#permission-web-search")?.checked).toBe(true);
     expect(
       root.querySelector<HTMLInputElement>("#permission-destructive-always-confirm")?.checked,
     ).toBe(true);
@@ -1235,6 +1238,7 @@ describe("permissions tab", () => {
       "Screen capture",
       "Webcam",
       "Vision grounding",
+      "Web search",
       "Always confirm destructive actions",
     ]) {
       expect(panel).toContain(label);
@@ -1242,6 +1246,9 @@ describe("permissions tab", () => {
     expect(panel).toContain("one vision-model request");
     expect(panel).toContain("Off by default");
     expect(panel).toContain("Irreversible actions");
+    // The web-search row states its own key requirement and what happens without it.
+    expect(panel).toContain("EXA_API_KEY");
+    expect(panel).toContain("answers without web context");
     // The two honest limits: the webcam switch only covers the camera and never opens it on its
     // own, and the destructive switch does not cover irreversible actions.
     expect(panel).toContain("only for that request and released as soon as it is done");
@@ -1260,6 +1267,8 @@ describe("permissions tab", () => {
     expect(state?.textContent).not.toContain("inert");
     expect(state?.textContent).toContain("The camera is the exception");
     expect(state?.textContent).toContain("every camera request is refused");
+    // Web search is the second switch that is not behind computer control, and says so.
+    expect(state?.textContent).toContain("Web search is also its own switch");
 
     const master = root.querySelector<HTMLInputElement>("#permission-computer-control");
     if (master !== null) {
@@ -1310,11 +1319,42 @@ describe("permissions tab", () => {
       webcam: false,
       destructiveAlwaysConfirm: true,
       grounding: true,
+      webSearch: true,
     });
     expect(calls.filter((call) => call.cmd === "plugin:store|save")).toHaveLength(1);
     expect(session.settings.permissions.grounding).toBe(true);
     // The other sections are untouched by the switch.
     expect(settingsDocument(session.settings).models).toEqual(defaultSettings().models);
+  });
+
+  it("writes the web-search switch off from its row, and back on again", async () => {
+    const { root, session, calls } = await openPermissions();
+
+    const webSearch = root.querySelector<HTMLInputElement>("#permission-web-search");
+    expect(webSearch?.checked).toBe(true);
+    if (webSearch !== null) {
+      webSearch.checked = false;
+      webSearch.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+
+    await waitFor(() => permissionWrites(calls).length === 1, "the permissions write");
+    expect(permissionWrites(calls)[0]?.args.value).toMatchObject({ webSearch: false });
+    expect(session.settings.permissions.webSearch).toBe(false);
+    expect(document.querySelector(".toast--success")?.textContent).toContain(
+      "Web search is now off",
+    );
+
+    // The reload path: what was written is fed back through the parse the next launch performs.
+    const written = {
+      ...settingsDocument(defaultSettings()),
+      permissions: permissionWrites(calls)[0]?.args.value as Settings["permissions"],
+    };
+    const reloaded = parseSettingsDocument(JSON.stringify(written));
+    expect(reloaded.kind).toBe("ok");
+    if (reloaded.kind !== "ok") {
+      return;
+    }
+    expect(reloaded.settings.permissions.webSearch).toBe(false);
   });
 
   it("rolls the switch back and reports the failure when the write is rejected", async () => {

@@ -212,6 +212,7 @@ describe("defensive loading", () => {
       webcam: false,
       destructiveAlwaysConfirm: true,
       grounding: false,
+      webSearch: true,
     });
 
     const reloaded = parseSettingsDocument(JSON.stringify(written));
@@ -219,6 +220,28 @@ describe("defensive loading", () => {
     if (reloaded.kind === "ok") {
       expect(reloaded.settings.permissions.grounding).toBe(true);
     }
+  });
+
+  it("normalises permissions.webSearch and ships it on", () => {
+    // On by default: the feature was asked for, so a fresh document may search (S1).
+    expect(defaultSettings().permissions.webSearch).toBe(true);
+    // Absent, blank-document and mistyped land on that default, never on `false`.
+    expect(normaliseSettings(undefined).permissions.webSearch).toBe(true);
+    expect(normaliseSettings({ permissions: {} }).permissions.webSearch).toBe(true);
+    expect(normaliseSettings({ permissions: { webSearch: "on" } }).permissions.webSearch).toBe(
+      true,
+    );
+    // An explicit boolean is honoured both ways — this is the switch the tab writes.
+    expect(normaliseSettings({ permissions: { webSearch: false } }).permissions.webSearch).toBe(
+      false,
+    );
+    expect(normaliseSettings({ permissions: { webSearch: true } }).permissions.webSearch).toBe(
+      true,
+    );
+    // And it reaches the document that is actually written, not just the typed value.
+    expect(
+      settingsDocument(normaliseSettings({ permissions: { webSearch: false } })).permissions,
+    ).toMatchObject({ webSearch: false });
   });
 
   it("normalises the push-to-talk binding like the backend does", () => {

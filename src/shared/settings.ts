@@ -161,6 +161,16 @@ export interface PermissionSettings {
    * cannot describe the controls; with it off such a step fails with a reason instead of guessing.
    */
   grounding: boolean;
+  /**
+   * Whether a chat turn's agent may call the `web_search` tool at all.
+   *
+   * **On** by default: the feature was asked for, so a fresh document may search. Mirrors
+   * `PermissionSettings.web_search` in `allice_core/config.py`, which reads it **per turn**, so
+   * switching it off applies to the next reply instead of the next launch. With it off no tool is
+   * declared at all — the turn answers from the model's own knowledge, and the switch needs no
+   * `EXA_API_KEY`, no provider and no network.
+   */
+  webSearch: boolean;
 }
 
 /**
@@ -230,12 +240,16 @@ export function defaultSettings(): Settings {
     // choice the person made.
     memory: { enabled: true },
     skills: { allowTrustedSilent: false },
+    // Five of the six permissions ship off. `webSearch` is the exception and ships **on** (S1): the
+    // feature was asked for, so a fresh document searches until the person turns it off. The block
+    // below stays literal values only — `tests/control/test_settings.py` reads it as the mirror.
     permissions: {
       computerControl: false,
       screenCapture: false,
       webcam: false,
       destructiveAlwaysConfirm: true,
       grounding: false,
+      webSearch: true,
     },
     opencode: {
       catalog: { models: [], syncedAt: null, autoSync: false, autoSyncIntervalHours: 24 },
@@ -404,6 +418,7 @@ export function normaliseSettings(value: unknown): Settings {
       webcam: booleanOr(permissions.webcam, false),
       destructiveAlwaysConfirm: booleanOr(permissions.destructiveAlwaysConfirm, true),
       grounding: booleanOr(permissions.grounding, false),
+      webSearch: booleanOr(permissions.webSearch, true),
     },
     opencode: {
       ...(baseUrl.length > 0 ? { baseUrl } : {}),

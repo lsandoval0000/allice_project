@@ -36,8 +36,8 @@ halves (see Log L4).
 
 | ID  | Specs | Route | Commit |
 | --- | --- | --- | --- |
-| T1  | S2, S3, S4 | Provider module `core/allice_core/websearch.py` + tests | _pending_ |
-| T2  | S1, S3 | Chat agent integration in `core/allice_core/agent.py` + tests | _pending_ |
+| T1  | S2, S3, S4 | Provider module `core/allice_core/websearch.py` + tests | `517dbb6` |
+| T2  | S1, S3 | Chat agent integration in `core/allice_core/agent.py` + tests | `07c1796` |
 | T3  | S1, S3 | Settings toggle (core config + `src/shared/settings.ts` + settings UI) + README | _pending_ |
 
 ## Log
@@ -54,3 +54,12 @@ halves (see Log L4).
 - L4 (2026-12-06): "yeah go for it, if you need to do live calls, do it" — implementation
   authorized, live calls authorized and run (gateway tool-calling probe + Exa probe both
   passed; see Probe evidence). Branch `feature/web-search` created from `main` at `0ac0011`.
+- L5 (2026-12-06): T1 done and committed as `517dbb6` (885 authored lines: the module plus 29
+  offline tests are one inseparable unit; slice boundary recorded here — publishing shape to
+  be decided when the feature closes). Spot check re-ran
+  `cd core && uv run pytest -q tests/test_websearch.py` → 29 passed.
+- L6 (2026-12-06): T2 done and committed as `07c1796` (+466 lines; feature total 1351 lines in
+  2 commits — slice boundaries recorded here; delivery shape decided at close). Spot check re-ran
+  `cd core && uv run pytest -q tests/test_agent_websearch.py tests/test_agent_stream.py` → 39 passed.
+  Notable: pydantic-ai `Agent.tool()` forces `takes_ctx=True`, so the plain `query: str` tool is
+  registered with `tool_plain` instead of the planner's `agent.tool`.

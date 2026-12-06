@@ -248,7 +248,7 @@ class PermissionSettings(BaseModel):
     """``permissions`` — the Permissions tab's section, matching ``PermissionSettings`` in
     ``settings.ts``.
 
-    Five switches, each one read **per request or per decision**, never at boot: a change applies
+    Six switches, each one read **per request or per decision**, never at boot: a change applies
     to the next control action instead of the next launch, which is why this section is read from
     the provider rather than captured when the sidecar starts.
 
@@ -259,6 +259,13 @@ class PermissionSettings(BaseModel):
     request per step where the accessibility tree is unusable. ``destructive_always_confirm``
     covers destructive-but-reversible actions only: ``irreversible`` ones (delete, process kill,
     registry write) always confirm and cannot be switched off.
+
+    ``web_search`` is the one switch this section ships **on** (S1: the feature was asked for). It
+    decides whether a chat turn's agent is given the ``web_search`` tool at all, and it is read on
+    every turn, so switching it off applies to the next reply instead of the next launch. With it
+    off no tool is declared, which is exactly the agent that existed before the tool did — so no
+    query can reach the provider, and an "off" turn needs no ``EXA_API_KEY``, no provider and no
+    network (S3).
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)
@@ -268,6 +275,7 @@ class PermissionSettings(BaseModel):
     webcam: bool = False
     destructive_always_confirm: bool = Field(default=True, alias="destructiveAlwaysConfirm")
     grounding: bool = False
+    web_search: bool = Field(default=True, alias="webSearch")
 
 
 class Settings(BaseModel):
