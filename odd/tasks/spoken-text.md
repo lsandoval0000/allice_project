@@ -36,7 +36,7 @@ showing full references and emojis.
 
 | ID  | Specs | Route | Commit |
 | --- | --- | --- | --- |
-| T1  | S1, S2, S3 | Spoken-text sanitization in `core/allice_core/voice/tts.py` + tests + README note | _pending_ |
+| T1  | S1, S2, S3 | Spoken-text sanitization in `core/allice_core/voice/tts.py` + tests + README note | `0f6e515` |
 
 ## Log
 
@@ -54,3 +54,12 @@ showing full references and emojis.
   handling exists anywhere today; the natural seam is `_sanitise()`, which never touches
   `reply.delta`. Test homes: `core/tests/voice/test_tts.py` (pure chunker) and
   `core/tests/voice/test_speak.py` (integration, `RecordingPlayer.sentences`).
+- L3 (2026-12-06): T1 done and committed as `0f6e515` (+382/-29). Discovery during
+  implementation: the `_sanitise` seam alone was insufficient — the chunker treated `https:`
+  as a clause mark and URL dots as sentence ends, so a cited link was spoken as fragments;
+  fixed with same-length URL masking used only for the boundary scan inside `tts.py`. Emoji
+  table as shipped: 19 entries (11 laughter/smile → "hahaha", 3 crying → "aww", 5 surprised
+  → "wow"); all other graphic codepoints dropped (flags, skin tones, ZWJ, variation
+  selectors); keycap digits kept (a digit is a word). One existing pin updated deliberately:
+  the flag emoji 🇫🇷 is no longer spoken in the first-chunk test. Full core suite 1637 passed;
+  focused 96 passed (spot-checked by parent; 2 GPU-marker deselections unchanged).
