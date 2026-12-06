@@ -1,0 +1,56 @@
+# Web search for the Allice assistant
+
+Host-side `web_search` tool for the chat agent: the model decides when to search, the Python
+core executes the query through a provider seam (Exa primary, using the user's
+`EXA_API_KEY`), and the reply cites source URLs. Live probes on 2026-12-06 confirmed both
+halves (see Log L4).
+
+## Specs
+
+- S1: The assistant can search the internet when answering. Original request: "is possible to
+  add that the assistant search on internet? check it or check for options" (approved with
+  "yeah go for it, if you need to do live calls, do it").
+- S2: Exa is the provider. Original request: "i have an env variable EXA_API_KEY, for exa ai,
+  can you check it, could be an option". The key is confirmed present in the Windows User env
+  scope (36 chars, never printed). Exa API facts (verified 2026-12-06 against exa.ai docs):
+  `POST https://api.exa.ai/search`, auth `Authorization: Bearer $EXA_API_KEY` (or
+  `x-api-key`), body `{"query": "...", "numResults": N, "type": "auto"}`, free Starter plan
+  $10 credits/month (~2,500 Lite searches), throttle is a clean 429 with `Retry-After`.
+- S3: When search is unavailable (no key, provider error, or the feature toggle is off), the
+  assistant answers without web context; it must never claim the web was searched.
+- S4: Search is host-side in the core (urllib opener-seam style, like
+  `core/allice_core/diagnostics.py`); the skills sandbox stays network-blocked, and no new
+  Tauri WebView HTTP permission is added (`src-tauri/capabilities/default.json` unchanged).
+
+## Probe evidence (2026-12-06, reference machine)
+
+- Gateway tool-calling: `POST https://opencode.ai/inference/go/openai/v1/chat/completions`
+  with model `mimo-v2.6-flash` and a `tools` array returned `finish_reason: "tool_calls"`
+  and a well-formed `web_search({"query": "latest version of Bun JavaScript runtime"})`
+  function call. pydantic-ai tool registration is therefore viable end to end.
+- Exa live call with the user's key returned 3 ranked results with titles and URLs for
+  "latest stable Bun JavaScript runtime release version" (requestId
+  `3e1a7617082f6978c6031b7b84c7aa12`).
+
+## Tasks
+
+| ID  | Specs | Route | Commit |
+| --- | --- | --- | --- |
+| T1  | S2, S3, S4 | Provider module `core/allice_core/websearch.py` + tests | _pending_ |
+| T2  | S1, S3 | Chat agent integration in `core/allice_core/agent.py` + tests | _pending_ |
+| T3  | S1, S3 | Settings toggle (core config + `src/shared/settings.ts` + settings UI) + README | _pending_ |
+
+## Log
+
+- L1 (2026-12-06): "is possible to add that the assistant search on internet? check it or
+  check for options, I have to leave so wont be able to answer back for some time, cya"
+- L2 (2026-12-06): "will the duckduckgo options have any drawbacks ?" — decision: DuckDuckGo
+  (`ddgs`) has real drawbacks (unofficial scraping, 202 rate limits masked as "No results
+  found", no SLA); Exa chosen as primary instead. DuckDuckGo keyless fallback is deferred,
+  not dropped: the provider seam keeps it a small follow-up, but `ddgs` is not added to the
+  frozen PyInstaller bundle now.
+- L3 (2026-12-06): "i have an env variable EXA_API_KEY, for exa ai, can you check it, could
+  be an option" — key confirmed in Windows User env scope; live Exa call succeeded.
+- L4 (2026-12-06): "yeah go for it, if you need to do live calls, do it" — implementation
+  authorized, live calls authorized and run (gateway tool-calling probe + Exa probe both
+  passed; see Probe evidence). Branch `feature/web-search` created from `main` at `0ac0011`.
