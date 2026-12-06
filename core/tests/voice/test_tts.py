@@ -7,8 +7,8 @@ bottom (deselected by default).
 
 The proofs, node by node:
 
-* the **chunker** releases a sentence only when it is worth speaking, and sanitises markdown and a
-  stray mood tag;
+* the **chunker** releases a sentence only when it is worth speaking, and sanitises markdown, a
+  stray mood tag, URLs and emojis — the spoken text the chat window never sees;
 * **voice selection** never crashes: an unknown or wrong-language id falls back to the per-language
   default and *says so*;
 * the **Spanish path** phonemizes through the misaki espeak G2P and synthesises with
@@ -278,6 +278,116 @@ def test_markdown_and_a_stray_mood_tag_never_reach_the_model() -> None:
     assert chunker.flush() is None, "the stray tag is dropped, not spoken"
 
 
+def test_a_url_is_never_read_aloud() -> None:
+    """S1: the displayed reply may cite a link; the spoken sentence must not carry it."""
+    chunker = SentenceChunker()
+
+    released = chunker.feed("You can read more at https://example.com/docs/page today. ")
+
+    # The dots and the `https:` colon inside the URL are not sentence or clause boundaries, so the
+    # whole sentence is one segment — with the link gone from it.
+    assert released == ("You can read more at today.",)
+
+
+def test_every_url_shape_is_dropped_from_the_spoken_text() -> None:
+    chunker = SentenceChunker()
+
+    released = chunker.feed("Look at http://example.com and www.example.org both. ")
+
+    assert released == ("Look at and both.",)
+    assert all("example" not in segment for segment in released)
+
+
+def test_a_url_at_the_end_of_a_sentence_leaves_no_stray_space() -> None:
+    chunker = SentenceChunker()
+
+    released = chunker.feed("You can find the whole thing at https://example.com/docs. ")
+
+    assert released == ("You can find the whole thing at.",)
+
+
+def test_a_segment_that_is_only_an_emoji_is_said_or_dropped() -> None:
+    """S2 on a whole segment: a mapped emoji is a word, an unmapped one leaves nothing to say."""
+    chunker = SentenceChunker()
+    assert chunker.feed("\U0001f680") == ()
+    assert chunker.flush() is None, "a rocket alone is dropped, not spelled out"
+
+    chunker = SentenceChunker()
+    assert chunker.feed("\U0001f604") == ()
+    assert chunker.flush() == "hahaha"
+
+
+def test_a_markdown_link_keeps_its_label_and_drops_the_url() -> None:
+    chunker = SentenceChunker()
+
+    released = chunker.feed("The guide is at [the docs](https://example.com/guide) today. ")
+
+    assert released == ("The guide is at the docs today.",)
+    assert all("example" not in segment for segment in released)
+
+
+def test_a_segment_that_is_only_a_url_is_not_spoken() -> None:
+    chunker = SentenceChunker()
+
+    assert chunker.feed("https://example.com/some/page") == ()
+    assert chunker.flush() is None, "nothing is left to speak once the link is stripped"
+
+
+@pytest.mark.parametrize(
+    ("emoji", "word"),
+    [
+        ("\U0001f600", "hahaha"),  # grinning
+        ("\U0001f604", "hahaha"),  # smiling
+        ("\U0001f601", "hahaha"),  # beaming
+        ("\U0001f606", "hahaha"),  # squinting
+        ("\U0001f602", "hahaha"),  # tears of joy
+        ("\U0001f923", "hahaha"),  # rolling on the floor
+        ("\U0001f642", "hahaha"),  # slightly smiling
+        ("\U0001f60a", "hahaha"),  # smiling eyes
+        ("\U0001f622", "aww"),  # crying
+        ("\U0001f62d", "aww"),  # sobbing
+        ("\U0001f62e", "wow"),  # open mouth
+        ("\U0001f632", "wow"),  # astonished
+        ("\U0001f633", "wow"),  # flushed
+    ],
+)
+def test_a_known_emoji_is_interpreted_as_its_word(emoji: str, word: str) -> None:
+    """S2: the mapping table, per the user's example (smiling face → "hahaha")."""
+    chunker = SentenceChunker()
+
+    released = chunker.feed(f"That made me react {emoji} right now. ")
+
+    assert released == (f"That made me react {word} right now.",)
+
+
+def test_an_unmapped_emoji_is_dropped_instead_of_being_spelled_out() -> None:
+    chunker = SentenceChunker()
+
+    released = chunker.feed("We are going to the moon \U0001f680 next year. ")
+
+    assert released == ("We are going to the moon next year.",)
+
+
+def test_modifiers_and_zwj_sequences_are_dropped_by_their_base_codepoint() -> None:
+    """A modifier or a joiner never makes an unmapped glyph speakable — and never splits one."""
+    thumbs = "👍🏽"  # base 👍 (unmapped) + skin-tone modifier
+    family = "👨\u200d👩\u200d👧"  # ZWJ sequence
+    chunker = SentenceChunker()
+
+    released = chunker.feed(f"Nice work {thumbs} and thanks {family} for it. ")
+
+    assert released == ("Nice work and thanks for it.",)
+
+
+def test_a_variation_selector_is_stripped_from_an_interpreted_emoji() -> None:
+    chunker = SentenceChunker()
+
+    released = chunker.feed("That is great \U0001f604\ufe0f news for us. ")
+
+    assert released == ("That is great hahaha news for us.",)
+    assert "\ufe0f" not in released[0]
+
+
 def test_the_chunker_refuses_impossible_limits() -> None:
     with pytest.raises(ValueError):
         SentenceChunker(min_words=0)
@@ -449,7 +559,11 @@ def test_a_real_62_first_sentence_stays_short() -> None:
 
     assert released, "the first chunk must be released as soon as it is long enough"
     assert len(released[0]) <= FIRST_CHUNK_SOFT_CHARS
-    assert text.startswith(released[0] + " "), "the cut is at a word boundary"
+    # The flag emoji is dropped from the spoken chunk (S2), so the segment is no longer a literal
+    # prefix of the displayed text; the cut is still at a word boundary of the sanitised text.
+    spoken = "Paris is the capital of France and the largest city in the country."
+    assert "\U0001f1eb\U0001f1f7" not in released[0]
+    assert spoken.startswith(released[0] + " "), "the cut is at a word boundary"
 
 
 # --------------------------------------------------------------------------- voices

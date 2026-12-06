@@ -239,6 +239,31 @@ async def test_markdown_emphasis_is_not_read_out() -> None:
     await pipeline.stop()
 
 
+async def test_urls_and_emojis_are_spoken_clean_while_the_reply_keeps_them() -> None:
+    """S1/S2 in the real pipeline, S3 on the display side: the delta text is never rewritten."""
+    bus = EventBus()
+    player = RecordingPlayer()
+    deltas = [
+        "You can read more at https://ex.co/p ",
+        "and smile \U0001f604 now. ",
+    ]
+    runner = ScriptedRunner(bus, deltas)
+    pipeline = pipeline_for(bus, player, runner)
+
+    with bus.subscribe() as queue:
+        await pipeline.respond("hola", "turn-1")
+        await asyncio.wait_for(pipeline.speak("turn-1"), 2.0)
+        await asyncio.sleep(0.02)
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+
+    assert player.sentences == ["You can read more at and smile hahaha now."]
+    displayed = [event.payload["text"] for event in events if event.name == REPLY_DELTA]
+    assert displayed == deltas, "the chat window gets the reply exactly as the model wrote it"
+    await pipeline.stop()
+
+
 async def test_a_failed_turn_is_never_spoken_and_returns_to_idle() -> None:
     bus = EventBus()
     player = RecordingPlayer()

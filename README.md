@@ -327,6 +327,13 @@ The shell also emits two of its own events: `allice://sidecar-state`
   running a turn.
 - **Latency is measured, not promised:** `/voice/latency` keeps the newest 50 turns with
   `pipeline_ms = total_ms − llm_first_ms`. See _Known limitations_ for the shipped build's numbers.
+- **What she says is not what the chat shows:** the spoken sentence is sanitised before it reaches
+  Kokoro, so a link is never read aloud — a bare `http(s)://` or `www.` URL is dropped, and a
+  markdown `[label](url)` keeps only its label — and an emoji is never spelled out: the
+  smiling/laughter family is said as "hahaha", crying as "aww" and surprise as "wow", while every
+  other emoji (skin-tone modifiers, ZWJ sequences and variation selectors included) is dropped
+  (`_sanitise`, `core/allice_core/voice/tts.py`). The chat window still shows the full reply, URLs
+  and emojis included.
 
 ### Avatar
 
