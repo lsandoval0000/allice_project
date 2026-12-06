@@ -84,3 +84,18 @@ halves (see Log L4).
   defaults like every other setting (search default on); only a *raising* settings provider turns
   the tool off — L7's earlier "unreadable ⇒ off" claim overstated the real behavior. Full core
   suite 1607 passed; focused 44 passed (spot-checked by parent).
+- L9 (2026-12-06): Native review closed **approved** (lineage `review-762bf93606c6ae9c`, target
+  `sha256:2a4eba74…6582b`, 3 lenses: risk on `opencode-go/glm-5.3`, resilience and reliability on
+  `glm-5.3-flash`; ~0.49 total model cost; authority burned after acknowledgement). Eight advisory
+  findings, all informational and non-blocking (recorded for later work, not this candidate):
+  R1-001 residual prompt-injection influence via hostile page content (structural mitigations
+  present and tested; reachable impact limited to biased reply wording/citations); R1-002 route the
+  unavailable block's `code` through the same delimiter-neutralizing helper; R1-003 defense-in-depth:
+  bearer header would survive a 301/302/303 redirect (build a no-redirect opener); R1-004 unreadable
+  settings document re-enables search after an explicit off (same app-wide fallback policy; recorded
+  as durability note); R3-001 widen `search_web`'s except ladder to enforce its never-raises contract
+  (agent catch-all already bounds the harm); R3-002 comment inaccuracies: "five of six ship off" /
+  "the one switch this section ships on" — actually two defaults are on (`destructiveAlwaysConfirm`,
+  `webSearch`); R4-search-deadline the 15 s bound is per-socket, not a total deadline (hung DNS/
+  drip-fed body can stall a turn); R4-thread-lifecycle a barged-in search keeps its executor thread.
+  Delivery (push/PR) remains the user's decision under ordinary repository policy.
