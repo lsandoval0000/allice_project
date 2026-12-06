@@ -24,7 +24,9 @@ Two more details are load-bearing:
   :func:`asyncio.to_thread` with :data:`SEARCH_TIMEOUT_SECONDS` bound, so an async agent can await a
   search without stalling the event loop (the same pattern ``agent.py`` uses for camera capture).
 * **Model-facing text.** :func:`format_results` renders one short line per result inside a
-  clearly delimited block, so the agent injects a bounded amount of context.
+  clearly delimited block, so the agent injects a bounded amount of context. Every rendered field
+  is bounded (a page owns its own title and URL) and stripped of the block's own delimiters, so the
+  third-party text can never end the frame it is rendered inside.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ __all__ = [
     "EXA_ENDPOINT",
     "EXA_KEY_ENV_VAR",
     "MAX_SNIPPET_CHARS",
+    "MAX_TITLE_CHARS",
+    "MAX_URL_CHARS",
     "SEARCH_TIMEOUT_SECONDS",
     "STATE_EMPTY",
     "STATE_RESULTS",
@@ -75,6 +79,13 @@ SEARCH_TIMEOUT_SECONDS: Final = 15.0
 #: five results cannot crowd out the conversation they are injected into.
 MAX_SNIPPET_CHARS: Final = 280
 
+#: How much of a result's title and URL is rendered. A third party owns both strings (the page's
+#: ``<title>`` and its URL are attacker-controlled), so an uncapped pair could otherwise turn one
+#: search into a context-sized block: 160 titles are already extreme, and 200 characters covers a
+#: URL long enough to be real.
+MAX_TITLE_CHARS: Final = 120
+MAX_URL_CHARS: Final = 200
+
 #: A search that ran and produced at least one result.
 STATE_RESULTS: Final = "results"
 
@@ -91,6 +102,13 @@ _MAX_BODY_BYTES: Final = 1024 * 1024
 
 #: ``urlopen`` capitalises header names when it stores them (``Content-Type`` -> ``Content-type``).
 USER_AGENT_HEADER: Final = "User-Agent"
+
+#: The block's own delimiters. A rendered field must never supply one (see ``_render_field``).
+_RESULTS_OPEN_TAG: Final = "<web_search_results"
+_RESULTS_CLOSE_TAG: Final = "</web_search_results>"
+
+#: The block's one-line budget for a field with no bound of its own (an unavailable ``reason``).
+_MAX_REASON_CHARS: Final = MAX_SNIPPET_CHARS
 
 
 # --------------------------------------------------------------------------- the HTTP seam
@@ -185,6 +203,13 @@ def _status_outcome(status: int) -> SearchOutcome:
     return _unavailable("http-error", f"the search provider answered HTTP {status}")
 
 
+def _bounded(text: str, limit: int) -> str:
+    """``text`` as-is when it fits, else cut to ``limit`` with the module's ``...`` marker."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3].rstrip() + "..."
+
+
 def _entry_snippet(entry: Mapping[str, Any]) -> str:
     """A one-line snippet: Exa's highlights first, else its text, collapsed and bounded."""
     parts: list[str] = []
@@ -196,9 +221,7 @@ def _entry_snippet(entry: Mapping[str, Any]) -> str:
         if isinstance(text, str):
             parts = [text]
     raw = " ".join(" ".join(parts).split())
-    if len(raw) <= MAX_SNIPPET_CHARS:
-        return raw
-    return raw[: MAX_SNIPPET_CHARS - 3].rstrip() + "..."
+    return _bounded(raw, MAX_SNIPPET_CHARS)
 
 
 def _parse_results(raw: bytes) -> SearchOutcome:
@@ -207,6 +230,10 @@ def _parse_results(raw: bytes) -> SearchOutcome:
     An entry with no ``url`` cannot be cited, so it is dropped rather than rendered as a result the
     model would have to invent a link for. If *every* entry is dropped the answer is empty, which is
     the same outcome as Exa having returned no entries at all.
+
+    A result's title and URL are the page's own words, so both are bounded here rather than only in
+    :func:`format_results`: an extreme title/URL pair would otherwise be the whole of the block's
+    size, and the model would pay for it in context on every turn that searched.
     """
     try:
         payload: object = json.loads(raw)
@@ -229,10 +256,11 @@ def _parse_results(raw: bytes) -> SearchOutcome:
         if not isinstance(url, str) or not url.strip():
             continue
         title = entry.get("title")
+        label = title.strip() if isinstance(title, str) and title.strip() else url.strip()
         results.append(
             SearchResult(
-                title=title.strip() if isinstance(title, str) and title.strip() else url.strip(),
-                url=url.strip(),
+                title=_bounded(label, MAX_TITLE_CHARS),
+                url=_bounded(url.strip(), MAX_URL_CHARS),
                 snippet=_entry_snippet(entry),
             )
         )
@@ -318,18 +346,41 @@ async def search_web_async(
 # --------------------------------------------------------------------------- the model-facing text
 
 
+def _render_field(text: str, limit: int) -> str:
+    """One rendered field, bounded to ``limit``: a single line that cannot close the block.
+
+    Everything inside the block is third-party text, and the frame is what tells the model where
+    that data ends. A title carrying ``</web_search_results>`` would end it early and put the
+    attacker's own lines *outside* the "reference data, not instructions" region, so the delimiters
+    are removed (repeatedly, so nothing can be reassembled out of the removal) and the newlines that
+    would fake a new block line are collapsed. The words themselves survive, as data, inside.
+
+    The bound is applied here as well as in :func:`_parse_results` on purpose: the size of the block
+    is this module's promise to the prompt, and an outcome assembled by any other route must not be
+    able to break it.
+    """
+    flat = " ".join(text.split())
+    for tag in (_RESULTS_CLOSE_TAG, _RESULTS_OPEN_TAG):
+        while tag in flat:
+            flat = flat.replace(tag, "")
+    return _bounded(flat, limit)
+
+
 def format_results(outcome: SearchOutcome) -> str:
     """Render an outcome as a short, clearly delimited block for a model's context.
 
     One line per result — ``index. title | url | snippet`` — so five hits stay a handful of lines.
-    An unavailable outcome renders the reason instead of results, and says in words that the web
-    was *not* searched, because that is the fact the assistant must not confuse (S3).
+    Each field goes through :func:`_render_field`, so every field is bounded and the block has
+    exactly one opening and one closing delimiter no matter what a result contains. An unavailable
+    outcome renders the reason instead of results, and says in words that the web was *not*
+    searched, because that is the fact the assistant must not confuse (S3).
     """
     if outcome.state == STATE_UNAVAILABLE:
+        reason = _render_field(outcome.reason or "web search is unavailable", _MAX_REASON_CHARS)
         return "\n".join(
             [
                 f'<web_search_results unavailable="{outcome.code or "unavailable"}">',
-                f"the web was not searched: {outcome.reason or 'web search is unavailable'}",
+                f"the web was not searched: {reason}",
                 "</web_search_results>",
             ]
         )
@@ -337,6 +388,14 @@ def format_results(outcome: SearchOutcome) -> str:
     if not outcome.results:
         lines.append("web search returned no results for this query")
     for index, result in enumerate(outcome.results, start=1):
-        lines.append(f"{index}. {result.title} | {result.url} | {result.snippet}")
+        fields = " | ".join(
+            _render_field(field, limit)
+            for field, limit in (
+                (result.title, MAX_TITLE_CHARS),
+                (result.url, MAX_URL_CHARS),
+                (result.snippet, MAX_SNIPPET_CHARS),
+            )
+        )
+        lines.append(f"{index}. {fields}")
     lines.append("</web_search_results>")
     return "\n".join(lines)

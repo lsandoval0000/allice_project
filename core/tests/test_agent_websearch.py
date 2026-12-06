@@ -13,6 +13,7 @@ own "the web was not searched" block instead of an exception or a silent success
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Final
 
@@ -42,6 +43,7 @@ from allice_core.ipc.events import (
 from allice_core.llm.catalog import ModelInfo
 from allice_core.llm.opencode import RoutedModel
 from allice_core.websearch import (
+    EXA_KEY_ENV_VAR,
     STATE_EMPTY,
     STATE_RESULTS,
     STATE_UNAVAILABLE,
@@ -54,6 +56,9 @@ from allice_core.websearch import (
 
 #: The query the scripted model asks for, and the query the person's turn is about.
 SEARCH_QUERY = "latest stable Bun release"
+
+#: The Exa key this suite puts in the environment. Distinctive so a leak is unmistakable.
+TEST_KEY = "exa-test-key-0123456789abcdef-NEVER-PRINT"
 
 #: The results the patched provider "found".
 FOUND = SearchOutcome(
@@ -360,6 +365,29 @@ async def test_an_empty_search_reaches_the_model_as_the_empty_block(
     assert len(returned) == 1
     assert 'count="0"' in returned[0]
     assert "web search returned no results" in returned[0]
+    assert _names(events)[-2:] == [REPLY_DONE, REPLY_MOOD]
+
+
+async def test_a_provider_failure_never_logs_the_exa_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The tool's catch-all log line is a transcript, and a provider error may echo its own header.
+
+    Reachable in practice: a transport failure that is not an ``OSError`` (``http.client``'s
+    ``BadStatusLine``, say) raises out of ``search_web`` instead of becoming an outcome, so the
+    exception's text reaches the warning below. Every credential the core holds is redacted there.
+    """
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+    _patch_search(monkeypatch, RuntimeError(f"Bearer {TEST_KEY}"))
+    requests: list[list[ModelMessage]] = []
+
+    with caplog.at_level(logging.WARNING):
+        events = await _run_chat(_tool_calling_model(requests=requests))
+
+    assert TEST_KEY not in caplog.text
+    assert "the web search for this turn failed" in caplog.text
+    # Redaction changes the log line only: the model still gets the honest unavailable block.
+    assert 'unavailable="search-failed"' in _tool_returns(requests[1])[0]
     assert _names(events)[-2:] == [REPLY_DONE, REPLY_MOOD]
 
 

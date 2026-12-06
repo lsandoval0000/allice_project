@@ -347,10 +347,19 @@ async def web_search(query: str) -> str:
     return websearch.format_results(outcome)
 
 
+#: Every environment variable the core treats as a credential. Both are redacted, not just the
+#: gateway's: a provider error message can echo the header it was sent (``Bearer <key>``), and the
+#: ``web_search`` tool's catch-all log line is where that text would land.
+_REDACTED_ENV_VARS: Final = (KEY_ENV_VAR, websearch.EXA_KEY_ENV_VAR)
+
+
 def _redact(text: str) -> str:
-    """Keep the subscription key out of anything user-visible or logged."""
-    key = os.environ.get(KEY_ENV_VAR, "").strip()
-    return text.replace(key, "***") if key else text
+    """Keep every credential the core holds out of anything user-visible or logged."""
+    for name in _REDACTED_ENV_VARS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            text = text.replace(value, "***")
+    return text
 
 
 def _describe_failure(exc: BaseException) -> str:
@@ -408,9 +417,12 @@ class ChatAgent:
 
         Read from the provider on **every** turn — the same rule the model pickers follow — so
         turning ``permissions.web_search`` off applies to the next reply instead of the next
-        launch. An unreadable document answers ``False``: with no tool declared the turn is the one
-        it was before the tool existed, which is never worse than a search the person switched off,
-        and it cannot raise into the request handler the way a settings read would.
+        launch. A provider that *raises* answers ``False``, so a settings read can never raise into
+        the request handler: with no tool declared the turn is the one it was before the tool
+        existed, which is never worse than a search the person switched off. An unreadable or
+        malformed document is not that case — ``load_settings`` returns the defaults for one, the
+        app-wide policy for every setting, so a broken document leaves the switch at its own
+        default (on) instead of silently turning the feature off.
         """
         try:
             return self._settings_provider().permissions.web_search

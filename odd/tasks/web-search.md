@@ -38,7 +38,7 @@ halves (see Log L4).
 | --- | --- | --- | --- |
 | T1  | S2, S3, S4 | Provider module `core/allice_core/websearch.py` + tests | `517dbb6` |
 | T2  | S1, S3 | Chat agent integration in `core/allice_core/agent.py` + tests | `07c1796` |
-| T3  | S1, S3 | Settings toggle (core config + `src/shared/settings.ts` + settings UI) + README | _pending_ |
+| T3  | S1, S3 | Settings toggle (core config + `src/shared/settings.ts` + settings UI) + README | `abdfcde` |
 
 ## Log
 
@@ -63,3 +63,24 @@ halves (see Log L4).
   `cd core && uv run pytest -q tests/test_agent_websearch.py tests/test_agent_stream.py` → 39 passed.
   Notable: pydantic-ai `Agent.tool()` forces `takes_ctx=True`, so the plain `query: str` tool is
   registered with `tool_plain` instead of the planner's `agent.tool`.
+- L7 (2026-12-06): T3 done and committed as `abdfcde` (+302/-24). Placement decision (parent):
+  `permissions.webSearch` — the `permissions.grounding` precedent, one generic switch row, no new
+  section; `src/shared/settings.test.ts` joined the edit surfaces because the toggle changes its
+  pinned literal objects. `ChatAgent` gains a `settings_provider` seam (per-turn read; a *raising*
+  provider ⇒ off, while an unreadable or malformed document falls back to the defaults like every
+  other setting, so the switch keeps its own default, which is on). Feature total: 3 work-unit
+  commits, 1649 authored lines on `feature/web-search`
+  since origin/main. Spot checks: core focused 29 passed; `pnpm test` 615/615 exit 0. Full core
+  suite 1603 passed. Risk: item 2 (untrusted web snippets enter the model context and an API key
+  is handled; mitigations: bounded snippets, results framed as data in SYSTEM_PROMPT, key never in
+  any reason/log) → independent verifier added at close.
+- L8 (2026-12-06): Independent verifier (gentle-ai-verify, scratch-copy isolation) passed S1-S4
+  and the risk checks, with three advisory findings; a bounded hardening round fixed all three:
+  `_redact` now covers `EXA_API_KEY` (key can no longer reach any `_describe_failure` log),
+  title/url are length-bounded (MAX_TITLE_CHARS=120, MAX_URL_CHARS=200) and `format_results`
+  neutralizes the `<web_search_results>` delimiters in every field at a fixed point (a hostile
+  title cannot close the block; 5 worst-case results render 3102 chars, one closing tag).
+  Doc corrected per parent decision: an unreadable settings document falls back to `load_settings`
+  defaults like every other setting (search default on); only a *raising* settings provider turns
+  the tool off — L7's earlier "unreadable ⇒ off" claim overstated the real behavior. Full core
+  suite 1607 passed; focused 44 passed (spot-checked by parent).
