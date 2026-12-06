@@ -99,3 +99,14 @@ halves (see Log L4).
   `webSearch`); R4-search-deadline the 15 s bound is per-socket, not a total deadline (hung DNS/
   drip-fed body can stall a turn); R4-thread-lifecycle a barged-in search keeps its executor thread.
   Delivery (push/PR) remains the user's decision under ordinary repository policy.
+- L10 (2026-12-06): User approved the follow-ups ("go with the follow ups, also …"). Fixed in
+  `97e8ae4`: R3-001 (except-Exception ladder in `search_web`, non-OSError transport failures →
+  transport-error outcome), R4-search-deadline + R4-thread-lifecycle (total wall-clock budget via
+  asyncio.wait with abandon-on-deadline and cancel-and-reraise on barge-in, plus a module-owned
+  two-worker executor so searches can never stall camera capture), R3-002 comment accuracy (two of
+  six switches ship on). Full core suite 1614 passed; `pnpm test` 615/615; focused 39 passed
+  (spot-checked). Known remaining comment inaccuracies of the same kind, off-surface in that
+  round: `src/pages/settings/tabs/permissions.ts:26` and
+  `src/pages/settings/settings.ui.test.ts:1229` — delegated as a micro unit alongside the spoken-text
+  feature. The spoken-text half of the same user message is tracked in
+  `odd/tasks/spoken-text.md`.

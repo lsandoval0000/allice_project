@@ -1226,7 +1226,7 @@ describe("permissions tab", () => {
     expect(root.querySelector<HTMLInputElement>("#permission-screen-capture")?.checked).toBe(false);
     expect(root.querySelector<HTMLInputElement>("#permission-webcam")?.checked).toBe(false);
     expect(root.querySelector<HTMLInputElement>("#permission-grounding")?.checked).toBe(true);
-    // Web search is the one switch in this section that ships on.
+    // Two of the six switches ship on: web search and destructive-always-confirm.
     expect(root.querySelector<HTMLInputElement>("#permission-web-search")?.checked).toBe(true);
     expect(
       root.querySelector<HTMLInputElement>("#permission-destructive-always-confirm")?.checked,

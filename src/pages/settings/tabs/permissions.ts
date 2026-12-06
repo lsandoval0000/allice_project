@@ -23,10 +23,11 @@
  *   watch — is refused; with it on the camera still opens only when you ask for it, and the tray
  *   icon shows a camera while it is in use. The copy says that instead of the reservation note it
  *   carried while nothing could open the camera.
- * - **Web search** is the one switch here that ships **on** (S1): the feature was asked for, so a
- *   fresh install searches until the person turns it off. It is read on every turn, and with it off
- *   the reply is the reply she gave before she could search at all — no tool is declared, so no
- *   query leaves the machine.
+ * - **Web search** is one of the two switches here that ship **on** — the other is **Always
+ *   confirm destructive actions** — so four of the six ship off. It ships on because the feature
+ *   was asked for (S1): a fresh install searches until the person turns it off. It is read on
+ *   every turn, and with it off the reply is the reply she gave before she could search at all —
+ *   no tool is declared, so no query leaves the machine.
  *
  * Writes follow the same contract as the Voice and Avatar tabs: persist first, roll the widget back
  * and show the error when the write fails, so what is on screen is always what is on disk.
