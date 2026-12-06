@@ -8,7 +8,9 @@ The shape of this module follows the loop's needs rather than the library's:
   chunker is what decides when a sentence is complete while the model is still typing. A segment
   is only released at punctuation once it is worth speaking (:data:`MIN_CHUNK_WORDS` words or
   :data:`MIN_CHUNK_CHARS` characters); :meth:`SentenceChunker.flush` releases the tail at
-  ``reply.done``.
+  ``reply.done``. Its output is also the one place where the *spoken* text diverges from the
+  displayed reply: markdown emphasis, mood tags, URLs and emojis are rewritten by
+  :func:`_sanitise`, which the chat window never sees.
 * :class:`KokoroTts` is the **model policy**: voices by id, ``lang`` for English, and the misaki
   espeak G2P path with ``is_phonemes=True`` for everything else (Kokoro's built-in tokenizer only
   covers en-us/en-gb). One model, loaded once at boot; nothing here downloads.
@@ -37,9 +39,10 @@ import re
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 import numpy as np
@@ -398,12 +401,19 @@ class SentenceChunker:
         return segment or None
 
     def _boundary(self) -> int | None:
-        """Index just past the boundary that should end the next chunk, if any."""
+        """Index just past the boundary that should end the next chunk, if any.
+
+        The scan reads a **URL-masked** copy of the buffer (:func:`_mask_urls`): a link's ``:`` and
+        its host's dots are not clause or sentence marks, so a sentence that cites one is released
+        whole — and the link is then dropped from the spoken text by :func:`_sanitise`. Masking
+        keeps every index and length identical, so cuts still index into the real buffer.
+        """
+        scan = _mask_urls(self._buffer)
         if self._released == 0:
-            clause = self._clause_boundary()
+            clause = self._clause_boundary(scan)
             if clause is not None and clause <= self._first_chunk_soft_chars:
                 return clause
-        for index, char in enumerate(self._buffer):
+        for index, char in enumerate(scan):
             if self._released == 0 and index + 1 > self._first_chunk_soft_chars:
                 # A sentence end beyond the first-chunk cap does not release a long first chunk:
                 # the accept is that the first segment stays under the cap (node 5.4), and the
@@ -411,22 +421,22 @@ class SentenceChunker:
                 break
             if char not in _STRONG_ENDS:
                 continue
-            if char == "." and _is_decimal_point(self._buffer, index):
+            if char == "." and _is_decimal_point(scan, index):
                 continue
-            candidate = self._buffer[:index]
+            candidate = scan[:index]
             if self._worth_speaking(candidate):
                 return index + 1
         if self._released == 0:
             # No usable boundary yet: the first chunk is what makes Allice audible, so it must not
             # wait for a whole long sentence.
-            soft = self._first_soft_cut()
+            soft = self._first_soft_cut(scan)
             if soft is not None:
                 return soft
-        if len(self._buffer) > self._max_chars:
-            return self._hard_cut()
+        if len(scan) > self._max_chars:
+            return self._hard_cut(scan)
         return None
 
-    def _clause_boundary(self) -> int | None:
+    def _clause_boundary(self, scan: str) -> int | None:
         """Index just past the first clause mark of the **first chunk**, when worth speaking.
 
         The scan stops at the first sentence end that is itself worth speaking: the clause rule
@@ -435,21 +445,21 @@ class SentenceChunker:
         end ("¡Hola!", "Yes.") is merged into the next one, so the scan continues past it — that is
         what turns "¡Hola! Perfecto, todo se escucha…" into the first chunk "¡Hola! Perfecto,".
         """
-        limit = len(self._buffer)
-        for index, char in enumerate(self._buffer):
+        limit = len(scan)
+        for index, char in enumerate(scan):
             if char not in _STRONG_ENDS:
                 continue
-            if char == "." and _is_decimal_point(self._buffer, index):
+            if char == "." and _is_decimal_point(scan, index):
                 continue
-            if self._worth_speaking(self._buffer[:index]):
+            if self._worth_speaking(scan[:index]):
                 limit = index + 1
                 break
-        for index, char in enumerate(self._buffer[:limit]):
+        for index, char in enumerate(scan[:limit]):
             if char not in _CLAUSE_ENDS:
                 continue
-            if char == ":" and _is_time_colon(self._buffer, index):
+            if char == ":" and _is_time_colon(scan, index):
                 continue
-            candidate = self._buffer[:index]
+            candidate = scan[:index]
             if self._clause_worth_speaking(candidate):
                 return index + 1
         return None
@@ -464,13 +474,13 @@ class SentenceChunker:
             return True
         return len(text.split()) >= self._min_words
 
-    def _hard_cut(self) -> int:
+    def _hard_cut(self, scan: str) -> int:
         """Cut an over-long unpunctuated buffer at the last space before the cap."""
-        window = self._buffer[: self._max_chars]
+        window = scan[: self._max_chars]
         space = window.rfind(" ")
         return space if space > 0 else len(window)
 
-    def _first_soft_cut(self) -> int | None:
+    def _first_soft_cut(self, scan: str) -> int | None:
         """Cut the first chunk at the last space before :data:`FIRST_CHUNK_SOFT_CHARS`.
 
         Used only while nothing has been released: a reply that opens with a long sentence would
@@ -480,9 +490,9 @@ class SentenceChunker:
         buffer is past the cap *and* the prefix is worth speaking, so a short reply still waits for
         its own sentence end.
         """
-        if len(self._buffer) <= self._first_chunk_soft_chars:
+        if len(scan) <= self._first_chunk_soft_chars:
             return None
-        window = self._buffer[: self._first_chunk_soft_chars]
+        window = scan[: self._first_chunk_soft_chars]
         space = window.rfind(" ")
         if space <= 0:
             return None
@@ -505,21 +515,162 @@ def _is_time_colon(buffer: str, index: int) -> bool:
 
 
 def _sanitise(text: str) -> str:
-    """Strip markdown emphasis and collapse whitespace before synthesis.
+    """Rewrite one segment into what the voice says, never into what the chat shows.
 
     Replies can carry ``**bold**`` or backticks; a TTS engine reads those literally. The mood tag
     never reaches here (the speak path filters deltas through ``llm/mood.py``), but a stray tag is
     dropped too so a future producer cannot make Allice say "mood happy".
+
+    Beyond emphasis, the spoken text diverges from the displayed reply in two ways the chat window
+    must keep: a **link** is never read out (a bare ``http(s)://``/``www.`` URL is dropped, and a
+    markdown ``[label](url)`` keeps only its label), and an **emoji** is interpreted through
+    :data:`_EMOJI_WORDS` ("😄" → "hahaha") or silently dropped when it has no entry — modifiers,
+    joiners, variation selectors and every unmapped pictograph included, so no engine ever spells
+    one out. A segment that is only a link comes back empty, and the chunker never speaks that.
     """
-    cleaned = text.replace("*", "").replace("`", "").replace("_", " ")
+    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", text)
+    rewritten = cleaned != text
+    without_urls = _drop_urls(cleaned)
+    rewritten = rewritten or without_urls != cleaned
+    cleaned = without_urls.replace("*", "").replace("`", "").replace("_", " ")
     if "[" in cleaned and "mood" in cleaned.lower():
         cleaned = _MOOD_TAG_RE.sub(" ", cleaned)
-    return " ".join(cleaned.split()).strip()
+    interpreted = _interpret_emoji(cleaned)
+    rewritten = rewritten or interpreted != cleaned
+    collapsed = " ".join(interpreted.split()).strip()
+    # Only repair the stray space a *removal* left behind ("See <url>." → "See."): ordinary
+    # segments keep exactly the spacing they had before this sanitisation grew.
+    return _SPACE_BEFORE_PUNCT_RE.sub(r"\1", collapsed) if rewritten else collapsed
 
 
 #: Same shape as ``llm/mood.py``'s tag; applied to the chunker's output as a last line of defence
 #: (the speak path already filters deltas through the mood filter, so this never has to fire).
 _MOOD_TAG_RE = re.compile(r"\[\s*mood\s*:[^\]\n]*\]", re.IGNORECASE)
+
+#: What the voice never reads: any ``http(s)://`` or ``www.`` URL (not one glued to a preceding
+#: word). The match runs to whitespace, so a sentence's own full stop is trimmed back off by
+#: :func:`_url_length` instead of being eaten.
+_URL_RE = re.compile(r"(?<![\w@])(?:https?://|www\.)[^\s<>\"'`]*", re.IGNORECASE)
+
+#: Characters that end a URL in prose but belong to the sentence, not to the link.
+_URL_TRAILING = ".,;:!?)]}>\"'"
+
+#: ``[label](url)`` — the label is spoken, the URL is not. An image's ``!`` goes with the URL.
+_MARKDOWN_LINK_RE = re.compile(
+    r"!?\[([^\]\n]*)\]\(\s*<?(?:[a-z][a-z0-9+.\-]*://|www\.)[^)\s]*>?\s*\)",
+    re.IGNORECASE,
+)
+
+#: The punctuation-space an emptied link or a word-shaped emoji leaves behind ("See ." → "See.").
+_SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
+
+
+#: The interpretation table: one frozen entry per emoji the voice can *say*. Matching is on the base
+#: codepoint, so a sequence such as ``😄️`` (with a variation selector) or ``👍🏽`` (skin tone)
+#: resolves here first and its modifiers are dropped afterwards.
+_EMOJI_WORDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "\U0001f600": "hahaha",  # grinning face
+        "\U0001f603": "hahaha",  # grinning face with big eyes
+        "\U0001f604": "hahaha",  # grinning face with smiling eyes
+        "\U0001f601": "hahaha",  # beaming face
+        "\U0001f606": "hahaha",  # grinning squinting face
+        "\U0001f605": "hahaha",  # grinning face with sweat
+        "\U0001f602": "hahaha",  # face with tears of joy
+        "\U0001f923": "hahaha",  # rolling on the floor laughing
+        "\U0001f642": "hahaha",  # slightly smiling face
+        "\U0001f643": "hahaha",  # upside-down face
+        "\U0001f60a": "hahaha",  # smiling face with smiling eyes
+        "\U0001f622": "aww",  # crying face
+        "\U0001f62d": "aww",  # loudly crying face
+        "\U0001f625": "aww",  # sad but relieved face
+        "\U0001f62e": "wow",  # face with open mouth
+        "\U0001f626": "wow",  # frowning face with open mouth (surprise)
+        "\U0001f632": "wow",  # astonished face
+        "\U0001f633": "wow",  # flushed face
+        "\U0001f631": "wow",  # face screaming in fear
+    }
+)
+
+#: Codepoint ranges that are graphics, never words: every emoji pictograph block, the symbol and
+#: dingbat blocks emojis live in, and the modifiers/joiners that ride along with them (variation
+#: selectors U+FE0E/U+FE0F, the keycap combiner U+20E3, the zero-width joiner U+200D, and the
+#: skin-tone modifiers U+1F3FB–U+1F3FF, which the pictograph block already covers).
+_EMOJI_RANGES: Final[tuple[tuple[int, int], ...]] = (
+    (0x200D, 0x200D),  # zero-width joiner (sequences such as 👨‍👩‍👧)
+    (0x20E3, 0x20E3),  # combining enclosing keycap (1️⃣)
+    (0x2190, 0x21FF),  # arrows
+    (0x2300, 0x23FF),  # miscellaneous technical (⌚ ⏰ ⏳)
+    (0x25A0, 0x25FF),  # geometric shapes (▶ ▪)
+    (0x2600, 0x27BF),  # miscellaneous symbols + dingbats (☀ ✅ ✈ ❤)
+    (0x2B00, 0x2BFF),  # miscellaneous symbols and arrows (⭐ ⬛)
+    (0x3030, 0x3030),  # wavy dash
+    (0x303D, 0x303D),  # part alternation mark
+    (0x3297, 0x3297),  # Japanese congratulations button
+    (0x3299, 0x3299),  # Japanese secret button
+    (0xFE0E, 0xFE0F),  # variation selectors 15/16
+    (0x1F000, 0x1FAFF),  # pictographs, emoticons, transport, supplemental, extended-A
+)
+
+
+def _url_length(raw: str) -> int:
+    """Length of the URL inside a :data:`_URL_RE` match, without the sentence's punctuation."""
+    end = len(raw)
+    while end and raw[end - 1] in _URL_TRAILING:
+        end -= 1
+    return end
+
+
+def _drop_urls(text: str) -> str:
+    """Remove every URL, keeping the punctuation that followed it ("See <url>." → "See .")."""
+    if _URL_RE.search(text) is None:
+        return text
+
+    def drop(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        end = _url_length(raw)
+        return " " + raw[end:]
+
+    return _URL_RE.sub(drop, text)
+
+
+def _mask_urls(text: str) -> str:
+    """Replace every URL with ``x`` characters of the same length, for the boundary scan only.
+
+    Same length is the whole contract: the chunker cuts the real buffer at these indices, and the
+    masks are never spoken (the segment is sanitised afterwards).
+    """
+    if _URL_RE.search(text) is None:
+        return text
+
+    def mask(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        end = _url_length(raw)
+        return "x" * end + raw[end:]
+
+    return _URL_RE.sub(mask, text)
+
+
+def _is_emoji(char: str) -> bool:
+    """True for a graphic codepoint the voice must drop instead of spelling it out."""
+    codepoint = ord(char)
+    return any(low <= codepoint <= high for low, high in _EMOJI_RANGES)
+
+
+def _interpret_emoji(text: str) -> str:
+    """Say the mapped emojis as words and drop every other graphic codepoint.
+
+    The base codepoint is decided first, so ``😄\ufe0f`` says "hahaha" (the selector is then just
+    dropped) and ``👍🏽`` drops both halves instead of leaving a lone modifier behind.
+    """
+    pieces: list[str] = []
+    for char in text:
+        word = _EMOJI_WORDS.get(char)
+        if word is not None:
+            pieces.append(f" {word} ")
+        elif not _is_emoji(char):
+            pieces.append(char)
+    return "".join(pieces)
 
 
 # --------------------------------------------------------------------------- the model

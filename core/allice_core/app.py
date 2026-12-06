@@ -1684,6 +1684,10 @@ def create_app(
         # switch off it answers its own refusal per capture, so the turn degrades honestly instead
         # of the whole sight path disappearing from the agent.
         vision=webcam_service,
+        # The web-search switch: read by the agent once per turn from the same provider every other
+        # collaborator uses, so Settings → Permissions applies to the next reply instead of the
+        # next launch. Never captured from ``boot_settings``, for exactly that reason.
+        settings_provider=settings_provider,
     )
     if voice is not None:
         voice_runtime: VoiceRuntime | None = voice

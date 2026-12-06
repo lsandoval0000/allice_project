@@ -1,7 +1,8 @@
 # Release checklist — `Allice`
 
-- **Current version (live tree):** `0.1.3` — carried by `package.json`, `src-tauri/Cargo.toml`,
-  `src-tauri/tauri.conf.json` and `core/pyproject.toml`; `v0.1.3` is tagged on `d923189`, the merge
+- **Current version (live tree):** `0.2.0` — carried by `package.json`, `src-tauri/Cargo.toml`,
+  `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`, `core/pyproject.toml` and `core/uv.lock`;
+  `v0.1.3` is tagged on `d923189`, the merge
   commit of its version-bump PR, and that Release is published. Cutting a release is one act — merge the
   PR that bumps the version; the tag and the release build follow (§0).
 - **Executed run recorded below:** `0.1.0`, the first release (2026-10-30). Its numbers, artifacts and
@@ -100,7 +101,7 @@ Pacific (UTC−5). Where a step is not green, it says so and the ship line is an
 
 - **Release version:** `0.1.0` — the first release; the product already carries it, so this run
   **verified** the three manifests agree and did not bump anything (the brief's version decision). The
-  live tree is `0.1.3` today; see §0.
+  live tree is `0.2.0` today; see §0.
 - **Operator:** SP-8 node 6.3 tester agent (DeepSeek V4.1 Flash), unattended session.
 - **Machine:** Windows 10 Pro 10.0.19045 · Ryzen 5 3400G / RTX 3060 · mic `MME::Microphone (2- GENERAL WEBCAM)`.
 - **Working tree:** `main` at `0d37bee` **plus the uncommitted SP-8 branch** (107 changed entries, 75
@@ -125,18 +126,19 @@ src-tauri/tauri.conf.json:4  "version": "0.1.0"
 - `/health` from the installed sidecar reports `"version": "0.1.0"`; the Diagnostics page draws
   `allice-core 0.1.0 · pid 9168 · port 50196` (step 8).
 
-**The live tree today (`0.1.3`)** — the same consistency check, plus the file the automated guard in §0
+**The live tree today (`0.2.0`)** — the same consistency check, plus the file the automated guard in §0
 also reads:
 
 ```text
-package.json:3               "version": "0.1.3"
-src-tauri/Cargo.toml:3       version = "0.1.3"
-src-tauri/tauri.conf.json:4  "version": "0.1.3"
-core/pyproject.toml:3        version = "0.1.3"
+package.json:3               "version": "0.2.0"
+src-tauri/Cargo.toml:3       version = "0.2.0"
+src-tauri/Cargo.lock:22      version = "0.2.0"
+src-tauri/tauri.conf.json:4  "version": "0.2.0"
+core/pyproject.toml:3        version = "0.2.0"
+core/uv.lock:22              version = "0.2.0"
 ```
 
-All four agree on `0.1.3`; `v0.1.1` is tagged on `a4911ef` and `v0.1.2` on `e89c4a4`. The workflow's guard compares the first, third and
-fourth of these (`Cargo.toml` is not read); this manual step stays the only place all four are listed.
+All six agree on `0.2.0`; `v0.1.1` is tagged on `a4911ef` and `v0.1.2` on `e89c4a4`. The workflow's guard compares `package.json`, `src-tauri/tauri.conf.json` and `core/pyproject.toml` (`Cargo.toml`, `Cargo.lock` and `uv.lock` are not read); this manual step stays the only place all six are listed.
 
 ## 2. Dependency pass closed (branch 7) — PASS, by record
 

@@ -171,3 +171,21 @@ def test_defaults_match_the_settings_module_contract() -> None:
         "vision": "mimo-v2.6-flash",
         "utility": "mimo-v2.6-flash",
     }
+
+
+def test_web_search_ships_on_in_a_fresh_document() -> None:
+    """S1: the feature was asked for, so the switch a new document gets is *on*."""
+    assert Settings().permissions.web_search is True
+
+
+def test_the_web_search_switch_round_trips_through_the_document(tmp_path: Path) -> None:
+    """Off is honoured, on is honoured, and a document without the key keeps the shipped default."""
+    off = json.loads(REAL_DOCUMENT)
+    off["permissions"]["webSearch"] = False
+    on = json.loads(REAL_DOCUMENT)
+    on["permissions"]["webSearch"] = True
+
+    assert load_settings(_write(tmp_path, json.dumps(off))).permissions.web_search is False
+    assert load_settings(_write(tmp_path, json.dumps(on))).permissions.web_search is True
+    # The real pre-web-search document carries no such key: it must not read as "off".
+    assert load_settings(_write(tmp_path, REAL_DOCUMENT)).permissions.web_search is True

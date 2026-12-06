@@ -222,7 +222,7 @@ immediately (no Save button) and roll back with an error toast when the write fa
 | **Avatar**      | The bundled Live2D pack, the monitor she is anchored to, scale and opacity. Visibility belongs to the tray, not to a switch here.                                                                                                                   |
 | **Memory**      | What she remembers: the switch (on by default), the stored facts with forget, plus episodes and a rebuild.                                                                                                                                          |
 | **Skills**      | The library: trust level per skill, the legal ladder actions, and the dry-run reason a blocked skill carries.                                                                                                                                       |
-| **Permissions** | Five switches — computer control, screen capture, webcam, destructive-always-confirm, vision grounding — each with what it covers and what it deliberately does not change.                                                                         |
+| **Permissions** | Six switches — computer control, screen capture, webcam, vision grounding, web search, destructive-always-confirm — each with what it covers and what it deliberately does not change.                                                              |
 | **Diagnostics** | `GET /diagnostics` rendered: sidecar identity, the four feature states, model slots, a live `nvidia-smi` probe, the last endpoint check, the newest 50 errors with a level filter, **Copy diagnostics**, and **Start Allice when I sign in**.       |
 
 The footer shows the resolved `settings.json` path and whether it is writable, plus **Run setup
@@ -327,6 +327,13 @@ The shell also emits two of its own events: `allice://sidecar-state`
   running a turn.
 - **Latency is measured, not promised:** `/voice/latency` keeps the newest 50 turns with
   `pipeline_ms = total_ms − llm_first_ms`. See _Known limitations_ for the shipped build's numbers.
+- **What she says is not what the chat shows:** the spoken sentence is sanitised before it reaches
+  Kokoro, so a link is never read aloud — a bare `http(s)://` or `www.` URL is dropped, and a
+  markdown `[label](url)` keeps only its label — and an emoji is never spelled out: the
+  smiling/laughter family is said as "hahaha", crying as "aww" and surprise as "wow", while every
+  other emoji (skin-tone modifiers, ZWJ sequences and variation selectors included) is dropped
+  (`_sanitise`, `core/allice_core/voice/tts.py`). The chat window still shows the full reply, URLs
+  and emojis included.
 
 ### Avatar
 
@@ -368,6 +375,25 @@ call and written **in the conversation's language** — the language is stated i
 in the prompt, and a batch that comes back in another language is re-asked once rather than
 filtered (`core/allice_core/memory/extractor.py`). Recall survives a restart: same ids, same text,
 same `createdAt` after a tray Quit and relaunch (measured 2026-10-30).
+
+### Web search
+
+A chat turn's agent gets one tool, `web_search(query)`, and the model decides when the answer
+needs current information — a release, a price, a schedule (`core/allice_core/agent.py`). The
+query leaves from the Python core, never from the skills sandbox: `POST https://api.exa.ai/search`
+with `Authorization: Bearer $EXA_API_KEY`, five results, a 15 s bound
+(`core/allice_core/websearch.py`).
+
+**`EXA_API_KEY` is the only requirement.** With no key, a rejected key, a 429, a timeout or a body
+that is not Exa's answer, the search reaches the model as _the web was not searched_ and she answers
+from what she already knows — she never claims a search that did not happen, and a reply a search
+did inform cites the URLs it used.
+
+**The switch is on by default** and lives in Settings → Permissions
+(`src/pages/settings/tabs/permissions.ts`); it is read on every turn, so turning it off applies to
+your next message. With it off no tool is declared at all, so no query reaches the provider. The
+field is `permissions.webSearch` in `src/shared/settings.ts` and
+`PermissionSettings.web_search` in `core/allice_core/config.py`.
 
 ### Computer control
 

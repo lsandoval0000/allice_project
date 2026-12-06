@@ -1,17 +1,18 @@
 /**
- * Permissions tab: the five switches that decide what Allice may do to this machine.
+ * Permissions tab: the six switches that decide what Allice may do — here, and on the web.
  *
  * The tab is the human end of the sidecar's gate, so the copy is part of the contract: a switch
  * that is off has to read as *off with a reason*, never as something that might still work. Each
- * row therefore says what the switch covers, what happens while it is off, and — for the two that
+ * row therefore says what the switch covers, what happens while it is off, and — for the ones that
  * are easy to over-read — what it deliberately does **not** change:
  *
  * - **Computer control** is the master switch for *actions*: while it is off the gate refuses every
  *   capability a click, a keystroke, a screenshot or a command would need, so the switches that
  *   feed those actions add nothing until it is on. The state line at the top says exactly that
- *   instead of leaving four switches looking live. The **Webcam** switch is deliberately not one of
- *   them — the camera has its own gate — so the state line names it as the exception rather than
- *   implying a dead switch that still takes photos.
+ *   instead of leaving the switches looking live. Two switches are deliberately not behind it — the
+ *   **Webcam** has its own gate, and **Web search** asks a provider rather than this machine — so
+ *   the state line names them as the exceptions rather than implying a dead switch that still
+ *   takes photos or still searches.
  * - **Vision grounding** costs one vision-model request per step and sends a screenshot to the
  *   configured provider. Off by default, and off means a step that cannot be read fails with a
  *   reason rather than guessing.
@@ -22,6 +23,11 @@
  *   watch — is refused; with it on the camera still opens only when you ask for it, and the tray
  *   icon shows a camera while it is in use. The copy says that instead of the reservation note it
  *   carried while nothing could open the camera.
+ * - **Web search** is one of the two switches here that ship **on** — the other is **Always
+ *   confirm destructive actions** — so four of the six ship off. It ships on because the feature
+ *   was asked for (S1): a fresh install searches until the person turns it off. It is read on
+ *   every turn, and with it off the reply is the reply she gave before she could search at all —
+ *   no tool is declared, so no query leaves the machine.
  *
  * Writes follow the same contract as the Voice and Avatar tabs: persist first, roll the widget back
  * and show the error when the write fails, so what is on screen is always what is on disk.
@@ -47,7 +53,7 @@ export function switchId(key: keyof PermissionSettings): string {
   return `permission-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
 
-/** The five switches, in the order a person should meet them: master first, exception last. */
+/** The six switches, in the order a person should meet them: master first, exceptions last. */
 export const PERMISSION_SWITCHES: readonly PermissionSwitch[] = [
   {
     key: "computerControl",
@@ -66,6 +72,12 @@ export const PERMISSION_SWITCHES: readonly PermissionSwitch[] = [
     id: switchId("webcam"),
     label: "Webcam",
     hint: "Lets Allice look through the camera when you ask her what she sees: one photo, a five-second clip, or a watch while you talk. The camera is opened only for that request and released as soon as it is done, and a still is used for the one answer and never written to disk — only a clip you asked for is saved, in the Allice folder under your user profile. While the camera is in use the tray icon shows a camera. Off by default, and with it off every camera request is refused.",
+  },
+  {
+    key: "webSearch",
+    id: switchId("webSearch"),
+    label: "Web search",
+    hint: "Lets Allice search the public web when an answer needs current information — a release, a price, a schedule — and cite the pages she used. A search sends your question to the search provider (Exa) and needs EXA_API_KEY in your environment. This switch ships on, and it is read on every turn, so turning it off applies to your next message. With it off — and also with no key, or when the service fails — she answers without web context and says she could not search. Computer control does not gate it: nothing is clicked, run or captured.",
   },
   {
     key: "grounding",
@@ -90,7 +102,9 @@ export function permissionStateLine(permissions: PermissionSettings): string {
     const camera = permissions.webcam
       ? "The camera is the exception: its own switch is on, so a photo, a clip or a watch still works when you ask for one."
       : "The camera is the exception, and its own switch is off, so every camera request is refused until you turn it on.";
-    return `Computer control is off. Nothing is clicked, typed, captured from the screen or run on this machine, and the other switches add nothing until it is on. ${camera}`;
+    // Web search is the second switch that is not about this machine, so it stays live too — the
+    // state line names it instead of repeating GR-030's "dead row" mistake for the newest switch.
+    return `Computer control is off. Nothing is clicked, typed, captured from the screen or run on this machine, and the other switches add nothing until it is on. ${camera} Web search is also its own switch: it asks a search provider, never this machine, so only that switch decides whether she searches.`;
   }
   if (permissions.destructiveAlwaysConfirm) {
     return "Computer control is on. Undoable actions run, destructive ones ask first, and irreversible ones always ask.";
