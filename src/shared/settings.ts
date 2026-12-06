@@ -240,9 +240,11 @@ export function defaultSettings(): Settings {
     // choice the person made.
     memory: { enabled: true },
     skills: { allowTrustedSilent: false },
-    // Five of the six permissions ship off. `webSearch` is the exception and ships **on** (S1): the
-    // feature was asked for, so a fresh document searches until the person turns it off. The block
-    // below stays literal values only — `tests/control/test_settings.py` reads it as the mirror.
+    // Four of the six permissions ship off. Two ship **on**: `destructiveAlwaysConfirm` (a
+    // destructive but reversible action still asks until the person turns the prompt off) and
+    // `webSearch` (S1 — the feature was asked for), so a fresh document searches until the person
+    // turns it off. The block below stays literal values only — `tests/control/test_settings.py`
+    // reads it as the mirror.
     permissions: {
       computerControl: false,
       screenCapture: false,

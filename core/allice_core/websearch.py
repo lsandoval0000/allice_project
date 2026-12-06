@@ -12,17 +12,24 @@ deliberately the smallest possible surface for that job:
   socket. No new runtime dependency (no ``httpx``, no ``exa-py``, no ``ddgs``) and no Tauri WebView
   HTTP permission: the skills sandbox stays network-blocked and nothing here runs in it.
 * **Unavailable is an outcome, not an exception (S3).** :func:`search_web` never raises at its
-  caller: a missing key, a rejected key, throttling, a timeout, a dead network and a body that is
-  not Exa's answer all return :data:`STATE_UNAVAILABLE` with a short ``code`` (machine) and
-  ``reason`` (person). An answer that ran and found nothing is :data:`STATE_EMPTY` — a real
-  answer, and the distinction the agent needs so it never claims the web was searched when it was
-  not.
+  caller: a missing key, a rejected key, throttling, a timeout, a dead network, a broken transport
+  and a body that is not Exa's answer all return :data:`STATE_UNAVAILABLE` with a short ``code``
+  (machine) and ``reason`` (person). An answer that ran and found nothing is :data:`STATE_EMPTY` —
+  a real answer, and the distinction the agent needs so it never claims the web was searched when it
+  was not. "Never raises" is this module's own promise, not something the agent's catch-all grants
+  it: the ladder ends at ``except Exception`` (so a barge-in's ``CancelledError``, which is a
+  ``BaseException``, still propagates).
 
 Two more details are load-bearing:
 
-* **Async-friendly.** :func:`search_web_async` runs the blocking urllib call in
-  :func:`asyncio.to_thread` with :data:`SEARCH_TIMEOUT_SECONDS` bound, so an async agent can await a
-  search without stalling the event loop (the same pattern ``agent.py`` uses for camera capture).
+* **A total deadline on a search-only pool.** :func:`search_web_async` runs the blocking urllib
+  call on this module's own small :class:`~concurrent.futures.ThreadPoolExecutor` and bounds the
+  *caller's* wait with :data:`SEARCH_TIMEOUT_SECONDS` — the whole search (DNS, connect, read), not
+  one socket operation. On expiry the search thread is abandoned to finish or trip its own socket
+  timeout, and the caller gets the timeout outcome immediately. The pool is separate from
+  :func:`asyncio.to_thread`'s default executor on purpose: a hung search must never occupy the
+  worker ``agent.py`` also uses for camera capture, and a barged-in one must not delay anything but
+  itself.
 * **Model-facing text.** :func:`format_results` renders one short line per result inside a
   clearly delimited block, so the agent injects a bounded amount of context. Every rendered field
   is bounded (a page owns its own title and URL) and stripped of the block's own delimiters, so the
@@ -32,11 +39,14 @@ Two more details are load-bearing:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, TypeAlias, cast
 
@@ -60,6 +70,7 @@ __all__ = [
     "format_results",
     "search_web",
     "search_web_async",
+    "shutdown_search_executor",
 ]
 
 #: Exa's search endpoint (S2, verified 2026-12-06 against the Exa docs).
@@ -71,9 +82,16 @@ EXA_KEY_ENV_VAR: Final = "EXA_API_KEY"
 #: Exa's own default, and a good one: five hits is what fits in a model's context with snippets.
 DEFAULT_NUM_RESULTS: Final = 5
 
-#: The request bound. Exa answers a Lite search in a few hundred ms; 15 s is generous and still
-#: shorter than a person will wait before deciding the assistant is broken.
+#: The total budget for one search, measured where it matters: the caller's wait in
+#: :func:`search_web_async`. It is also handed to ``urlopen`` as the (per-socket) timeout, so a
+#: thread abandoned at the deadline trips its own socket bound rather than lingering. Exa answers a
+#: Lite search in a few hundred ms; 15 s is generous and still shorter than a person will wait
+#: before deciding the assistant is broken.
 SEARCH_TIMEOUT_SECONDS: Final = 15.0
+
+#: How many searches may block at once. Two is deliberate: one hung search cannot delay the next
+#: query, and a third waits its turn instead of spawning a thread per call.
+SEARCH_THREAD_COUNT: Final = 2
 
 #: How much of one result's text becomes its snippet. Long enough to be useful, short enough that
 #: five results cannot crowd out the conversation they are injected into.
@@ -177,6 +195,83 @@ def _unavailable(code: str, reason: str) -> SearchOutcome:
     return SearchOutcome(state=STATE_UNAVAILABLE, code=code, reason=f"{code}: {reason}")
 
 
+def _timeout_unavailable(budget: float) -> SearchOutcome:
+    """The one wording for "no answer in time", shared by the socket and the deadline route."""
+    return _unavailable("timeout", f"the search provider did not answer within {budget:g} s")
+
+
+def _budget(timeout: float | None) -> float:
+    """The effective budget: the argument when given, else the module's own bound.
+
+    Resolved per call rather than captured in a default argument so the bound is one value the
+    module owns — a test can shrink it, and the total deadline and the socket timeout never drift
+    apart.
+    """
+    return SEARCH_TIMEOUT_SECONDS if timeout is None else timeout
+
+
+# --------------------------------------------------------------------------- the search pool
+
+#: Guards the lazy pool creation, so two concurrent first searches build one pool, not two.
+_EXECUTOR_LOCK: Final = threading.Lock()
+
+#: This module's own pool. Created on first use, never shared with the loop's default executor.
+_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _search_executor() -> ThreadPoolExecutor:
+    """The module's search-only pool, created on first use.
+
+    Deliberately not ``asyncio.to_thread``: that would put a hanging search in the same default
+    executor ``agent.py`` uses for camera capture, where it could queue every later ``to_thread``
+    call behind a socket that will never answer.
+    """
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is None:
+            _EXECUTOR = ThreadPoolExecutor(
+                max_workers=SEARCH_THREAD_COUNT, thread_name_prefix="allice-websearch"
+            )
+        return _EXECUTOR
+
+
+def _discard_search_executor(executor: ThreadPoolExecutor) -> None:
+    """Forget ``executor`` if it is still the module's, so the next search builds a fresh pool."""
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is executor:
+            _EXECUTOR = None
+
+
+def shutdown_search_executor(*, wait: bool = False) -> None:
+    """Stop this module's pool. A later search builds a new one; nothing else is affected.
+
+    The pool is lazily (re)created precisely so this is safe at any point: process teardown and a
+    test both call it, and neither should be able to turn a later search into an exception. With
+    ``wait=False`` a search already running is abandoned, exactly as the deadline abandons one.
+    """
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        executor, _EXECUTOR = _EXECUTOR, None
+    if executor is not None:
+        executor.shutdown(wait=wait, cancel_futures=not wait)
+
+
+def _submit_search(call: Callable[[], SearchOutcome]) -> Future[SearchOutcome] | None:
+    """Hand one blocking search to the module's pool; ``None`` when no pool can be had.
+
+    A pool shut down underneath us (teardown, or a caller cleaning up) is not the search's failure,
+    so the loop rebuilds it once instead of raising ``RuntimeError`` at the caller.
+    """
+    for _ in range(2):
+        executor = _search_executor()
+        try:
+            return executor.submit(call)
+        except RuntimeError:
+            _discard_search_executor(executor)
+    return None
+
+
 # --------------------------------------------------------------------------- the provider call
 
 
@@ -274,15 +369,17 @@ def search_web(
     *,
     limit: int = DEFAULT_NUM_RESULTS,
     opener: HttpOpener | None = None,
-    timeout: float = SEARCH_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> SearchOutcome:
     """Search the web for ``query`` through Exa. Never raises; every failure is an outcome (S3).
 
     One request, no retry, no fallback provider: a throttled or unreachable search must cost a
     person nothing but the answer, and a retry loop behind a chat turn is how a 429 becomes a
-    hammering. The blocking call is wrapped by :func:`search_web_async` for the agent's use.
+    hammering. ``timeout`` bounds one socket operation underneath; :func:`search_web_async` adds
+    the total deadline. The blocking call belongs on the module's pool, not on the event loop.
     """
+    budget = _budget(timeout)
     key = _api_key(environ)
     if not key:
         return _unavailable(
@@ -303,24 +400,28 @@ def search_web(
     )
     open_url = opener if opener is not None else _open_exa
     try:
-        response = open_url(request, timeout)
+        response = open_url(request, budget)
         raw = response.read(_MAX_BODY_BYTES)
     except urllib.error.HTTPError as exc:
         # A status *is* an answer: 401 from Exa is a fact about the key, not a crash.
         return _status_outcome(int(exc.code))
     except TimeoutError:
-        return _unavailable(
-            "timeout", f"the search provider did not answer within {timeout:g} s"
-        )
+        return _timeout_unavailable(budget)
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
-            return _unavailable(
-                "timeout", f"the search provider did not answer within {timeout:g} s"
-            )
+            return _timeout_unavailable(budget)
         return _unavailable("network-error", "the search provider could not be reached")
     except OSError:
         # A refused connection, a DNS failure during read, a reset mid-body: all "no answer".
         return _unavailable("network-error", "the search provider could not be reached")
+    except Exception:
+        # Everything else a transport can raise: ``http.client.BadStatusLine`` and
+        # ``IncompleteRead`` (an ``HTTPException``, not an ``OSError``), a proxy answering in
+        # something that is not HTTP, an opener that fell over. The contract above is this
+        # module's own, so it does not lean on the agent's catch-all to keep it: a reply must not
+        # depend on which exception a socket chose to raise. ``BaseException`` stays out — a
+        # barge-in's ``CancelledError`` has to keep propagating.
+        return _unavailable("transport-error", "the search provider's answer could not be read")
     return _parse_results(raw)
 
 
@@ -329,18 +430,37 @@ async def search_web_async(
     *,
     limit: int = DEFAULT_NUM_RESULTS,
     opener: HttpOpener | None = None,
-    timeout: float = SEARCH_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> SearchOutcome:
-    """Await :func:`search_web` off the event loop, with the same bounded timeout.
+    """Await :func:`search_web` on the module's pool, bounded by a *total* deadline.
 
-    The urllib call blocks for as long as the provider takes; running it in
-    :func:`asyncio.to_thread` is what keeps a search from freezing the sidecar's event loop (the
-    same reasoning ``agent.py`` applies to camera capture).
+    ``timeout`` (default :data:`SEARCH_TIMEOUT_SECONDS`) is the budget for the whole search — DNS,
+    connect and read — measured here, by the caller's wait, not one socket at a time the way
+    ``urlopen``'s own timeout is. When it expires the search thread is abandoned (it cannot be
+    interrupted) and the timeout outcome is returned at once: nothing half-done is waited for. A
+    barge-in's ``CancelledError`` propagates the same way, leaving the thread to finish or trip its
+    socket bound in the background, and never delays the caller or the loop.
     """
-    return await asyncio.to_thread(
-        search_web, query, limit=limit, opener=opener, timeout=timeout, environ=environ
+    budget = _budget(timeout)
+    call = functools.partial(
+        search_web, query, limit=limit, opener=opener, timeout=budget, environ=environ
     )
+    pending = _submit_search(call)
+    if pending is None:
+        return _unavailable("pool-unavailable", "the search worker could not be started")
+    waiter = asyncio.wrap_future(pending)
+    try:
+        done, _still_running = await asyncio.wait({waiter}, timeout=budget)
+    except asyncio.CancelledError:
+        # Barge-in: return now. ``cancel`` only drops a search that has not started yet; one already
+        # blocked in its socket keeps running, which is why the pool, not the loop, owns the thread.
+        waiter.cancel()
+        raise
+    if not done:
+        waiter.cancel()
+        return _timeout_unavailable(budget)
+    return waiter.result()
 
 
 # --------------------------------------------------------------------------- the model-facing text

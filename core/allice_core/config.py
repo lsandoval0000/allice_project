@@ -260,12 +260,13 @@ class PermissionSettings(BaseModel):
     covers destructive-but-reversible actions only: ``irreversible`` ones (delete, process kill,
     registry write) always confirm and cannot be switched off.
 
-    ``web_search`` is the one switch this section ships **on** (S1: the feature was asked for). It
-    decides whether a chat turn's agent is given the ``web_search`` tool at all, and it is read on
-    every turn, so switching it off applies to the next reply instead of the next launch. With it
-    off no tool is declared, which is exactly the agent that existed before the tool did — so no
-    query can reach the provider, and an "off" turn needs no ``EXA_API_KEY``, no provider and no
-    network (S3).
+    Two of these six switches ship **on**: ``destructive_always_confirm``, so a reversible but
+    destructive action still asks until the person says otherwise, and ``web_search`` (S1: the
+    feature was asked for). The other four ship off. ``web_search`` decides whether a chat turn's
+    agent is given the ``web_search`` tool at all, and it is read on every turn, so switching it
+    off applies to the next reply instead of the next launch. With it off no tool is declared,
+    which is exactly the agent that existed before the tool did — so no query can reach the
+    provider, and an "off" turn needs no ``EXA_API_KEY``, no provider and no network (S3).
     """
 
     model_config = ConfigDict(extra="ignore", frozen=True, populate_by_name=True)

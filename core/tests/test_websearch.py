@@ -13,14 +13,18 @@ and ``EXA_API_KEY`` never appears in an outcome, a reason or a rendered block.
 
 from __future__ import annotations
 
+import asyncio
+import http.client
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 import pytest
 
+import allice_core.websearch as websearch
 from allice_core.websearch import (
     DEFAULT_NUM_RESULTS,
     EXA_ENDPOINT,
@@ -69,7 +73,8 @@ class _RecordingOpener:
     def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
         self.requests.append(request)
         self.timeouts.append(timeout)
-        if isinstance(self._answer, Exception):
+        # ``BaseException`` on purpose: a barge-in (``CancelledError``) is raised like any failure.
+        if isinstance(self._answer, BaseException):
             raise self._answer
         return self._answer
 
@@ -378,6 +383,43 @@ def test_a_network_error_is_unavailable(monkeypatch: pytest.MonkeyPatch, raised:
 
 
 @pytest.mark.parametrize(
+    "raised",
+    [
+        http.client.BadStatusLine("garbage instead of a status line"),
+        http.client.IncompleteRead(b"half a body"),
+    ],
+    ids=["bad-status-line", "incomplete-read"],
+)
+def test_a_broken_transport_is_unavailable_and_never_raises(
+    monkeypatch: pytest.MonkeyPatch, raised: Exception
+) -> None:
+    """R3-001: a ``http.client`` failure is not an OSError, so the module absorbs it itself.
+
+    ``search_web`` promises never to raise at its caller; leaning on the agent's catch-all made
+    that promise a property of the turn rather than of the module.
+    """
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+
+    outcome = search_web("latest Bun release", opener=_RecordingOpener(raised))
+
+    assert outcome.state == STATE_UNAVAILABLE
+    assert outcome.available is False
+    assert outcome.results == ()
+    assert outcome.code == "transport-error"
+    assert outcome.reason is not None and outcome.reason.startswith("transport-error:")
+
+
+def test_a_barge_in_is_not_swallowed_by_the_exception_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The widened ladder stops at ``Exception``: a cancellation still propagates."""
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+
+    with pytest.raises(asyncio.CancelledError):
+        search_web("latest Bun release", opener=_RecordingOpener(asyncio.CancelledError()))
+
+
+@pytest.mark.parametrize(
     "body",
     [b"<html>not json</html>", b'{"results": [', b'"just a string"', b'{"results": "nope"}'],
     ids=["html", "truncated", "string", "wrong-type"],
@@ -417,6 +459,7 @@ def test_no_failure_path_exposes_the_key(monkeypatch: pytest.MonkeyPatch) -> Non
         _http_error(500, msg=f"rejected Bearer {TEST_KEY}"),
         TimeoutError(f"timed out with Bearer {TEST_KEY}"),
         urllib.error.URLError(OSError(f"refused Bearer {TEST_KEY}")),
+        http.client.BadStatusLine(f"garbage Bearer {TEST_KEY}"),
         _FakeResponse(f"not json, Bearer {TEST_KEY}".encode()),
     ]
 
@@ -548,6 +591,119 @@ async def test_async_search_returns_the_same_outcome_off_the_loop_thread(
     assert [result.url for result in outcome.results] == ["https://example.test/1"]
     assert opener.body()["query"] == "async query"
     assert seen_threads and seen_threads[0] != threading.get_ident()
+
+
+async def test_search_threads_come_from_the_module_owned_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A search never borrows the default executor, so a hung one cannot stall camera capture."""
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+    seen_names: list[str] = []
+
+    class _ThreadNamingOpener(_RecordingOpener):
+        def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+            seen_names.append(threading.current_thread().name)
+            return super().__call__(request, timeout)
+
+    opener = _ThreadNamingOpener(
+        _FakeResponse(_exa_body({"title": "Hit", "url": "https://example.test/1", "text": "ok"}))
+    )
+
+    outcome = await search_web_async("pool query", opener=opener)
+
+    assert outcome.state == STATE_RESULTS
+    assert seen_names and seen_names[0].startswith("allice-websearch"), seen_names
+
+
+async def test_the_deadline_bounds_the_whole_search_not_one_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4-search-deadline: the budget is the caller's total wait, and the thread is abandoned.
+
+    A hung call — DNS, a drip-fed body, anything urlopen's per-socket timeout cannot bound — must
+    come back as the timeout outcome at the budget, without waiting for the call to finish.
+    """
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+    budget = 0.05
+    monkeypatch.setattr(websearch, "SEARCH_TIMEOUT_SECONDS", budget)
+    started = threading.Event()
+    release = threading.Event()
+
+    class _HangingOpener(_RecordingOpener):
+        def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+            started.set()
+            release.wait(10)  # far longer than the budget: only abandoning the thread can win
+            return super().__call__(request, timeout)
+
+    opener = _HangingOpener(
+        _FakeResponse(_exa_body({"title": "late", "url": "https://example.test/late"}))
+    )
+
+    began = time.monotonic()
+    try:
+        outcome = await asyncio.wait_for(search_web_async("hung query", opener=opener), timeout=5)
+        elapsed = time.monotonic() - began
+    finally:
+        release.set()
+
+    assert started.is_set(), "the search must actually have reached the opener"
+    assert outcome.state == STATE_UNAVAILABLE
+    assert outcome.code == "timeout"
+    assert outcome.reason is not None and outcome.reason.startswith("timeout:")
+    # The budget, not the opener's block: the abandoned thread was not awaited.
+    assert elapsed < 1.0, elapsed
+
+
+async def test_a_cancelled_search_returns_at_once_and_leaves_its_thread_behind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Barge-in propagates immediately; the abandoned thread finishes on its own socket timeout."""
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+    started = threading.Event()
+    release = threading.Event()
+
+    class _HangingOpener(_RecordingOpener):
+        def __call__(self, request: urllib.request.Request, timeout: float) -> Any:
+            started.set()
+            release.wait(10)
+            return super().__call__(request, timeout)
+
+    opener = _HangingOpener(_FakeResponse(_exa_body()))
+    task = asyncio.create_task(search_web_async("barged query", opener=opener, timeout=10))
+    try:
+        for _ in range(500):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+
+        began = time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        elapsed = time.monotonic() - began
+
+        assert elapsed < 1.0, elapsed
+    finally:
+        release.set()
+
+
+async def test_a_shut_down_pool_is_rebuilt_instead_of_failing_the_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shutdown is not a search failure: the module owns the pool, so it builds a fresh one."""
+    monkeypatch.setenv(EXA_KEY_ENV_VAR, TEST_KEY)
+    opener = _RecordingOpener(
+        _FakeResponse(_exa_body({"title": "Hit", "url": "https://example.test/1", "text": "ok"}))
+    )
+
+    first = await search_web_async("first query", opener=opener)
+    websearch.shutdown_search_executor()
+    second = await search_web_async("second query", opener=opener)
+
+    assert first.state == STATE_RESULTS
+    assert second.state == STATE_RESULTS
+    assert [result.url for result in second.results] == ["https://example.test/1"]
 
 
 async def test_async_search_reports_a_missing_key_without_a_request(
