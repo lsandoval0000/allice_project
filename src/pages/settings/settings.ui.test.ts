@@ -1433,6 +1433,8 @@ describe("subscription key status", () => {
 
     expect(node.className).toContain("key-status--missing");
     expect(node.className).not.toContain("key-status--present");
+    // A key that is still to be configured is a warning, not a failure.
+    expect(node.className).toContain("status--warning");
     expect(node.textContent).toContain("subscription key missing");
     expect(node.textContent).toContain("ALLICE_OPEN_CODE_SUBSCRIPTION_KEY");
   });
@@ -1442,6 +1444,7 @@ describe("subscription key status", () => {
     const node = await keyStatusNode(root);
 
     expect(node.className).toContain("key-status--present");
+    expect(node.className).toContain("status--good");
     expect(node.textContent).toBe("subscription key detected");
   });
 
@@ -1930,6 +1933,8 @@ describe("voice tab", () => {
     expect(root.querySelector("#voice-trigger")?.textContent).toContain("Open microphone");
     expect(root.querySelector("#voice-trigger")?.textContent).toContain("Ctrl+Shift+Space");
     expect(root.querySelector("#voice-engine-status")?.textContent).toContain("Voice is ready");
+    // A ready engine is green.
+    expect(root.querySelector("#voice-engine-status")?.className).toContain("status--good");
   });
 
   it("lists the sidecar devices and persists a selection by stable id", async () => {
@@ -1966,6 +1971,8 @@ describe("voice tab", () => {
     expect(input.options).toHaveLength(1);
     expect(input.options[0]?.textContent).toBe("System default");
     expect(root.querySelector("#voice-engine-status")?.textContent).toContain("unavailable");
+    // An engine that has not answered yet is a warning to wait on, not a failure.
+    expect(root.querySelector("#voice-engine-status")?.className).toContain("status--warning");
   });
 
   it("rolls the toggle back when the write fails", async () => {

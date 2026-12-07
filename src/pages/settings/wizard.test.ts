@@ -467,6 +467,8 @@ describe("the setup window", () => {
     await click(root, "wizard-key-recheck");
     expect(calls.keyChecks).toBe(2);
     expect(text(root, "wizard-key-state")).toContain("detected");
+    // The answer is green: the same tone the header pill uses for a detected key.
+    expect(root.querySelector("#wizard-key-state")?.className).toContain("status--good");
   });
 
   it("checks the microphone and plays exactly one sample", async () => {
@@ -530,6 +532,25 @@ describe("the setup window", () => {
     await click(root, "wizard-speech-prepare");
     expect(checkbox(root, "wizard-voice-enabled").checked).toBe(true);
     expect(root.querySelector("#wizard-speech-families")?.textContent).toContain("ready");
+  });
+
+  it("paints each summary line with the tone its answer carries", async () => {
+    const root = mount();
+    const { deps } = fakeDeps();
+    await renderWizard(root, deps);
+    await advanceTo(root, 7);
+
+    const items = Array.from(root.querySelectorAll<HTMLElement>(".wizard__summary li"));
+    expect(items).toHaveLength(5);
+    // The key check answered "present", so that line is green...
+    expect(items[0]?.className).toContain("status--good");
+    // ...the speech files were never downloaded, so that one is a warning...
+    expect(items[1]?.className).toContain("status--warning");
+    // ...and "Memory: on." is plain information.
+    expect(items[3]?.className).toContain("status--neutral");
+    // The label carries the weight and the sentence itself is unchanged.
+    expect(items[3]?.textContent).toBe("Memory: on.");
+    expect(items[3]?.querySelector("strong")?.textContent).toBe("Memory:");
   });
 
   it("writes one document at finish, and closes the window", async () => {

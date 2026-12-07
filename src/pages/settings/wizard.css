@@ -127,8 +127,15 @@
   gap: 6px;
   margin: 0;
   padding-left: 18px;
-  color: var(--text);
+  /* No colour of its own: each line carries the tone of its answer (`.status--*`), and the
+     untoned ones keep the body ink. */
   font-size: 12.5px;
+}
+
+/* The label of each summary line ("Subscription key:", "Speech:") carries the weight, so the
+   answer beside it is what the eye reads first. */
+.wizard__summary strong {
+  font-weight: 600;
 }
 
 /* --- footer -------------------------------------------------------------- */

@@ -7,7 +7,13 @@
 
 import { describe, expect, it } from "vitest";
 
-import { KEY_STATUS_ID, keyStatusView, readKeyStatus, SUBSCRIPTION_KEY_ENV } from "./keyStatus";
+import {
+  KEY_STATUS_ID,
+  keyStatusTone,
+  keyStatusView,
+  readKeyStatus,
+  SUBSCRIPTION_KEY_ENV,
+} from "./keyStatus";
 
 describe("key status copy", () => {
   it("confirms a detected key without ever showing a value", () => {
@@ -28,6 +34,14 @@ describe("key status copy", () => {
 
   it("keeps the element id the runtime evidence reads", () => {
     expect(KEY_STATUS_ID).toBe("key-status");
+  });
+
+  it("paints each state with the shared status tone", () => {
+    // Green when the key is there, amber while it is still to be configured, red when the check
+    // itself could not run: the same three tones every other status line uses.
+    expect(keyStatusTone("present")).toBe("good");
+    expect(keyStatusTone("missing")).toBe("warning");
+    expect(keyStatusTone("unknown")).toBe("error");
   });
 });
 

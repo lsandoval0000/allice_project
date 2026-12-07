@@ -364,6 +364,9 @@ code {
   border-radius: 999px;
   color: var(--text-muted);
   font-size: 12px;
+  /* The pill is one status word for the whole window, so it carries the weight the tone gives
+     every other status line. */
+  font-weight: 600;
 }
 
 .key-status::before {
@@ -385,6 +388,56 @@ code {
   border-color: color-mix(in srgb, var(--warning) 45%, transparent);
   background: color-mix(in srgb, var(--warning) 12%, transparent);
   color: var(--warning);
+}
+
+/* The check itself could not answer: the window does not know whether chat will work. */
+.key-status--unknown {
+  border-color: color-mix(in srgb, var(--text-muted) 45%, transparent);
+}
+
+/* --- status tones -------------------------------------------------------- */
+
+/*
+ * One vocabulary for "how good is this", shared by every settings tab and the setup window:
+ * green for a state that works (OK, ready, configured, installed, detected, connected), red for
+ * one that does not (failed, unavailable, could not), yellow for one that needs attention
+ * (missing, not installed yet, still loading, unknown) and the muted ink for plain information.
+ *
+ * The tone is a single class — a tab never invents its own colour — and it carries the weight
+ * too: a status line is the one sentence in a card the eye should land on first, while the plain
+ * information around it stays at body weight. The classes are produced by `statusClass()` /
+ * `toneClass()` in `dom.ts`, which is also where the words are mapped to tones.
+ */
+.status {
+  font-weight: 600;
+}
+
+.status--good {
+  color: var(--success);
+}
+
+.status--warning {
+  color: var(--warning);
+}
+
+.status--error {
+  color: var(--danger);
+}
+
+.status--neutral {
+  font-weight: 400;
+}
+
+/* A captured log record's level badge (Diagnostics): the level is the point of the line, so it
+   carries its own colour instead of reading as one more muted detail. */
+.diagnostics-error--warning {
+  color: var(--warning);
+}
+
+.diagnostics-error--error,
+.diagnostics-error--critical {
+  color: var(--danger);
+  font-weight: 600;
 }
 
 .banner {
@@ -439,6 +492,7 @@ code {
 
 .footer__state {
   margin-left: auto;
+  font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
 }
@@ -478,6 +532,7 @@ code {
 .fatal__title {
   margin: 0 0 8px;
   font-size: 18px;
+  font-weight: 600;
 }
 
 /* --- narrow windows ------------------------------------------------------ */

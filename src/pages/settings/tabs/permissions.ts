@@ -34,7 +34,7 @@
  */
 
 import type { PermissionSettings, Settings } from "../../../shared/settings";
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, type StatusTone, toast, toneClass } from "../dom";
 import type { SettingsSession } from "../session";
 
 /** One row: the document key it writes, the element id, and the words the user reads. */
@@ -112,9 +112,24 @@ export function permissionStateLine(permissions: PermissionSettings): string {
   return "Computer control is on. Irreversible actions still ask; destructive ones no longer do, so a mis-click can overwrite a file.";
 }
 
+/**
+ * The tone of that sentence, decided from the switches rather than from the words.
+ *
+ * Three states, three meanings: the master switch off is the one every action depends on, so it is
+ * amber (nothing on this page is live yet); on with destructive actions still asking is the state
+ * the copy calls for, so it is green; on with those confirmations skipped is amber too, because the
+ * copy's own point is that a mis-click can now overwrite a file.
+ */
+export function permissionStateTone(permissions: PermissionSettings): StatusTone {
+  if (!permissions.computerControl) {
+    return "warning";
+  }
+  return permissions.destructiveAlwaysConfirm ? "good" : "warning";
+}
+
 export function renderPermissionsTab(panel: HTMLElement, session: SettingsSession): void {
   const state = h("p", {
-    class: "hint",
+    class: toneClass(permissionStateTone(session.settings.permissions)),
     text: permissionStateLine(session.settings.permissions),
     attrs: { id: PERMISSION_STATE_ID, role: "status" },
   });
@@ -129,6 +144,7 @@ export function renderPermissionsTab(panel: HTMLElement, session: SettingsSessio
 
   const showState = (): void => {
     state.textContent = permissionStateLine(session.settings.permissions);
+    state.className = toneClass(permissionStateTone(session.settings.permissions));
   };
 
   const rows = PERMISSION_SWITCHES.map((entry) => {
