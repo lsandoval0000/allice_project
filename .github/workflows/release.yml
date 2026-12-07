@@ -129,20 +129,25 @@ jobs:
           $version = $Matches[1]
 
           # A version bump that misses one manifest ships an installer whose name contradicts the app
-          # inside it, so all three that carry the version are compared here: the two JSON files are
+          # inside it, so all four that carry the version are compared here: the two JSON files are
           # parsed, and `core/pyproject.toml` is TOML, so its one `version = "..."` line is read by
-          # pattern rather than pulled in by a parser.
+          # pattern rather than pulled in by a parser. The sidecar's `__version__` is read the same way —
+          # it drifted to `0.1.1` while every manifest said `0.2.0`, and `pnpm version:sync` now stamps
+          # it from `package.json` along with the rest.
           $conf = Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
           $pkg = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
           $toml = Get-Content -LiteralPath 'core/pyproject.toml' -Raw
           $pyVersion = [regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          $initPy = Get-Content -LiteralPath 'core/allice_core/__init__.py' -Raw
+          $initVersion = [regex]::Match($initPy, '(?m)^__version__\s*=\s*"([^"]+)"').Groups[1].Value
 
           $mismatches = @()
           if ($version -ne $conf.version) { $mismatches += "src-tauri/tauri.conf.json says $($conf.version)" }
           if ($version -ne $pkg.version) { $mismatches += "package.json says $($pkg.version)" }
           if ($version -ne $pyVersion) { $mismatches += "core/pyproject.toml says '$pyVersion'" }
+          if ($version -ne $initVersion) { $mismatches += "core/allice_core/__init__.py says '$initVersion'" }
           if ($mismatches.Count -gt 0) {
-            throw "tag '$tag' says $version but $($mismatches -join '; '); bump the version in src-tauri/tauri.conf.json, package.json and core/pyproject.toml first"
+            throw "tag '$tag' says $version but $($mismatches -join '; '); run 'pnpm version:sync' on the branch (package.json is the source) and tag the stamped tree"
           }
 
           # The bundler names the artifact from productName + version + arch. Both come from the

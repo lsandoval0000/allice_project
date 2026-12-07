@@ -159,6 +159,21 @@ describe("tag-on-merge: the skip is decided by the remote", () => {
       2,
     );
   });
+
+  it("(b) compares the sidecar's `__version__` with the four manifests before it tags", () => {
+    // A tag that `release.yml` then refuses is a tag that exists, keeps the version from ever being
+    // released again (the skip above), and leaves the cleanup to a person — so this workflow refuses
+    // the same four manifests first. `core/allice_core/__init__.py` is the fourth: it drifted to
+    // `0.1.1` while every manifest said `0.2.0`, and `pnpm version:sync` is what stamps it now.
+    expect(code(TAG_ON_MERGE)).toContain(
+      'initPy=$(sed -n \'s/^__version__[[:space:]]*=[[:space:]]*"\\([^"]*\\)".*/\\1/p\' core/allice_core/__init__.py | head -1)',
+    );
+    expect(code(TAG_ON_MERGE)).toContain(
+      `mismatches="$mismatches core/allice_core/__init__.py says '$initPy';"`,
+    );
+    // The refusal names the fix, exactly as `release.yml`'s does (E9).
+    expect(code(TAG_ON_MERGE)).toContain("pnpm version:sync");
+  });
 });
 
 describe("tag-on-merge: the tag names the merge commit", () => {
@@ -204,13 +219,18 @@ describe("release: one trigger added, the guard unchanged", () => {
     expect(code(RELEASE)).toContain("  push:\n    tags:\n      - 'v*'");
   });
 
-  it("(f) reads the same three manifests and the same `github.ref_name` a tag push gave it", () => {
+  it("(f) reads the same four manifests and the same `github.ref_name` a tag push gave it", () => {
     // A dispatch at ref `v<version>` sets `github.ref_name` exactly as the tag push did, and that is
-    // the only ref context this file reads. The guard compares all three manifests, so neither
+    // the only ref context this file reads. The guard compares all four manifests, so neither
     // entry point can publish an installer whose name contradicts the app inside it.
     expect(code(RELEASE)).toContain("Get-Content -LiteralPath 'src-tauri/tauri.conf.json' -Raw");
     expect(code(RELEASE)).toContain("Get-Content -LiteralPath 'package.json' -Raw");
     expect(code(RELEASE)).toContain("Get-Content -LiteralPath 'core/pyproject.toml' -Raw");
+    // The fourth: the sidecar's `__version__`, read the same line-targeted way as the TOML.
+    expect(code(RELEASE)).toContain("Get-Content -LiteralPath 'core/allice_core/__init__.py' -Raw");
+    expect(code(RELEASE)).toContain("if ($version -ne $initVersion)");
+    // ... and refused with the fix named, so nobody hand-edits five files (E9).
+    expect(code(RELEASE)).toContain("pnpm version:sync");
     expect(code(RELEASE)).toContain("  contents: write");
     // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub Actions expression pinned as literal YAML text, not a JS placeholder
     expect(code(RELEASE)).toContain("group: release-${{ github.ref_name }}");
