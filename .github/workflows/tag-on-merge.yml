@@ -62,9 +62,11 @@ jobs:
           fetch-depth: 1
 
       # The version comes from `src-tauri/tauri.conf.json`, the manifest that names the installer. The
-      # other two manifests are compared here so this workflow cannot create a tag that `release.yml`
+      # other three manifests are compared here so this workflow cannot create a tag that `release.yml`
       # would then refuse — a refused tag would exist, keep the version from ever being released again
-      # (the skip below), and leave the cleanup to a person.
+      # (the skip below), and leave the cleanup to a person. The sidecar's `__version__` is one of them
+      # since it drifted (`0.1.1` while every manifest said `0.2.0`), and `pnpm version:sync` is what
+      # keeps them equal now that only `package.json` is bumped by hand.
       - name: Decode the version and skip an already-released one
         id: version
         env:
@@ -81,6 +83,7 @@ jobs:
           version=$(jq -r '.version' src-tauri/tauri.conf.json)
           pkg=$(jq -r '.version' package.json)
           py=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' core/pyproject.toml | head -1)
+          initPy=$(sed -n 's/^__version__[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' core/allice_core/__init__.py | head -1)
 
           # `release.yml` refuses any other shape by name, so refuse it before a tag exists.
           if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -88,7 +91,7 @@ jobs:
             exit 1
           fi
 
-          # Same three manifests, same comparison, as `release.yml`'s guard: a bump that misses one of
+          # Same four manifests, same comparison, as `release.yml`'s guard: a bump that misses one of
           # them would ship an installer whose name contradicts the app inside it.
           mismatches=""
           if [ "$version" != "$pkg" ]; then
@@ -97,8 +100,11 @@ jobs:
           if [ "$version" != "$py" ]; then
             mismatches="$mismatches core/pyproject.toml says '$py';"
           fi
+          if [ "$version" != "$initPy" ]; then
+            mismatches="$mismatches core/allice_core/__init__.py says '$initPy';"
+          fi
           if [ -n "$mismatches" ]; then
-            echo "::error::the merge commit says $version in src-tauri/tauri.conf.json but$mismatches bump all three manifests together before merging"
+            echo "::error::the merge commit says $version in src-tauri/tauri.conf.json but$mismatches run pnpm version:sync (it stamps every copy from package.json) and merge the result"
             exit 1
           fi
 

@@ -16,5 +16,5 @@ __all__ = ["APP_VERSION", "__version__"]
 
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
-__version__ = "0.1.1"
+__version__ = "0.2.1"
 APP_VERSION = __version__
