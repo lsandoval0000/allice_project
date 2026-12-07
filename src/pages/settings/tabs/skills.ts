@@ -23,7 +23,7 @@
  * task panel, not here, because that is the one renderer the `task.*` events already feed.
  */
 
-import { h, toast } from "../dom";
+import { h, paintStatus, statusClass, toast } from "../dom";
 import type { SettingsSession } from "../session";
 import {
   loadSkills,
@@ -270,6 +270,9 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
     text: "Checking whether skills can be run…",
     attrs: { id: "skills-runner" },
   });
+  paintStatus(statusNote);
+  paintStatus(rootNote);
+  paintStatus(runnerLine);
 
   const refreshButton = h("button", {
     class: "button",
@@ -319,7 +322,7 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
     void revealSkillsRoot().then((result) => {
       revealButton.disabled = false;
       if (result.ok && result.path !== null) {
-        rootNote.textContent = result.path;
+        paintStatus(rootNote, result.path);
         toast("Opened the skills folder.", "success");
         return;
       }
@@ -446,14 +449,15 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
         }),
       ]),
       h("p", { class: "hint", text: skill.description }),
-      ...facts.map((text) => h("p", { class: "hint", text })),
+      // The facts carry the row's state (a run that failed, a path that is there), so each one is
+      // painted with its own tone instead of reading as one more grey line.
+      ...facts.map((text) => h("p", { class: statusClass(text), text })),
       h("div", { class: "row" }, controls),
       h("p", { class: "hint skill__hint", text: trustHint(skill.trust, allowTrustedSilent) }),
     ];
     if (run.reason !== null) {
-      children.push(
-        h("p", { class: "hint skill__run-hint", text: `Run Now is off: ${run.reason}.` }),
-      );
+      const runHint = `Run Now is off: ${run.reason}.`;
+      children.push(h("p", { class: statusClass(runHint, "hint skill__run-hint"), text: runHint }));
     }
     const blocked = blockedReasonLine(skill);
     if (blocked !== null) {
@@ -461,7 +465,7 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
       // decision the person made without the cause that produced it (GR-035, node 8.2).
       children.push(
         h("p", {
-          class: "hint skill__blocked",
+          class: statusClass(blocked, "hint skill__blocked"),
           text: blocked,
           attrs: { "data-blocked": "true" },
         }),
@@ -497,9 +501,9 @@ export function renderSkillsTab(panel: HTMLElement, session: SettingsSession): v
     if (!panel.isConnected) {
       return;
     }
-    statusNote.textContent = statusLine(listing);
-    runnerLine.textContent = runnerNote(listing.runner);
-    rootNote.textContent = rootPath(listing) ?? "No skills folder yet — Open folder creates it.";
+    paintStatus(statusNote, statusLine(listing));
+    paintStatus(runnerLine, runnerNote(listing.runner));
+    paintStatus(rootNote, rootPath(listing) ?? "No skills folder yet — Open folder creates it.");
     renderList(listing);
   }
 

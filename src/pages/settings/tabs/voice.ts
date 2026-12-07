@@ -25,7 +25,7 @@
  */
 
 import { type Settings, VOICE_HOTKEY_DEFAULT, VOICE_TTS_DEFAULT } from "../../../shared/settings";
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, paintStatus, toast } from "../dom";
 import type { SettingsSession } from "../session";
 import {
   type AudioDevice,
@@ -485,6 +485,7 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     text: "Loading the device list from the audio engine…",
     attrs: { id: "voice-device-note", role: "status" },
   });
+  paintStatus(deviceNote);
 
   inputDevice.addEventListener("change", () => {
     const value = inputDevice.value.length > 0 ? inputDevice.value : null;
@@ -518,12 +519,15 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
   const fillDevices = (devices: AudioDeviceList): void => {
     fillSelect(inputDevice, deviceOptions(devices.inputs, session.settings.voice.inputDevice));
     fillSelect(outputDevice, deviceOptions(devices.outputs, session.settings.voice.outputDevice));
-    deviceNote.textContent = devices.available
-      ? `${devices.inputs.length} input and ${devices.outputs.length} output devices found. Audio stays on this machine.`
-      : (devices.detail ?? "No audio devices were reported.");
+    paintStatus(
+      deviceNote,
+      devices.available
+        ? `${devices.inputs.length} input and ${devices.outputs.length} output devices found. Audio stays on this machine.`
+        : (devices.detail ?? "No audio devices were reported."),
+    );
   };
   refresh.addEventListener("click", () => {
-    deviceNote.textContent = "Asking the audio engine…";
+    paintStatus(deviceNote, "Asking the audio engine…");
     void loadAudioDevices().then(fillDevices);
   });
 
@@ -532,11 +536,13 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     text: "Checking the audio engine…",
     attrs: { id: "voice-engine-status", role: "status" },
   });
+  paintStatus(statusNote);
   const triggerNote = h("p", {
     class: "hint",
     text: "",
     attrs: { id: "voice-trigger", role: "status" },
   });
+  paintStatus(triggerNote);
 
   // ---------------------------------------------------------------- voice selection
 
@@ -548,6 +554,7 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     text: "Loading the voice list from the audio engine…",
     attrs: { id: "voice-tts-note", role: "status" },
   });
+  paintStatus(speechNote);
 
   let catalog: VoiceCatalog | null = null;
   const fillVoices = (loaded: VoiceCatalog): void => {
@@ -555,9 +562,12 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     fillGroups(defaultVoice, voicePickerGroups(loaded, session.settings.voice.ttsVoice));
     fillGroups(englishVoice, voicePickerGroups(loaded, session.settings.voice.ttsVoiceEn));
     fillGroups(spanishVoice, voicePickerGroups(loaded, session.settings.voice.ttsVoiceEs));
-    speechNote.textContent = loaded.available
-      ? `${loaded.groups.reduce((total, group) => total + group.voices.length, 0)} voices in ${loaded.groups.length} languages. Changing a voice applies to the next reply; Preview speaks the sample through it.`
-      : (loaded.detail ?? "No voices were reported by the audio engine.");
+    paintStatus(
+      speechNote,
+      loaded.available
+        ? `${loaded.groups.reduce((total, group) => total + group.voices.length, 0)} voices in ${loaded.groups.length} languages. Changing a voice applies to the next reply; Preview speaks the sample through it.`
+        : (loaded.detail ?? "No voices were reported by the audio engine."),
+    );
   };
 
   const wireVoice = (
@@ -605,7 +615,7 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
       return;
     }
     const note = result.note === null ? "" : ` — ${result.note}`;
-    speechNote.textContent = `Previewing ${result.voice}${note}.`;
+    paintStatus(speechNote, `Previewing ${result.voice}${note}.`);
   };
 
   const previewDefault = previewButton("voice-preview", () => {
@@ -736,10 +746,12 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     text: "",
     attrs: { id: "voice-prefetch-families" },
   });
+  paintStatus(prefetchNote);
+  paintStatus(prefetchFamilies);
 
   const paintPrefetch = (status: PrefetchStatus | null): void => {
-    prefetchNote.textContent = prefetchLine(status);
-    prefetchFamilies.textContent = familySummary(status);
+    paintStatus(prefetchNote, prefetchLine(status));
+    paintStatus(prefetchFamilies, familySummary(status));
     const running = status?.state === "running";
     prepareSpeech.disabled = running;
     addGpu.disabled = running;
@@ -762,10 +774,10 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     families: readonly PrefetchFamily[],
     force = false,
   ): Promise<void> => {
-    prefetchNote.textContent = "Starting the download…";
+    paintStatus(prefetchNote, "Starting the download…");
     const result = await startPrefetch(families, {}, force);
     if (!result.ok) {
-      prefetchNote.textContent = result.detail;
+      paintStatus(prefetchNote, result.detail);
       return;
     }
     paintPrefetch(result.status);
@@ -807,10 +819,10 @@ export function renderVoiceTab(panel: HTMLElement, session: SettingsSession): vo
     if (!panel.isConnected) {
       return;
     }
-    statusNote.textContent = statusLine(status);
-    triggerNote.textContent = triggerLine(status);
+    paintStatus(statusNote, statusLine(status));
+    paintStatus(triggerNote, triggerLine(status));
     if (catalog === null) {
-      speechNote.textContent = speechLine(status, null);
+      paintStatus(speechNote, speechLine(status, null));
     }
   });
   void loadPrefetchStatus().then((status) => {

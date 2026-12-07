@@ -20,7 +20,7 @@
  * while the rest of Settings keeps working. Nothing here throws into the page.
  */
 
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, paintStatus, toast } from "../dom";
 import {
   editFact,
   forgetFact,
@@ -133,6 +133,8 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
     attrs: { id: "memory-status", role: "status" },
   });
   const engineNote = h("p", { class: "hint", text: "", attrs: { id: "memory-engine" } });
+  paintStatus(statusNote);
+  paintStatus(engineNote);
 
   const enabled = h("input", { attrs: { type: "checkbox", id: "memory-enabled" } });
   enabled.checked = memory.enabled;
@@ -152,9 +154,9 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
       return;
     }
     if (panel.isConnected) {
-      statusNote.textContent = statusLine(
-        shown.status ?? EMPTY_STATUS,
-        session.settings.memory.enabled,
+      paintStatus(
+        statusNote,
+        statusLine(shown.status ?? EMPTY_STATUS, session.settings.memory.enabled),
       );
     }
   }
@@ -222,6 +224,7 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
     text: "Loading what Allice remembers…",
     attrs: { id: "memory-results-note", role: "status" },
   });
+  paintStatus(resultsNote);
   const factList = h("div", { class: "stack", attrs: { id: "memory-fact-list" } });
   const episodeList = h("div", { class: "stack", attrs: { id: "memory-episode-list" } });
 
@@ -424,8 +427,8 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
       return;
     }
     shown.status = nextStatus;
-    statusNote.textContent = statusLine(nextStatus, session.settings.memory.enabled);
-    engineNote.textContent = engineLine(nextStatus);
+    paintStatus(statusNote, statusLine(nextStatus, session.settings.memory.enabled));
+    paintStatus(engineNote, engineLine(nextStatus));
 
     if (query.length > 0) {
       const result = await searchMemory(query);
@@ -434,9 +437,12 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
       }
       shown.facts = result.facts;
       shown.episodes = result.episodes;
-      resultsNote.textContent = result.available
-        ? `${shown.facts.length} fact(s) and ${shown.episodes.length} session(s) mention “${query}”.`
-        : (result.detail ?? "Memory is not available — nothing can be searched.");
+      paintStatus(
+        resultsNote,
+        result.available
+          ? `${shown.facts.length} fact(s) and ${shown.episodes.length} session(s) mention “${query}”.`
+          : (result.detail ?? "Memory is not available — nothing can be searched."),
+      );
     } else {
       const [factListing, episodeListing] = await Promise.all([loadFacts(), loadEpisodes()]);
       if (!panel.isConnected) {
@@ -444,9 +450,12 @@ export function renderMemoryTab(panel: HTMLElement, session: SettingsSession): v
       }
       shown.facts = factListing.facts;
       shown.episodes = episodeListing.episodes;
-      resultsNote.textContent = nextStatus.available
-        ? `${shown.facts.length} fact(s) shown, newest first. ${shown.episodes.length} session(s).`
-        : (nextStatus.detail ?? "Memory is not available — nothing can be shown.");
+      paintStatus(
+        resultsNote,
+        nextStatus.available
+          ? `${shown.facts.length} fact(s) shown, newest first. ${shown.episodes.length} session(s).`
+          : (nextStatus.detail ?? "Memory is not available — nothing can be shown."),
+      );
     }
     renderFacts();
     renderEpisodes();

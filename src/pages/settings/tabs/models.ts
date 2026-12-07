@@ -12,7 +12,7 @@ import {
   type ModelInfo,
 } from "../../../shared/catalog";
 import type { Settings } from "../../../shared/settings";
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, paintStatus, statusClass, toast } from "../dom";
 import type { SettingsSession } from "../session";
 import { autoSyncIfDue, syncCatalog } from "./catalogSync";
 
@@ -115,7 +115,8 @@ export function renderModelsTab(
     MODEL_ROLES.map((role) => modelField(session, role, catalog)),
   );
 
-  const syncStatus = h("p", { class: "hint", text: catalogSummary(settings) });
+  const summary = catalogSummary(settings);
+  const syncStatus = h("p", { class: statusClass(summary), text: summary });
 
   const syncButton = h("button", {
     class: "button button--primary",
@@ -225,7 +226,8 @@ function modelField(
   }
   select.value = selected;
 
-  const meta = h("p", { class: "hint", text: describeModel(catalog, selected) });
+  const described = describeModel(catalog, selected);
+  const meta = h("p", { class: statusClass(described), text: described });
 
   select.addEventListener("change", () => {
     void chooseModel(session, role, select, meta);
@@ -255,7 +257,7 @@ async function chooseModel(
   };
   try {
     await session.persist(next);
-    meta.textContent = describeModel(activeCatalog(session.settings), select.value);
+    paintStatus(meta, describeModel(activeCatalog(session.settings), select.value));
     toast(`${MODEL_ROLE_LABELS[role]} set to ${select.value}.`, "success");
   } catch (error) {
     select.value = previous;
@@ -321,7 +323,7 @@ async function runManualSync(
 ): Promise<void> {
   button.disabled = true;
   button.textContent = "Syncing…";
-  status.textContent = "Contacting the model endpoint…";
+  paintStatus(status, "Contacting the model endpoint…");
   try {
     const outcome = await syncCatalog(session);
     if (outcome.status === "synced") {
@@ -331,7 +333,7 @@ async function runManualSync(
       }
       return;
     }
-    status.textContent = catalogSummary(session.settings);
+    paintStatus(status, catalogSummary(session.settings));
     toast(outcome.message, "error");
   } finally {
     button.disabled = false;

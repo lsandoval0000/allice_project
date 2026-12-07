@@ -36,7 +36,7 @@ import {
   type Settings,
   type SettingsSnapshot,
 } from "../../shared/settings";
-import { h, messageOf } from "./dom";
+import { h, messageOf, paintStatus, statusClass } from "./dom";
 import { type KeyStatusKind, keyStatusView, readKeyStatus } from "./keyStatus";
 import { familySummary, PREFETCH_SPEECH_FAMILIES, prefetchLine } from "./tabs/voice";
 import {
@@ -349,6 +349,23 @@ export function summaryLines(choices: WizardChoices): readonly string[] {
   return lines;
 }
 
+/**
+ * One summary line, split at its colon so the label can carry the weight.
+ *
+ * The two halves are drawn as two nodes but read as one sentence: `label` keeps the colon and
+ * `value` keeps its leading space, so `textContent` is character-for-character the line above.
+ */
+export function summaryLineParts(line: string): {
+  readonly label: string;
+  readonly value: string;
+} {
+  const cut = line.indexOf(": ");
+  if (cut < 0) {
+    return { label: line, value: "" };
+  }
+  return { label: `${line.slice(0, cut)}:`, value: line.slice(cut + 1) };
+}
+
 // ---------------------------------------------------------------------------------------------
 // The document, opened without creating it
 // ---------------------------------------------------------------------------------------------
@@ -486,13 +503,11 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
   try {
     loaded = await openWizardDocument(deps);
   } catch (error) {
+    const detail = `The settings document could not be opened (${messageOf(error)}). Allice can still be configured from Settings.`;
     root.replaceChildren(
       h("div", { class: "fatal" }, [
         h("h1", { class: "fatal__title", text: "Setup unavailable" }),
-        h("p", {
-          class: "hint",
-          text: `The settings document could not be opened (${messageOf(error)}). Allice can still be configured from Settings.`,
-        }),
+        h("p", { class: statusClass(detail), text: detail }),
       ]),
     );
     return;
@@ -516,6 +531,7 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
     class: "hint wizard__status",
     attrs: { id: "wizard-status", role: "status", "aria-live": "polite" },
   });
+  paintStatus(status, "", "hint wizard__status");
 
   const back = h("button", {
     class: "button",
@@ -534,7 +550,7 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
   });
 
   const setStatus = (text: string): void => {
-    status.textContent = text;
+    paintStatus(status, text, "hint wizard__status");
   };
 
   const paint = (): void => {
@@ -595,6 +611,7 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
             : keyStepLine(choices.keyDetected ? "present" : "missing"),
         attrs: { id: "wizard-key-state", role: "status" },
       });
+      paintStatus(keyLine);
       const lines = h("pre", { class: "wizard__code" });
       lines.textContent = keyPowerShellLines().join("\n");
       const recheck = h("button", {
@@ -604,10 +621,10 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
       });
       recheck.addEventListener("click", () => {
         recheck.disabled = true;
-        keyLine.textContent = "Checking...";
+        paintStatus(keyLine, "Checking...");
         void deps.keyStatus().then((kind) => {
           choices.keyDetected = kind === "present";
-          keyLine.textContent = keyStepLine(kind);
+          paintStatus(keyLine, keyStepLine(kind));
           recheck.disabled = false;
         });
       });
@@ -615,7 +632,7 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         void deps.keyStatus().then((kind) => {
           choices.keyDetected = kind === "present";
           if (keyLine.isConnected) {
-            keyLine.textContent = keyStepLine(kind);
+            paintStatus(keyLine, keyStepLine(kind));
           }
         });
       }
@@ -646,11 +663,13 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         text: "Asking the audio engine...",
         attrs: { id: "wizard-mic-devices", role: "status" },
       });
+      paintStatus(devicesLine);
       const sampleLine = h("p", {
         class: "hint",
         text: "",
         attrs: { id: "wizard-mic-sample", role: "status" },
       });
+      paintStatus(sampleLine);
       const play = h("button", {
         class: "button",
         text: "Play a test sound",
@@ -662,18 +681,18 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         attrs: { type: "button", id: "wizard-mic-refresh" },
       });
       const loadDevices = (): void => {
-        devicesLine.textContent = "Asking the audio engine...";
+        paintStatus(devicesLine, "Asking the audio engine...");
         void deps.devices().then((devices) => {
           if (devicesLine.isConnected) {
-            devicesLine.textContent = microphoneLine(devices);
+            paintStatus(devicesLine, microphoneLine(devices));
           }
         });
       };
       play.addEventListener("click", () => {
         play.disabled = true;
-        sampleLine.textContent = "Speaking a sample...";
+        paintStatus(sampleLine, "Speaking a sample...");
         void deps.preview(base.voice.ttsVoice).then((result) => {
-          sampleLine.textContent = previewLine(result);
+          paintStatus(sampleLine, previewLine(result));
           play.disabled = false;
         });
       });
@@ -707,6 +726,7 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         text: "Asking the camera...",
         attrs: { id: "wizard-camera-state", role: "status" },
       });
+      paintStatus(cameraLineNode);
       const preview = h("figure", { class: "wizard__shot" });
       const allow = h("input", { attrs: { type: "checkbox", id: "wizard-camera-allow" } });
       allow.checked = choices.cameraAllowed;
@@ -726,13 +746,13 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
       });
       const runCheck = (): void => {
         check.disabled = true;
-        cameraLineNode.textContent = "Asking the camera...";
+        paintStatus(cameraLineNode, "Asking the camera...");
         preview.replaceChildren();
         void deps.capture().then((result) => {
           if (!cameraLineNode.isConnected) {
             return;
           }
-          cameraLineNode.textContent = cameraLine(result);
+          paintStatus(cameraLineNode, cameraLine(result));
           if (result.ok && result.capture.available && result.capture.image !== null) {
             preview.replaceChildren(
               h("img", {
@@ -777,11 +797,13 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         text: speech === null ? "Checking the model files..." : speechStatusLine(speech),
         attrs: { id: "wizard-speech-state", role: "status" },
       });
+      paintStatus(stateLine);
       const familiesLine = h("p", {
         class: "hint",
         text: speechFamiliesLine(speech),
         attrs: { id: "wizard-speech-families" },
       });
+      paintStatus(familiesLine);
       const prepare = h("button", {
         class: "button",
         text: "Prepare speech",
@@ -793,8 +815,8 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
 
       const paintSpeech = (): void => {
         const ready = speechReady(speech);
-        stateLine.textContent = speechStatusLine(speech);
-        familiesLine.textContent = speechFamiliesLine(speech);
+        paintStatus(stateLine, speechStatusLine(speech));
+        paintStatus(familiesLine, speechFamiliesLine(speech));
         prepare.disabled = speech?.state === "running";
         // The switch exists only once the files are on disk: enabling voice while the download
         // runs makes the first STT load read half-written weights (measured in the 4.4 run).
@@ -836,10 +858,10 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
       });
       prepare.addEventListener("click", () => {
         prepare.disabled = true;
-        stateLine.textContent = "Starting the download...";
+        paintStatus(stateLine, "Starting the download...");
         void deps.startPrefetch(PREFETCH_SPEECH_FAMILIES).then((result) => {
           if (!result.ok) {
-            stateLine.textContent = result.detail;
+            paintStatus(stateLine, result.detail);
             prepare.disabled = false;
             return;
           }
@@ -919,11 +941,12 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         text: avatarLine(choices),
         attrs: { id: "wizard-avatar-line", role: "status" },
       });
+      paintStatus(line);
       const sync = (): void => {
         choices.avatarEnabled = enabled.checked;
         choices.avatarModel = pack.value.length > 0 ? pack.value : MODEL_LIBRARY[0].path;
         pack.disabled = !enabled.checked;
-        line.textContent = avatarLine(choices);
+        paintStatus(line, avatarLine(choices));
       };
       enabled.addEventListener("change", sync);
       pack.addEventListener("change", sync);
@@ -964,9 +987,10 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         text: memoryLine(choices.memoryEnabled),
         attrs: { id: "wizard-memory-line", role: "status" },
       });
+      paintStatus(line);
       memory.addEventListener("change", () => {
         choices.memoryEnabled = memory.checked;
-        line.textContent = memoryLine(choices.memoryEnabled);
+        paintStatus(line, memoryLine(choices.memoryEnabled));
       });
       return [
         h("section", { class: "card" }, [
@@ -995,7 +1019,15 @@ export async function renderWizard(root: HTMLElement, deps: WizardDeps): Promise
         h(
           "ul",
           { class: "wizard__summary" },
-          summaryLines(choices).map((line) => h("li", { text: line })),
+          // One line per decision, each painted with the tone its answer carries and with its
+          // label weighted, so the five answers can be scanned instead of read.
+          summaryLines(choices).map((line) => {
+            const parts = summaryLineParts(line);
+            return h("li", { class: statusClass(line) }, [
+              h("strong", { text: parts.label }),
+              parts.value,
+            ]);
+          }),
         ),
         h("p", {
           class: "hint",

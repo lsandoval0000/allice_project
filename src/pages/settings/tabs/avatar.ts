@@ -22,7 +22,7 @@
 
 import { AVATAR_CONFIG_EVENT, MODEL_LIBRARY, OVERLAY_WINDOW_LABEL } from "../../../shared/avatar";
 import type { Settings } from "../../../shared/settings";
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, paintStatus, toast } from "../dom";
 import type { SettingsSession } from "../session";
 
 /** One option of either picker. */
@@ -252,6 +252,7 @@ export function renderAvatarTab(panel: HTMLElement, session: SettingsSession): v
     text: "Reading the monitor list…",
     attrs: { id: "avatar-monitor-note", role: "status" },
   });
+  paintStatus(monitorNote);
 
   /** Redraw the picker and its note from the attached list and the persisted value. */
   const renderMonitor = (): void => {
@@ -260,19 +261,21 @@ export function renderAvatarTab(panel: HTMLElement, session: SettingsSession): v
     const options = monitorOptions(attached, monitorsError === null ? saved : null);
     fillSelect(monitor, options, saved ?? PRIMARY_MONITOR_VALUE);
     if (monitorsError !== null) {
-      monitorNote.textContent = monitorFailureNotice(monitorsError, saved);
+      paintStatus(monitorNote, monitorFailureNotice(monitorsError, saved));
       return;
     }
     if (!monitorsLoaded) {
-      monitorNote.textContent = "Reading the monitor list…";
+      paintStatus(monitorNote, "Reading the monitor list…");
       return;
     }
     const notice = monitorNotice(attached, saved);
-    monitorNote.textContent =
+    paintStatus(
+      monitorNote,
       notice ??
-      (saved === null
-        ? "The avatar is anchored to the primary monitor. Choosing another one moves her within a couple of seconds."
-        : `The avatar is anchored to ${saved}. Choosing another monitor moves her within a couple of seconds.`);
+        (saved === null
+          ? "The avatar is anchored to the primary monitor. Choosing another one moves her within a couple of seconds."
+          : `The avatar is anchored to ${saved}. Choosing another monitor moves her within a couple of seconds.`),
+    );
   };
   renderMonitor();
 

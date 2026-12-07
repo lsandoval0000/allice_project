@@ -23,7 +23,7 @@
  * must be the place that still explains itself when the process it describes is the broken thing.
  */
 
-import { h, messageOf, toast } from "../dom";
+import { h, messageOf, paintStatus, toast } from "../dom";
 import type { SettingsSession } from "../session";
 
 /** Rust command that reports the sidecar port (`null` while it is starting). */
@@ -525,6 +525,8 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
     attrs: { id: "diagnostics-sidecar" },
   });
   const modelsLine = h("p", { class: "hint", text: "", attrs: { id: "diagnostics-models" } });
+  paintStatus(sidecarLine);
+  paintStatus(modelsLine);
 
   const processCard = h("section", { class: "card" }, [
     h("h3", { class: "card__title", text: "This process" }),
@@ -560,6 +562,7 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
   // ------------------------------------------------------------- GPU
 
   const gpuText = h("p", { class: "hint", text: "—", attrs: { id: "diagnostics-gpu" } });
+  paintStatus(gpuText);
   const gpuCard = h("section", { class: "card" }, [
     h("h3", { class: "card__title", text: "GPU" }),
     gpuText,
@@ -576,6 +579,7 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
     text: "Not checked",
     attrs: { id: "diagnostics-endpoint" },
   });
+  paintStatus(endpointText);
   const endpointButton = h("button", {
     class: "button",
     text: "Check endpoint",
@@ -629,6 +633,7 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
     text: "Checking the Windows sign-in entry…",
     attrs: { id: "autostart-state", role: "status" },
   });
+  paintStatus(autostartState);
   const autostartCommand = h("p", {
     class: "hint",
     text: "",
@@ -659,6 +664,7 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
     autostartToggle.disabled =
       autostartProblem !== null || autostart === null || !autostart.available;
     autostartState.textContent = autostartLine(autostart, autostartProblem);
+    paintStatus(autostartState);
     autostartCommand.textContent =
       autostart === null || autostart.command === null ? "" : `Command: ${autostart.command}`;
     // A reason is the tooltip too, so hovering the disabled box explains it rather than nothing.
@@ -700,47 +706,53 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
 
   function drawPayload(): void {
     if (payload === null) {
-      sidecarLine.textContent = "The sidecar did not answer.";
-      modelsLine.textContent = "";
-      gpuText.textContent = "Unknown until the sidecar answers.";
-      endpointText.textContent = "Unknown until the sidecar answers.";
+      paintStatus(sidecarLine, "The sidecar did not answer.");
+      paintStatus(modelsLine, "");
+      paintStatus(gpuText, "Unknown until the sidecar answers.");
+      paintStatus(endpointText, "Unknown until the sidecar answers.");
       for (const { line, facts } of subsystemNodes.values()) {
-        line.textContent = "—";
+        paintStatus(line, "—");
         facts.textContent = "";
       }
       drawErrors();
       return;
     }
     const { sidecar, models, gpu, endpoint } = payload;
-    sidecarLine.textContent = `allice-core ${sidecar.version} · pid ${sidecar.pid} · port ${
-      sidecar.port === null ? "unknown" : sidecar.port
-    }`;
-    modelsLine.textContent = `Models — chat: ${models.chat}, vision: ${models.vision}, utility: ${models.utility}`;
+    paintStatus(
+      sidecarLine,
+      `allice-core ${sidecar.version} · pid ${sidecar.pid} · port ${
+        sidecar.port === null ? "unknown" : sidecar.port
+      }`,
+    );
+    paintStatus(
+      modelsLine,
+      `Models — chat: ${models.chat}, vision: ${models.vision}, utility: ${models.utility}`,
+    );
     for (const name of subsystemNames) {
       const node = subsystemNodes.get(name);
       if (node === undefined) {
         continue;
       }
       const report = payload[name];
-      node.line.textContent = subsystemLine(report);
+      paintStatus(node.line, subsystemLine(report));
       node.facts.textContent = Object.entries(report.facts)
         .map(([key, value]) => `${key}: ${value}`)
         .join(" · ");
     }
-    gpuText.textContent = gpuLine(gpu);
-    endpointText.textContent = endpointLine(endpoint);
+    paintStatus(gpuText, gpuLine(gpu));
+    paintStatus(endpointText, endpointLine(endpoint));
     drawErrors();
   }
 
   async function refresh(): Promise<void> {
     reloadButton.disabled = true;
-    sidecarLine.textContent = "Reading…";
+    paintStatus(sidecarLine, "Reading…");
     const result = await loadDiagnostics(deps);
     if (!result.ok) {
       payload = null;
       drawPayload();
       // After `drawPayload`, which resets the line: the reason is more useful than "did not answer".
-      sidecarLine.textContent = `The diagnostics could not be read: ${result.detail}`;
+      paintStatus(sidecarLine, `The diagnostics could not be read: ${result.detail}`);
       reloadButton.disabled = false;
       return;
     }
@@ -801,11 +813,11 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
 
   endpointButton.addEventListener("click", () => {
     endpointButton.disabled = true;
-    endpointText.textContent = "Asking the model endpoint…";
+    paintStatus(endpointText, "Asking the model endpoint…");
     void checkEndpoint(deps).then((result) => {
       endpointButton.disabled = false;
       if (!result.ok) {
-        endpointText.textContent = `The check failed: ${result.detail}`;
+        paintStatus(endpointText, `The check failed: ${result.detail}`);
         return;
       }
       if (payload !== null) {
@@ -813,7 +825,7 @@ export function renderDiagnosticsTab(panel: HTMLElement, _session: SettingsSessi
         // document match what is on screen.
         payload = { ...payload, endpoint: result.endpoint };
       }
-      endpointText.textContent = endpointLine(result.endpoint);
+      paintStatus(endpointText, endpointLine(result.endpoint));
     });
   });
 

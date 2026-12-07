@@ -11,12 +11,31 @@
  * in a tab.
  */
 
-export const SUBSCRIPTION_KEY_ENV = "ALLICE_OPEN_CODE_SUBSCRIPTION_KEY";
+import { type StatusTone, toneClass } from "./dom";
 
+export const SUBSCRIPTION_KEY_ENV = "ALLICE_OPEN_CODE_SUBSCRIPTION_KEY";
 /** Element id the tests and the runtime evidence scripts read. */
 export const KEY_STATUS_ID = "key-status";
 
 export type KeyStatusKind = "present" | "missing" | "unknown";
+
+/**
+ * The tone the header pill paints each state with.
+ *
+ * Explicit rather than inferred from the copy: the three states are a typed enum, and the header
+ * must agree with the green/amber the pill already carried — a key that is still to be configured
+ * is amber (set it), one whose check could not run at all is red (the window does not know).
+ */
+export function keyStatusTone(kind: KeyStatusKind): StatusTone {
+  switch (kind) {
+    case "present":
+      return "good";
+    case "missing":
+      return "warning";
+    case "unknown":
+      return "error";
+  }
+}
 
 export interface KeyStatusView {
   readonly kind: KeyStatusKind;
@@ -74,7 +93,8 @@ export async function readKeyStatus(): Promise<KeyStatusKind> {
 export function createKeyStatus(): HTMLElement {
   const node = document.createElement("p");
   node.id = KEY_STATUS_ID;
-  node.className = "key-status key-status--unknown";
+  // "checking" is a wait, not a verdict: the pill starts amber and settles on its own tone.
+  node.className = `key-status key-status--unknown ${toneClass("warning")}`;
   node.setAttribute("role", "status");
   node.setAttribute("aria-live", "polite");
   node.textContent = "checking subscription key…";
@@ -84,7 +104,7 @@ export function createKeyStatus(): HTMLElement {
       return;
     }
     const view = keyStatusView(kind);
-    node.className = `key-status key-status--${view.kind}`;
+    node.className = `key-status key-status--${view.kind} ${toneClass(keyStatusTone(view.kind))}`;
     node.textContent = view.text;
     node.title = view.detail;
   });
