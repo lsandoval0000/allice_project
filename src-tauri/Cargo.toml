@@ -1,6 +1,6 @@
 [package]
 name = "allice"
-version = "0.2.0"
+version = "0.2.1"
 description = "Allice — Windows desktop AI companion"
 authors = ["Allice"]
 edition = "2021"
