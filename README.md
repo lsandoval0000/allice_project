@@ -165,15 +165,27 @@ Three layers, deliberately unequal:
 
 Shipping is automated; merging the PR that bumps the version is the whole act.
 
+The version lives in one place: `package.json`. `pnpm version:patch` (or `version:minor` /
+`version:major`) runs `pnpm version <bump> --no-git-tag-version` — no commit and no tag, because
+`tag-on-merge.yml` below owns tagging — and then `pnpm version:sync` stamps that literal into the five
+copies: `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, the `allice` entry of
+`src-tauri/Cargo.lock`, `core/pyproject.toml` and `core/allice_core/__init__.py`. Nothing hand-edits a
+second manifest; `pnpm version:check` names every copy that drifted and exits non-zero. The stamps are
+line-targeted, so the comments in `Cargo.toml`/`pyproject.toml` are untouched, and
+`core/allice_core/voice/payload.py`'s `PAYLOAD_VERSION` is deliberately independent of it (the GPU
+payload has its own `payload-<version>` tag) — the sync never reads or writes that file.
+
 - `.github/workflows/tag-on-merge.yml` reads the merged version, refuses when `package.json`,
-  `core/pyproject.toml` and `src-tauri/tauri.conf.json` disagree or the tag already exists, then pushes
-  `v<version>` and dispatches `.github/workflows/release.yml` at that ref — a tag pushed by a workflow's
-  own token would not fire the workflow itself. A merge that bumps nothing publishes nothing, because
-  `release/` is git-ignored.
+  `core/pyproject.toml`, `src-tauri/tauri.conf.json` and `core/allice_core/__init__.py` disagree or the
+  tag already exists, then pushes `v<version>` and dispatches `.github/workflows/release.yml` at that
+  ref — a tag pushed by a workflow's own token would not fire the workflow itself. Its refusal names
+  `pnpm version:sync` as the fix. A merge that bumps nothing publishes nothing, because `release/` is
+  git-ignored.
 - `release.yml` refuses a tag that already has a Release (only a parsed `HTTP 404` continues), builds on
   `windows-latest` with `pnpm sidecar:build` → `pnpm tauri build` (never `release:stage`, which needs
   the payload manifest CI does not have), and publishes the setup, the same exe zipped, and
-  `SHA256SUMS.txt` — every action pinned to a commit SHA.
+  `SHA256SUMS.txt` — every action pinned to a commit SHA. It applies the same four-manifest guard the
+  tag workflow does, so a tag it would refuse is never created.
 - The manual fallback is unchanged: `git tag -a v<version>` then `git push origin v<version>`, which
   fires the tag-push trigger.
 - The GPU payload is **not** an installer asset — `makensis` cannot carry it. It has a Release of its
