@@ -27,12 +27,12 @@
     "tauri": "tauri"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.10",
     "@tauri-apps/cli": "2.12.6",
     "@types/node": "26.6.11",
     "happy-dom": "^21.0.4",
     "typescript": "7.0.2",
-    "vite": "8.4.0",
+    "vite": "8.4.1",
     "vitest": "5.1.2"
   },
   "dependencies": {
