@@ -10,7 +10,7 @@ importers:
     dependencies:
       '@jannchie/pixi-live2d-display':
         specifier: 1.4.0
-        version: 1.4.0(pixi.js@8.23.0)
+        version: 1.4.0(pixi.js@8.24.0)
       '@tauri-apps/api':
         specifier: 2.12.5
         version: 2.12.5
@@ -21,8 +21,8 @@ importers:
         specifier: 2.5.1
         version: 2.5.1
       pixi.js:
-        specifier: ^8.23.0
-        version: 8.23.0
+        specifier: ^8.24.0
+        version: 8.24.0
     devDependencies:
       '@biomejs/biome':
         specifier: 2.6.9
@@ -655,8 +655,8 @@ packages:
     resolution: {integrity: sha512-qcJu88Q2IWqJsDD529JKMdwGm/dvInW4HvQnRwiH9JtihJvzGOscDtHE3x1pBKeUOTysQ8kVmLnJ2kJu7yhcGA==}
     engines: {node: '>=12'}
 
-  pixi.js@8.23.0:
-    resolution: {integrity: sha512-RkWSwo+mAR0d7MKnJ20IjKkWGPdFh1C0adBRYYLa+SGdxTfbrr6RnQyZZRwjBaG/bDAIQqgBcTBbiNsN6iKFVQ==}
+  pixi.js@8.24.0:
+    resolution: {integrity: sha512-7RiwAqZAtePa9t52rQkeP/thD6uvfo+mN3/ysJAdTvfYmYhB9Oe7DtDrQ0CZrM03j4dVUC5UbI2VBtGFY1potw==}
 
   postcss@8.5.34:
     resolution: {integrity: sha512-P1Qzj0XXZjMda74C7qiVnBG90UKNbyNUAOeQRBW8X63RsIMV57gevRqjnkELdwtZ/S2/uQFksJhmwuN8xShLPw==}
@@ -848,9 +848,9 @@ snapshots:
   '@biomejs/cli-win32-x64@2.6.9':
     optional: true
 
-  '@jannchie/pixi-live2d-display@1.4.0(pixi.js@8.23.0)':
+  '@jannchie/pixi-live2d-display@1.4.0(pixi.js@8.24.0)':
     dependencies:
-      pixi.js: 8.23.0
+      pixi.js: 8.24.0
 
   '@jridgewell/resolve-uri@3.1.2': {}
 
@@ -1190,7 +1190,7 @@ snapshots:
 
   picomatch@4.0.7: {}
 
-  pixi.js@8.23.0:
+  pixi.js@8.24.0:
     dependencies:
       '@types/earcut': 3.2.4
       '@webgpu/types': 0.1.74
